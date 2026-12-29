@@ -30,8 +30,7 @@ all three platforms.
 ## Download and install
 
 Choose your package under **Assets** on [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest).
-The first release, **TamioX 0.1.0**, ships unsigned packages. The macOS build
-is unnotarized. Check your download against the included `SHA256SUMS` file.
+Check your download against the included `SHA256SUMS` file.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -39,6 +38,12 @@ is unnotarized. Check your download against the included `SHA256SUMS` file.
 | macOS 14+ (Apple Silicon) | `.dmg` | Open the disk image and drag TamioX to Applications. |
 | Linux x64 | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
 | Debian / Ubuntu x64 | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
+
+**First launch on macOS.** The app has an ad hoc signature and has not been
+notarized by Apple. If macOS cannot verify the developer, check the download
+and confirm you trust its source before using **Open Anyway** in **System
+Settings → Privacy & Security**. See [Apple's guidance](https://support.apple.com/en-us/102445).
+If macOS reports the app is damaged, stop and verify a fresh download.
 
 ## Build from source
 

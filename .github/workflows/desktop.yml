@@ -47,10 +47,30 @@ jobs:
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - name: Build native packages
+        if: runner.os != 'macOS'
         run: npm run package
-      - name: Verify DMG
+      - name: Build DMG with an ad hoc app signature
         if: runner.os == 'macOS'
-        run: hdiutil verify src-tauri/target/release/bundle/dmg/*.dmg
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: npm run tauri -- build --bundles dmg
+      - name: Verify DMG and bundled app signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          images=(src-tauri/target/release/bundle/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          hdiutil verify "${images[0]}"
+          mount=$(mktemp -d "$RUNNER_TEMP/tamiox.XXXXXX")
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "${images[0]}"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/TamioX.app"
+          test -s "$app/Contents/_CodeSignature/CodeResources"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.albertli.tamiox
+          version=$(node -p "require('./package.json').version")
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
       - name: Verify MSI
         if: runner.os == 'Windows'
         run: |

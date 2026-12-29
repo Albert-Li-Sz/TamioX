@@ -24,7 +24,7 @@
 
 ## 下载与安装
 
-在 [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest) 的 **Assets** 中下载对应平台的安装包。首个版本为 **TamioX 0.1.0**，安装包未经发布签名，macOS 版未经公证。可用同一页面的 `SHA256SUMS` 核对文件。
+在 [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest) 的 **Assets** 中下载对应平台的安装包。可用同一页面的 `SHA256SUMS` 核对文件。
 
 | 平台 | 下载格式 | 安装方式 |
 | --- | --- | --- |
@@ -32,6 +32,8 @@
 | macOS 14+（Apple Silicon） | `.dmg` | 打开磁盘映像，将 TamioX 拖入「应用程序」。 |
 | Linux x64 | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
 | Debian / Ubuntu x64 | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
+
+**macOS 首次打开**　应用使用临时签名，未经 Apple 公证。若系统提示无法验证开发者，请先核对下载文件并确认来源可信，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。如果提示「已损坏」，请停止使用该副本，重新下载并校验。
 
 ## 从源码构建
 

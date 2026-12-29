@@ -47,10 +47,13 @@ to check the PTY, monitoring and SFTP on that server.
 
 ## Package the desktop app
 
-Run `npm run package` on the target OS to build unsigned packages.
+Run `npm run package` on the target OS to build unsigned local test packages.
 Tauri reads the platform configuration in `src-tauri` and writes the files
-under `src-tauri/target/release/bundle/`. The Desktop workflow runs the
-same command and uploads each file separately.
+under `src-tauri/target/release/bundle/`. For distribution, use the Desktop
+workflow artifacts. On macOS, CI asks Tauri to ad hoc sign the assembled
+app, then mounts the DMG read-only and runs strict code signature verification.
+This covers the app's metadata and resources. It does not provide Developer ID
+signing or Apple notarization.
 
 | Build host | Tauri configuration | Output |
 | --- | --- | --- |
