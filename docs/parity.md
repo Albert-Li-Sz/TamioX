@@ -1,6 +1,6 @@
 # Tamio 0.3.3 桌面功能对照
 
-对照范围是 [Tamio v0.3.3 的 macOS 发布版](https://github.com/missuo/tamio/tree/v0.3.3) 与 TamioX 的 `main` 分支。Windows、macOS 和 Linux 共用 Tauri 2、Rust 和 React 实现。iOS、iPadOS 和仅在调试构建中出现的入口不在范围内。已发布的 [TamioX v0.2.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.2.0) 早于本轮移植。
+对照范围是 [Tamio v0.3.3 的 macOS 发布版](https://github.com/missuo/tamio/tree/v0.3.3) 与 [TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)。Windows、macOS 和 Linux 共用 Tauri 2、Rust 和 React 实现。iOS、iPadOS 和仅在调试构建中出现的入口不在范围内。
 
 下面按 51 个桌面操作列出入口和实现边界。编号用于回归检查，不代表三套系统的像素或底层协议完全相同。具体操作见[中文使用指南](guide.zh-CN.md)，构建及可复现的 SSH 测试见[开发指南](desktop.md)。
 
@@ -112,4 +112,4 @@
 
 - 浏览器回归使用合成主机和模拟 IPC，覆盖中文与英文、深浅色、窄窗口、审批、切换和并发状态。MCP 页按 1204 × 701 逻辑像素核对布局。
 - macOS 使用独立应用标识、临时数据、真实 WebView 和本机一次性 SSH 服务，验证终端、监控、文件、转发、备份、同步和 MCP。真实远程 SSH 验证仅运行只读检查。
-- [Desktop 工作流](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 在三个系统执行测试、构建和安装包结构检查。系统托盘、文件管理器拖放、凭据服务和云盘跨设备传播仍需在对应环境验证。macOS 构建采用临时签名，未做 Developer ID 签名或 Apple 公证。
+- [Desktop 工作流](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 在三个系统执行测试、构建和安装包结构检查，并分别从四个安装包启动程序，检查 MCP 通信。系统托盘、文件管理器拖放、凭据服务和云盘跨设备传播仍需在对应环境验证。macOS 构建采用临时签名，未做 Developer ID 签名或 Apple 公证。

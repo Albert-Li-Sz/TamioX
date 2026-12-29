@@ -17,7 +17,7 @@
 
 TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3). Click a Home card to inspect processes and containers, double-click to open an SSH terminal, or choose **Files** to transfer a directory over SFTP. All three platforms share the same Tauri 2, Rust and React code.
 
-> **This README covers the unreleased `main` branch.** The [v0.2.0 release](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.2.0) has six MCP tools and predates continuous encrypted sync, jump host support and in-app updates. To try the new features and all 23 tools, choose a [Desktop build from main](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml?query=branch%3Amain) or [build from source](#build-from-source).
+> **[Download TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)** for 23 MCP tools, continuous encrypted sync, SSH jump hosts and in-app update checks. Before upgrading from v0.2.0, export a backup under **Settings → Encrypted backups** in the old app.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en-dark.png">
@@ -48,7 +48,7 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 
 **If you still use v0.2.0**, import and backup controls are directly under **Settings**. That version skips Tamio servers that need proxy commands and permanently deletes local items from the Files view.
 
-## Desktop features on main
+## Desktop features
 
 | Area | What you can do |
 | --- | --- |

@@ -5,6 +5,8 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
 - **Search all 11 settings categories.** Preview 633 terminal themes and adjust text, colors, cursor, window, mouse, clipboard, keyboard and advanced options. Record shortcuts or edit bindings as text.

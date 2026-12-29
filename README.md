@@ -17,7 +17,7 @@
 
 TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的独立桌面移植版。单击「概览」卡片查看进程和容器，双击打开 SSH 终端，切到「文件」即可通过 SFTP 传输目录。三个平台共用 Tauri 2、Rust 和 React 代码。
 
-> **本文介绍 `main` 分支的未发布版本。** [v0.2.0 正式版](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.2.0) 提供 6 个 MCP 工具，尚无持续加密同步、跳板连接和应用内更新。要试用本轮新增功能和全部 23 个 MCP 工具，请选择 [Desktop 工作流的 main 构建](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml?query=branch%3Amain) 或[从源码构建](#从源码构建)。
+> **[下载 TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)**　现已支持 23 个 MCP 工具、持续加密同步、SSH 跳板连接和应用内检查更新。从 v0.2.0 升级前，请先在旧版「设置 → 加密备份」导出备份。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-dark.png">
@@ -48,7 +48,7 @@ TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的�
 
 **仍在使用 v0.2.0 时**，导入和备份入口直接位于「设置」。该版会跳过依赖代理命令的 Tamio 服务器，文件页删除本地项目不会移入废纸篓。
 
-## main 分支的桌面功能
+## 桌面功能
 
 | 场景 | 可用操作 |
 | --- | --- |
