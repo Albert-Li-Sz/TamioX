@@ -101,6 +101,10 @@ Tauri reads the platform configuration in `src-tauri` and writes packages to
 
 The [Desktop workflow](../.github/workflows/desktop.yml) tests all three
 targets. It opens the MSI database, inspects the DEB and extracts the AppImage.
+Each packaged executable starts with a clean vault on an ephemeral runner.
+Two stdio clients check initialization, the list of 23 tools, the hosts resource
+and ping over the platform's transport. These checks use no saved servers.
+Linux uses Xvfb, a private D-Bus session and a temporary keyring.
 On macOS only CI applies an ad hoc signature to the assembled app, mounts the
 DMG read-only and checks the signature, app ID and version. Distribution with
 Developer ID signing and Apple notarization still requires separate credentials.
@@ -111,8 +115,8 @@ by commit and download stable builds from GitHub Releases.
 
 - **Storage.** The Tauri app data directory contains `vault.sqlite3`. A random
   key for AES-256-GCM is held by macOS Keychain, Windows Credential Manager or
-  Linux Secret Service. Keep the database and system key together. Only catalog
-  metadata crosses the GUI boundary. Export an encrypted backup before using
+  Linux Secret Service. Keep the database and system key together. The catalog
+  sent to the UI excludes saved credentials. Export an encrypted backup before using
   another build or machine. Restore adds missing records by ID and checks
   references to shared credentials, startup snippets and servers.
 - **Migration.** On macOS, explicit preview can read the original Tamio release

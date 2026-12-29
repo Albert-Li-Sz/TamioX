@@ -37,7 +37,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            libxdo-dev libdbus-1-dev librsvg2-dev patchelf libssl-dev libfuse2t64
+            libxdo-dev libdbus-1-dev librsvg2-dev patchelf libssl-dev libfuse2t64 \
+            gnome-keyring dbus-x11 xvfb xauth
       - name: Install NASM
         if: runner.os == 'Windows'
         run: |
@@ -56,6 +57,8 @@ jobs:
         run: npm run tauri -- build --bundles dmg
       - name: Verify DMG and bundled app signature
         if: runner.os == 'macOS'
+        env:
+          TAMIOX_RUNNER: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
@@ -71,20 +74,43 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.albertli.tamiox
           version=$(node -p "require('./package.json').version")
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          mkdir "$RUNNER_TEMP/tamiox-package"
+          ditto "$app" "$RUNNER_TEMP/tamiox-package/TamioX.app"
+          python3 scripts/test-packaged-mcp.py
       - name: Verify MSI
         if: runner.os == 'Windows'
+        env:
+          TAMIOX_RUNNER: ${{ runner.environment }}
         run: |
           $msi = Get-Item src-tauri/target/release/bundle/msi/*.msi
           $installer = New-Object -ComObject WindowsInstaller.Installer
           $installer.OpenDatabase($msi.FullName, 0) | Out-Null
+          $target = Join-Path $env:RUNNER_TEMP tamiox-package
+          $arguments = "/a `"$($msi.FullName)`" /qn /norestart TARGETDIR=`"$target`""
+          $install = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "MSI extraction failed with code $($install.ExitCode)" }
+          python scripts/test-packaged-mcp.py
       - name: Verify DEB and AppImage
         if: runner.os == 'Linux'
+        env:
+          TAMIOX_RUNNER: ${{ runner.environment }}
         working-directory: src-tauri/target/release/bundle
         run: |
+          set -euo pipefail
           dpkg-deb --info deb/*.deb
-          appimage/*.AppImage --appimage-extract >/dev/null
+          images=(appimage/*.AppImage)
+          test "${#images[@]}" -eq 1
+          "${images[0]}" --appimage-extract >/dev/null
           test -x squashfs-root/AppRun
           test -x squashfs-root/usr/bin/tamiox
+          target="$RUNNER_TEMP/tamiox-package"
+          mkdir "$target"
+          dpkg-deb -x deb/*.deb "$target/deb"
+          mv squashfs-root "$target/image"
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_RUNTIME_DIR
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          dbus-run-session -- xvfb-run -a python3 "$GITHUB_WORKSPACE/scripts/test-packaged-mcp.py"
       - uses: actions/upload-artifact@v7
         with:
           path: src-tauri/target/release/bundle/${{ matrix.package }}
