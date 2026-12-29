@@ -1,0 +1,226 @@
+export type Auth = "agent" | "password" | "key" | "identity" | "none"
+export interface Host {
+  id: string
+  name: string
+  group: string
+  tags: string
+  address: string
+  port: number
+  username: string
+  auth: Auth
+  identity: string
+  folder: string
+  comment: string
+  startup: string
+}
+export interface Identity {
+  id: string
+  name: string
+  group: string
+  auth: Auth
+}
+export interface Snippet {
+  id: string
+  name: string
+  group: string
+  code: string
+}
+export interface Forward {
+  id: string
+  name: string
+  host: string
+  remote: boolean
+  listen: number
+  destination: string
+  port: number
+}
+export type Item = Host | Identity | Snippet | Forward
+export type Kind = "host" | "identity" | "snippet" | "forward"
+export interface Catalog {
+  activity?: {
+    id: string
+    task: string
+    tool: string
+    client: string
+    detail: string
+    hosts: string[]
+    time: number
+    outcome: string
+  }[]
+  hosts: Host[]
+  identities: Identity[]
+  snippets: Snippet[]
+  forwards: Forward[]
+  known: Record<string, string>
+}
+export const empty: Catalog = { hosts: [], identities: [], snippets: [], forwards: [], known: {} }
+export const endpoint = (h: Host) => `[${h.address.toLowerCase()}]:${h.port}`
+export const newHost = (): Host => ({
+  id: crypto.randomUUID(),
+  address: "",
+  port: 22,
+  username: "root",
+  name: "",
+  group: "",
+  tags: "",
+  auth: "agent",
+  identity: "",
+  folder: "",
+  comment: "",
+  startup: "",
+})
+export interface Metric {
+  error?: string
+  os?: string
+  cpu?: number
+  memory?: number
+  cache?: number
+  disk?: number
+  load?: number
+  uptime?: number
+  cores?: number
+  ram?: number
+  capacity?: number
+  rx?: number
+  tx?: number
+  time?: number
+  down?: number
+  up?: number
+}
+export function metric(text: string, previous?: Metric, time = Date.now()): Metric {
+  const m: Metric = { time }
+  for (const line of text.split(/\r?\n/)) {
+    const i = line.indexOf("="),
+      k = line.slice(0, i),
+      v = line.slice(i + 1)
+    if (k === "os") m.os = v
+    if (
+      ["cpu", "memory", "cache", "disk", "load", "uptime", "cores", "ram", "capacity", "rx", "tx"].includes(
+        k,
+      ) &&
+      Number.isFinite(+v)
+    )
+      Object.assign(m, { [k]: +v })
+  }
+  if (previous?.time && time > previous.time) {
+    const dt = (time - previous.time) / 1000
+    if (m.rx != null && previous.rx != null) m.down = Math.max(0, m.rx - previous.rx) / dt
+    if (m.tx != null && previous.tx != null) m.up = Math.max(0, m.tx - previous.tx) / dt
+  }
+  return m
+}
+export function bytes(n?: number): string {
+  if (n == null || !Number.isFinite(n)) return "—"
+  let unit = 0
+  while (n >= 1024 && unit < 4) {
+    n /= 1024
+    unit++
+  }
+  return `${unit ? n.toFixed(1) : n} ${["B", "KB", "MB", "GB", "TB"][unit]}`
+}
+export const pct = (n?: number) => (n == null ? "—" : Math.round(n) + "%")
+export function quick(input: string): Partial<Host> | null {
+  const parts = input
+    .trim()
+    .replace(/^ssh\s+/i, "")
+    .split(/\s+/)
+  let port: string | undefined
+  const flag = parts.indexOf("-p")
+  if (flag !== -1) {
+    port = parts[flag + 1]
+    if (!port) return null
+    parts.splice(flag, 2)
+  }
+  if (parts.length !== 1) return null
+  const target = parts[0].match(/^(?:([^@\s]+)@)?(\[[^\]]+\]|[^:@\s]+)(?::(\d+))?$/)
+  if (!target || target[2].startsWith("-") || (port && target[3])) return null
+  const p = port ?? target[3] ?? "22"
+  if (!/^\d+$/.test(p) || +p < 1 || +p > 65535) return null
+  return { username: target[1] || "root", address: target[2].replace(/^\[|\]$/g, ""), port: +p }
+}
+// Import literal hosts only. Local commands and external includes must never run on paste.
+export function parseConfig(text: string, existing: Host[]): Host[] {
+  const result: Host[] = []
+  let current: Host[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const [key, ...values] = line
+      .replace(/#.*/, "")
+      .trim()
+      .split(/\s*=\s*|\s+/)
+    const val = values[0]
+    switch (key.toLowerCase()) {
+      case "match":
+        current = []
+        break
+      case "host":
+        current = values
+          .filter((n) => /^[a-zA-Z0-9_.:-]+$/.test(n))
+          .map((name) => ({ ...newHost(), name, address: name }))
+        result.push(...current)
+        break
+      case "hostname":
+        if (val) current.forEach((h) => (h.address = val))
+        break
+      case "user":
+        if (val) current.forEach((h) => (h.username = val))
+        break
+      case "port":
+        current.forEach((h) => (h.port = Number(val)))
+        break
+      case "proxyjump":
+      case "proxycommand":
+        current.forEach((h) => (h.address = ""))
+        break
+    }
+  }
+  const seen = new Set(existing.map((h) => h.username + endpoint(h)))
+  return result.filter((h) => {
+    const key = h.username + endpoint(h)
+    if (
+      !/^[a-zA-Z0-9_.:-]+$/.test(h.address) ||
+      !Number.isInteger(h.port) ||
+      h.port < 1 ||
+      h.port > 65535 ||
+      seen.has(key)
+    )
+      return false
+    seen.add(key)
+    return true
+  })
+}
+
+// Keep the same region list as RDMachine+Flag across webviews.
+const regions = new Set(
+  "AC AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CP CQ CR CU CV CW CX CY CZ DE DG DJ DK DM DO DZ EA EC EE EG EH ER ES ET EU EZ FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU IC ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA QO RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TA TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM UN US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW".split(
+    " ",
+  ),
+)
+export function countryFlag(label: string) {
+  const words = label.match(/\p{L}+/gu) ?? []
+  for (const [i, word] of words.entries()) {
+    if (!/^[A-Za-z]{2}$/.test(word) || (i !== 0 && word !== word.toUpperCase())) continue
+    const code = word.toUpperCase() === "UK" ? "GB" : word.toUpperCase()
+    if (regions.has(code))
+      return String.fromCodePoint(...[...code].map((c) => c.charCodeAt(0) + 0x1f1e6 - 65))
+  }
+  return ""
+}
+
+const logos: Record<string, string> = {
+  macos: "apple",
+  "mac os": "apple",
+  darwin: "apple",
+  ubuntu: "ubuntu",
+  debian: "debian",
+  fedora: "fedora",
+  arch: "archlinux",
+  alpine: "alpinelinux",
+  nixos: "nixos",
+  rocky: "rockylinux",
+  centos: "centos",
+  freebsd: "freebsd",
+  windows: "windows",
+}
+export function osLogo(release: string) {
+  return Object.entries(logos).find(([key]) => release.toLowerCase().includes(key))?.[1] ?? "linux"
+}
