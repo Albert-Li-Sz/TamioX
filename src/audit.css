@@ -1,0 +1,284 @@
+.auditToolbar.workspaceToolbar {
+  gap: 6px;
+  padding-right: 16px;
+  flex-wrap: wrap;
+}
+.auditToolbar .search {
+  min-width: 130px;
+  flex: 0 1 220px;
+}
+.auditToolbar button[aria-expanded="true"] {
+  background: var(--row);
+}
+.auditPage {
+  container-type: inline-size;
+}
+.auditHeading,
+.auditHeading small,
+.auditGroupTitle,
+.auditResult,
+.auditHostRow,
+.auditApplied,
+.auditControls,
+.auditCheck,
+.auditMessage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.auditHeading {
+  margin: 3px 2px 18px;
+}
+.auditHeading > div {
+  margin-right: auto;
+  min-width: 0;
+}
+.auditHeading h1 {
+  margin: 0 0 4px;
+}
+.auditHeading small {
+  gap: 4px;
+}
+.auditHeading small svg.lucide,
+.auditHostRow svg.lucide,
+.auditApplied svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.auditFilters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.auditFilters label {
+  display: grid;
+  gap: 5px;
+  color: var(--secondary);
+  font-size: 12px;
+  min-width: 0;
+}
+.auditFilters :is(input, select) {
+  color: var(--ink);
+  width: 100%;
+}
+.auditApplied,
+.auditMessage {
+  margin: 0 2px 12px;
+}
+.auditApplied button:not(.accent) {
+  border-radius: 13px;
+  background: var(--pill);
+  font-size: 12px;
+}
+.auditLog {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.auditGroup {
+  padding: 0 16px;
+  min-width: 0;
+}
+.auditGroupTitle {
+  padding: 12px 2px 10px;
+}
+.auditGroupTitle > svg {
+  color: var(--accent);
+}
+.auditGroupTitle strong {
+  min-width: 0;
+  margin-right: auto;
+  font-size: 14px;
+  font-weight: 600;
+}
+.auditGroupTitle small {
+  font-size: 12px;
+}
+.auditStep {
+  border-top: 1px solid var(--line);
+}
+.auditRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(110px, 0.4fr) auto;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  gap: 10px;
+  padding: 11px 2px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+.auditRow[aria-expanded="true"] .auditChevron {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+.auditOperation,
+.auditTiming,
+.auditResult {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.auditOperation > span {
+  display: flex;
+  gap: 4px 10px;
+  align-items: baseline;
+}
+.auditOperation bdi {
+  color: var(--ink);
+  font-weight: 500;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.auditOperation small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  min-width: 0;
+}
+.auditTiming {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.auditTiming time {
+  font-size: 11px;
+}
+.auditStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+}
+.auditStatus::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+.auditStatus:is([data-state="granted"], [data-state="success"])::before {
+  background: var(--good);
+}
+.auditStatus:is([data-state="failed"], [data-state="revoked"], [data-state="invalid"])::before {
+  background: var(--danger);
+}
+.auditStatus:is(
+    [data-state="partial"],
+    [data-state="timeout"],
+    [data-state="denied"],
+    [data-state="interrupted"]
+  )::before {
+  background: var(--warning);
+}
+.auditStatus:is([data-state="pending"], [data-state="running"])::before {
+  background: var(--accent);
+}
+.auditWarning {
+  color: var(--warning);
+}
+.auditDetails {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: 0 0 12px 10px;
+  padding: 2px 0 2px 16px;
+  border-left: 2px solid var(--row);
+  user-select: text;
+  -webkit-user-select: text;
+  font-size: 12px;
+}
+.auditDetails dl {
+  display: grid;
+  grid-template-columns: minmax(78px, max-content) minmax(0, 1fr);
+  gap: 5px 14px;
+  margin: 0;
+}
+.auditDetails dt {
+  color: var(--secondary);
+}
+.auditDetails dd {
+  margin: 0;
+}
+.auditDetails button {
+  padding: 0;
+  min-height: 18px;
+  text-align: left;
+}
+.auditDetails pre {
+  border-radius: 8px;
+  background: var(--sunken);
+  padding: 9px 12px;
+  max-height: 28vh;
+  overflow: auto;
+  tab-size: 4;
+}
+.auditDetails .auditOutput {
+  margin: 4px 0 6px;
+  max-height: 40vh;
+}
+.auditHosts > div {
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+.auditHostRow {
+  color: var(--secondary);
+  min-height: 25px;
+  gap: 4px 12px;
+}
+.auditHostRow strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+.auditHostRow button {
+  margin-left: auto;
+}
+.auditMore {
+  display: flex;
+  margin: 16px auto 0;
+}
+.auditDialog .sheetBody {
+  gap: 15px;
+}
+.auditScope {
+  white-space: pre-wrap;
+}
+.auditDialog progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 8px;
+}
+.auditLimit {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 86px 36px;
+  gap: 8px;
+}
+.auditControls {
+  justify-content: space-between;
+}
+@container (max-width: 620px) {
+  .auditFilters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .auditRow {
+    grid-template-columns: auto minmax(0, 1fr) minmax(98px, 0.5fr);
+    gap: 6px;
+  }
+  .auditTiming {
+    grid-column: 2 / -1;
+    text-align: left;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .auditOperation > span {
+    flex-wrap: wrap;
+  }
+}

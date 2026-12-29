@@ -4,15 +4,20 @@
 mod activity;
 #[path = "agent_protocol.rs"]
 mod protocol;
+#[path = "agent_audit.rs"]
+mod trace;
 #[path = "agent_transport.rs"]
 mod transport;
 
 pub use activity::Step;
 pub(crate) use activity::{retain_recent, scrub_activity};
+pub(crate) use trace::scrub_audit;
+#[cfg(windows)]
+pub(crate) use transport::verified_parent;
 pub use transport::{setup, stdio};
 
 use crate::{
-    agent_tools,
+    agent_tools, audit,
     store::{Store, Vault},
     Reply,
 };
@@ -90,6 +95,8 @@ struct Grant {
     source: String,
     fingerprint: String,
     #[serde(default)]
+    issued_at: u64,
+    #[serde(default)]
     superseded: bool,
     #[serde(skip)]
     expires: Option<(Instant, u64)>,
@@ -124,8 +131,11 @@ impl Default for Settings {
 }
 impl Settings {
     fn start(db: &Store) -> Result<Self> {
+        audit::interrupt(db)?;
+        audit::maintain(db)?;
         let vault = db.snapshot()?;
         let settings = Self::read(&vault)?;
+        trace::end_previous_session(db, &vault)?;
         // The exclusive host lock has been acquired and no listener has
         // started yet. Only an earlier process could have left these steps.
         if vault
@@ -151,11 +161,13 @@ impl Settings {
             Some(value) => Ok(serde_json::from_value(value.clone())?),
         }
     }
-    fn save(&self, db: &Store) -> Result<()> {
+    fn save(&self, db: &Store, previous: Option<&Settings>, reason: trace::End) -> Result<()> {
         let mut persisted = self.clone();
         // Session grants must not turn into permanent grants on restart.
         persisted.grants.retain(|grant| grant.expires.is_none());
-        db.update(|vault| {
+        let (events, session) = trace::grant_changes(db, previous, self, reason)?;
+        db.update_with_audit(&events, |vault| {
+            trace::remember_session(vault, &session)?;
             vault
                 .local
                 .insert("mcp".into(), serde_json::to_value(&persisted)?);
@@ -183,16 +195,18 @@ impl Settings {
         self.grants.retain(|g| {
             g.active() && (g.client != request.client || g.source != pending.origin.source)
         });
-        let id = Uuid::new_v4().to_string();
-        self.grants.push(Grant {
-            id: id.clone(),
+        let grant = Grant {
+            id: Uuid::new_v4().to_string(),
+            issued_at: millis(),
             client: request.client.clone(),
             source: pending.origin.source.clone(),
             fingerprint,
             superseded: false,
             expires,
-        });
-        Ok(Permit::Grant(id))
+        };
+        let permit = Permit::Grant(trace::GrantUse::new(&grant, true));
+        self.grants.push(grant);
+        Ok(permit)
     }
 }
 
@@ -255,8 +269,46 @@ struct Live {
     running: bool,
     error: Option<&'static str>,
     pending: VecDeque<Pending>,
+    calls: Vec<Arc<Call>>,
+    updating: bool,
 }
 impl Live {
+    fn hold_for_update(&mut self, approved: Option<&[String]>) -> bool {
+        // A replacement request can keep the count unchanged while the
+        // user is confirming. Never cancel an unreviewed request.
+        if self
+            .calls
+            .iter()
+            .any(|call| !approved.is_some_and(|ids| ids.contains(&call.id)))
+        {
+            return false;
+        }
+        // The same lock admits requests and starts the update. A new call
+        // cannot slip in between the idle check and the install hand-off.
+        self.updating = true;
+        if approved.is_some() {
+            for call in &self.calls {
+                call.cancelled.store(true, Ordering::Release);
+            }
+            self.pending.clear();
+        }
+        true
+    }
+
+    fn expire(&mut self, db: &Store) -> Result<bool> {
+        let Some(current) = &self.settings else {
+            return Ok(false);
+        };
+        if !current.grants.iter().any(|g| !g.active()) {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        next.grants.retain(Grant::active);
+        next.save(db, Some(current), trace::End::Expired)?;
+        self.settings = Some(next);
+        Ok(true)
+    }
+
     fn enabled(&self) -> bool {
         !self.terminating && self.settings.as_ref().is_some_and(|s| s.enabled)
     }
@@ -264,7 +316,7 @@ impl Live {
         self.serving(call.generation) && !call.cancelled()
     }
     fn serving(&self, generation: u64) -> bool {
-        self.enabled() && self.running && self.generation == generation
+        !self.updating && self.enabled() && self.running && self.generation == generation
     }
     fn stop(&mut self) {
         self.running = false;
@@ -287,6 +339,7 @@ impl Live {
         let (Some(settings), Some(image)) = (&mut self.settings, &origin.fingerprint) else {
             return Ok(false);
         };
+        let previous = settings.clone();
         let mut updated = false;
         for grant in &mut settings.grants {
             if !grant.superseded && grant.source == origin.source && grant.fingerprint != *image {
@@ -295,7 +348,7 @@ impl Live {
             }
         }
         if updated {
-            settings.save(db)?;
+            settings.save(db, Some(&previous), trace::End::Superseded)?;
         }
         Ok(updated)
     }
@@ -336,7 +389,7 @@ impl Live {
             Decision::Hour | Decision::Always => {
                 let mut settings = self.settings.clone().context("MCP disabled")?;
                 let permit = settings.remember(pending, decision)?;
-                settings.save(db)?;
+                settings.save(db, self.settings.as_ref(), trace::End::Superseded)?;
                 self.settings = Some(settings);
                 // The first call must also stop if this grant is revoked.
                 Some(permit)
@@ -349,13 +402,13 @@ impl Live {
     fn set_enabled(&mut self, db: &Store, enabled: bool) -> Result<()> {
         let mut settings = match &self.settings {
             Some(s) => s.clone(),
-            None => Settings::read(&db.snapshot()?)?,
+            None => Settings::start(db)?,
         };
         settings.enabled = enabled;
         if !enabled {
             settings.grants.retain(|g| g.expires.is_none());
         }
-        settings.save(db)?;
+        settings.save(db, self.settings.as_ref(), trace::End::Disabled)?;
         self.settings = Some(settings);
         self.error = None;
         self.generation = self.generation.wrapping_add(1);
@@ -365,7 +418,7 @@ impl Live {
     fn revoke(&mut self, db: &Store, id: &str) -> Result<()> {
         let mut settings = self.settings.clone().context("MCP unavailable")?;
         settings.grants.retain(|g| g.id != id && g.active());
-        settings.save(db)?;
+        settings.save(db, self.settings.as_ref(), trace::End::Revoked)?;
         self.settings = Some(settings);
         Ok(())
     }
@@ -391,8 +444,56 @@ impl Agent {
     }
 }
 
+// Count from request admission through the last audit write, including the
+// approval queue and calls still returning from SSH after cancellation.
+struct ActiveCall<'a> {
+    state: &'a Agent,
+    call: &'a Arc<Call>,
+}
+
+impl<'a> ActiveCall<'a> {
+    fn begin(state: &'a Agent, call: &'a Arc<Call>) -> Result<Self> {
+        let mut live = state.lock();
+        ensure!(live.serving(call.generation), "MCP unavailable");
+        live.calls.push(call.clone());
+        Ok(Self { state, call })
+    }
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .calls
+            .retain(|c| !Arc::ptr_eq(c, self.call));
+    }
+}
+
+pub(crate) fn running_ids(app: &AppHandle) -> Vec<String> {
+    app.state::<Agent>()
+        .lock()
+        .calls
+        .iter()
+        .map(|call| call.id.clone())
+        .collect()
+}
+
+pub(crate) fn hold_for_update(app: &AppHandle, approved: Option<&[String]>) -> bool {
+    let held = app.state::<Agent>().lock().hold_for_update(approved);
+    if held {
+        changed(app);
+    }
+    held
+}
+
+pub(crate) fn release_update(app: &AppHandle) {
+    app.state::<Agent>().lock().updating = false;
+    changed(app);
+}
+
 fn changed(app: &AppHandle) {
     let _ = app.emit("agent-changed", ());
+    trace::changed(app);
 }
 fn catalog_changed(app: &AppHandle) {
     let _ = app.emit("catalog-changed", ());
@@ -403,6 +504,16 @@ pub fn shutdown(app: &AppHandle) {
     let mut live = state.lock();
     live.terminating = true;
     live.stop();
+    if let Some(settings) = &live.settings {
+        if settings.grants.iter().any(|grant| grant.expires.is_some()) {
+            if let Ok(db) = crate::store(app) {
+                let mut remaining = settings.clone();
+                remaining.grants.retain(|grant| grant.expires.is_none());
+                // If shutdown cannot flush, startup recovers the session marker.
+                let _ = remaining.save(db, Some(settings), trace::End::Interrupted);
+            }
+        }
+    }
     live.generation = live.generation.wrapping_add(1);
     state.changed.send_replace(live.generation);
 }
@@ -469,18 +580,18 @@ pub async fn agent_clear_activity(app: AppHandle) -> Reply<()> {
 
 enum Permit {
     Once,
-    Grant(String),
+    Grant(trace::GrantUse),
 }
 impl Permit {
     fn valid(&self, live: &Live, call: &Call) -> bool {
         live.accepts(call)
             && match self {
                 Self::Once => true,
-                Self::Grant(id) => live
+                Self::Grant(grant) => live
                     .settings
                     .iter()
                     .flat_map(|s| &s.grants)
-                    .any(|g| g.id == *id && !g.superseded && g.active()),
+                    .any(|g| g.id == grant.id && !g.superseded && g.active()),
             }
     }
 }
@@ -539,7 +650,7 @@ fn approve(
             .flat_map(|s| &s.grants)
             .find(|g| g.matches(&request, origin))
         {
-            return Ok(Permit::Grant(grant.id.clone()));
+            return Ok(Permit::Grant(trace::GrantUse::new(grant, false)));
         }
         if call.input_closed.load(Ordering::Acquire) {
             return Err(Refusal::Cancelled);
@@ -571,27 +682,21 @@ fn approve(
     permit
 }
 
-fn execute(
-    app: &AppHandle,
-    call: Arc<Call>,
+fn prepare(
+    call: &Call,
     client: &str,
     origin: &Origin,
     tool: &str,
     args: &Value,
-) -> Result<Value> {
-    let state = app.state::<Agent>();
-    ensure!(state.lock().accepts(&call), "MCP unavailable");
-    let db = crate::store(app).map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
-    let vault = db
-        .snapshot()
-        .map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
-    let secrets = Secrets::new(&vault, args);
+    vault: &Vault,
+    secrets: &Secrets<'_>,
+) -> Result<(Request, agent_tools::Plan)> {
     let task = match args.get("task") {
         Some(task) => task.as_str().context("Invalid task")?.trim(),
         None => "",
     };
     ensure!(task.chars().count() <= 256 && label(task), "Invalid task");
-    let plan = agent_tools::prepare(&vault, tool, args).map_err(|e| secrets.error(e))?;
+    let plan = agent_tools::prepare(vault, tool, args).map_err(|e| secrets.error(e))?;
     ensure!(
         readable(&plan.detail) && label(&plan.summary) && plan.targets.iter().all(|s| label(s)),
         "Invalid request"
@@ -627,48 +732,108 @@ fn execute(
             && request.targets == plan.targets,
         "Cannot display this request safely"
     );
-    let log = Log::start(db, &request, &plan, &secrets).context("Could not record activity")?;
+    Ok((request, plan))
+}
+
+fn execute(
+    app: &AppHandle,
+    call: Arc<Call>,
+    client: &str,
+    origin: &Origin,
+    tool: &str,
+    args: &Value,
+    resource: bool,
+) -> Result<Value> {
+    let state = app.state::<Agent>();
+    let _running = ActiveCall::begin(&state, &call)?;
+    let db = crate::store(app).map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
+    let vault = db
+        .snapshot()
+        .map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
+    let secrets = Secrets::new(&vault, args);
+    let (mut request, plan) = match prepare(&call, client, origin, tool, args, &vault, &secrets) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            trace::reject(db, client, origin, tool, &err.to_string(), &secrets)
+                .context("Could not record activity")?;
+            trace::changed(app);
+            return Err(err);
+        }
+    };
+    // Resource reads share the list_hosts permission check but have a
+    // different wire operation. Show the actual operation in the audit.
+    if resource {
+        request.tool = "resources/read".into();
+    }
+    let mut log = Log::start(db, &request, &plan, &secrets)
+        .map_err(|_| trace::write_error(app, db, &call.id, false))?;
     catalog_changed(app);
+    trace::changed(app);
     let permit = approve(app, &call, origin, request);
     let active = || permit.as_ref().is_ok_and(|p| p.valid(&state.lock(), &call));
-    let approved = active();
-    let result = if approved {
-        let outcome = plan.execute(app, &vault, &call.id, args, &active);
-        // The user may have saved additional credentials during approval
-        // or execution. Mask both old and new values before logging replies.
-        db.snapshot()
-            .map_err(|_| anyhow::anyhow!("Vault unavailable"))
-            .and_then(|current| {
-                let latest = Secrets::new(&current, args);
-                outcome
-                    .map(|mut result| {
-                        secrets.filter(&mut result);
-                        latest.filter(&mut result);
-                        result
-                    })
-                    .map_err(|e| latest.error(secrets.error(e)))
-            })
-    } else {
-        let refusal = permit.as_ref().err().copied().unwrap_or_else(|| {
-            if call.cancelled() {
-                Refusal::Cancelled
-            } else {
-                Refusal::Revoked
-            }
-        });
-        Err(anyhow::anyhow!(refusal.message()))
+    let refusal = || match &permit {
+        Err(reason) => Some(*reason),
+        Ok(_) if call.cancelled() => Some(Refusal::Cancelled),
+        Ok(_) if !active() => Some(Refusal::Revoked),
+        _ => None,
     };
-    log.finish(
+    let started = Instant::now();
+    let mut executed = false;
+    let mut authorization_failed = false;
+    let result = match &permit {
+        Err(reason) => Err(anyhow::anyhow!(reason.message())),
+        Ok(approved) => {
+            // Persist the basis of this specific call before any side effect.
+            // Recheck after the write: the user may have revoked it while waiting.
+            if trace::authorize(db, &mut log.0, approved).is_err() {
+                authorization_failed = true;
+                Err(anyhow::anyhow!(trace::NOT_RUN))
+            } else if let Some(reason) = refusal() {
+                Err(anyhow::anyhow!(reason.message()))
+            } else {
+                trace::changed(app);
+                executed = true;
+                plan.execute(app, &vault, &call.id, args, &active)
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    let reason = refusal();
+    let latest = db
+        .snapshot()
+        .map_err(|_| trace::write_error(app, db, &call.id, executed))?;
+    // Mask both credentials present at approval and credentials saved while
+    // the tool was running. Never pass a raw result to history or the caller.
+    let current = Secrets::new(&latest, args);
+    let result = result
+        .map(|mut value| {
+            secrets.filter(&mut value);
+            current.filter(&mut value);
+            value
+        })
+        .map_err(|e| current.error(secrets.error(e)));
+    trace::complete(&mut log.0, &result, reason, elapsed, args, &secrets);
+    trace::scrub_audit(&latest, &mut log.0);
+    let saved = log.finish(
         db,
         &result,
         matches!(permit, Err(Refusal::Declined)),
         &secrets,
         args,
-    )
-    .context("Could not update activity")?;
+    );
     catalog_changed(app);
+    trace::changed(app);
+    if saved.is_err() || authorization_failed {
+        return Err(trace::write_error(app, db, &call.id, executed));
+    }
     result
 }
+
+#[cfg(test)]
+#[path = "agent_audit_ssh_test.rs"]
+mod audit_ssh_test;
+#[cfg(test)]
+pub(crate) use audit_ssh_test::check_ssh_audit;
 
 #[cfg(test)]
 mod tests {
@@ -771,6 +936,13 @@ mod tests {
         assert!(matches!(next_rx.recv()?, Some(Permit::Grant(_))));
         assert_eq!(live.status()["grants"][0]["superseded"], false);
         assert_eq!(Settings::read(&db.snapshot()?)?.grants.len(), 1);
+        let events = audit::scan(&db, 0, 10)?;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].1.status, "granted");
+        assert_eq!(events[1].1.status, "superseded");
+        assert_eq!(events[2].1.status, "granted");
+        assert_eq!(events[1].1.grant_id, events[2].1.grant_id);
+        assert_ne!(events[0].1.grant_id, events[2].1.grant_id);
         Ok(())
     }
 
@@ -822,14 +994,17 @@ mod tests {
             Refusal::Revoked,
         ] {
             let (entry, _) = pending(reason.message());
-            let log = Log::start(&db, &entry.request, &plan, &secrets)?;
-            log.finish(
-                &db,
-                &Err(anyhow::anyhow!(reason.message())),
-                reason == Refusal::Declined,
-                &secrets,
+            let mut log = Log::start(&db, &entry.request, &plan, &secrets)?;
+            let result = Err(anyhow::anyhow!(reason.message()));
+            trace::complete(
+                &mut log.0,
+                &result,
+                Some(reason),
+                Duration::ZERO,
                 &args,
-            )?;
+                &secrets,
+            );
+            log.finish(&db, &result, reason == Refusal::Declined, &secrets, &args)?;
             let saved = db.snapshot()?;
             let step = saved
                 .catalog
@@ -838,6 +1013,15 @@ mod tests {
                 .find(|s| s.id == entry.request.id)
                 .unwrap();
             assert_eq!(step.outcome, reason.message());
+            let audit = audit::get(&db, &entry.request.id)?.unwrap().record;
+            let expected = match reason {
+                Refusal::Declined => "denied",
+                Refusal::TimedOut => "timeout",
+                Refusal::Cancelled => "cancelled",
+                Refusal::Revoked => "revoked",
+            };
+            assert_eq!(audit.status, expected);
+            assert_eq!(audit.decision == "denied", reason == Refusal::Declined);
         }
         Ok(())
     }
@@ -989,6 +1173,149 @@ mod tests {
         let steps = db.snapshot()?.catalog.activity;
         assert_eq!(steps[0].outcome, "Interrupted");
         assert_eq!(steps[1].outcome, "Allowed");
+        Ok(())
+    }
+
+    #[test]
+    fn forced_update_blocks_new_work_and_drains_existing_approvals() -> Result<()> {
+        let state = Agent::default();
+        *state.lock() = running();
+        let (entry, rx) = pending("upload");
+        let call = entry.call.clone();
+        let queued = ActiveCall::begin(&state, &call)?;
+        state.lock().pending.push_back(entry);
+        let other = Arc::new(Call::new(0));
+        let executing = ActiveCall::begin(&state, &other)?;
+        assert!(!state.lock().hold_for_update(None));
+        assert!(state.lock().accepts(&call));
+        assert!(!other.cancelled());
+        assert!(!state
+            .lock()
+            .hold_for_update(Some(std::slice::from_ref(&call.id))));
+        assert!(!other.cancelled() && !call.cancelled());
+        assert!(state
+            .lock()
+            .hold_for_update(Some(&[call.id.clone(), other.id.clone()])));
+        assert!(rx.recv().is_err());
+        assert!(other.cancelled() && call.cancelled());
+        assert_eq!(state.lock().calls.len(), 2);
+        drop(queued);
+        drop(executing);
+        assert!(state.lock().calls.is_empty());
+        let next = Arc::new(Call::new(0));
+        assert!(ActiveCall::begin(&state, &next).is_err());
+        state.lock().updating = false;
+        assert!(ActiveCall::begin(&state, &next).is_ok());
+        assert!(state.lock().hold_for_update(None));
+        assert!(ActiveCall::begin(&state, &next).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_audit_write_cannot_leave_a_new_grant_active() -> Result<()> {
+        let db = Store::memory_store()?;
+        audit::maintain(&db)?;
+        db.audit_transaction(rusqlite::TransactionBehavior::Immediate, |sql, _| {
+            sql.execute_batch(
+                "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_records
+                BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )?;
+            Ok(())
+        })?;
+        let mut live = running();
+        let (proposed, rx) = pending("new");
+        live.pending.push_back(proposed);
+        assert!(live.decide(&db, "new", Decision::Always).is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(live.settings.as_ref().unwrap().grants.is_empty());
+        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        assert!(audit::scan(&db, 0, 1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_restart_and_disable_end_session_grants_only_once() -> Result<()> {
+        for reason in ["expired", "disabled", "interrupted"] {
+            let db = Store::memory_store()?;
+            let mut live = running();
+            let (entry, rx) = pending("grant");
+            live.pending.push_back(entry);
+            live.decide(&db, "grant", Decision::Hour)?;
+            let _permit = rx.recv()?.unwrap();
+            let grant = live.settings.as_ref().unwrap().grants[0].clone();
+            let saved = serde_json::to_string(&db.snapshot()?.local)?;
+            assert!(!saved.contains(&grant.id) && !saved.contains(&grant.fingerprint));
+            match reason {
+                "expired" => {
+                    live.settings.as_mut().unwrap().grants[0].expires =
+                        Some((Instant::now(), millis()));
+                    assert!(live.expire(&db)?);
+                    assert!(!live.expire(&db)?);
+                }
+                "disabled" => live.set_enabled(&db, false)?,
+                _ => {}
+            }
+            assert!(Settings::start(&db)?.grants.is_empty());
+            assert!(Settings::start(&db)?.grants.is_empty());
+            let events = audit::scan(&db, 0, 10)?;
+            assert_eq!(events.len(), 2);
+            let (end, start) = (&events[0].1, &events[1].1);
+            assert_eq!(start.status, "granted");
+            assert_eq!(start.scope, "hour");
+            assert_eq!(end.status, reason);
+            assert_eq!(start.grant_id, end.grant_id);
+            assert_ne!(start.grant_id, grant.id);
+            assert!(start.expires_at > start.decided_at);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issued_and_reused_calls_link_to_the_original_grant_after_revocation() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let args = json!({"task":"Check access"});
+        for (id, decision) in [("first", "issued"), ("again", "reused")] {
+            let vault = db.snapshot()?;
+            let secrets = Secrets::new(&vault, &args);
+            let (mut waiting, rx) = pending(id);
+            waiting.request.task = "Check access".into();
+            let plan = agent_tools::prepare(&vault, "list_hosts", &args)?;
+            let mut log = Log::start(&db, &waiting.request, &plan, &secrets)?;
+            let permit = if decision == "issued" {
+                live.pending.push_back(waiting);
+                live.decide(&db, id, Decision::Always)?;
+                rx.recv()?.unwrap()
+            } else {
+                let restored = Settings::read(&vault)?;
+                let grant = &restored.grants[0];
+                assert!(grant.matches(&waiting.request, &waiting.origin));
+                Permit::Grant(trace::GrantUse::new(grant, false))
+            };
+            trace::authorize(&db, &mut log.0, &permit)?;
+            let result = Ok(json!([]));
+            trace::complete(&mut log.0, &result, None, Duration::ZERO, &args, &secrets);
+            log.finish(&db, &result, false, &secrets, &args)?;
+            assert_eq!(log.0.record.decision, decision);
+        }
+        let id = live.settings.as_ref().unwrap().grants[0].id.clone();
+        live.revoke(&db, &id)?;
+        let first = audit::get(&db, "first")?.unwrap().record;
+        let again = audit::get(&db, "again")?.unwrap().record;
+        assert_eq!(first.task_id, again.task_id);
+        assert!(!first.grant_id.is_empty());
+        assert_eq!(first.grant_id, again.grant_id);
+        assert_eq!(first.scope, "always");
+        assert_eq!(first.decided_at, again.decided_at);
+        assert_eq!(first.expires_at, 0);
+        let entries = audit::scan(&db, 0, 10)?;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].1.status, "revoked");
+        for (_, event) in entries {
+            assert_eq!(event.grant_id, first.grant_id);
+            assert!(!serde_json::to_string(&event)?.contains(&id));
+        }
+        assert!(!serde_json::to_string(&db.catalog()?)?.contains(&first.grant_id));
         Ok(())
     }
 }

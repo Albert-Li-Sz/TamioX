@@ -61,6 +61,7 @@ fn loopback() {
     assert!(text.contains("termready"));
     crate::session::check_loopback(&login);
     crate::agent_tools::check_loopback(&login);
+    crate::agent::check_ssh_audit(&login).unwrap();
     crate::forward::check_loopback(&login);
     if std::env::var("TAMIO_TEST_SLOW_STATS").as_deref() == Ok("1") {
         crate::monitor::check_slow_stats(&login).unwrap();
@@ -196,7 +197,7 @@ fn verified_remote() -> Result<()> {
         sftp.stat(std::path::Path::new("."))?.is_dir(),
         "SFTP unavailable"
     );
-    Ok(())
+    crate::agent::check_ssh_audit(&login)
 }
 
 fn sample(auth: Auth) -> Host {

@@ -9,7 +9,7 @@ mod runner;
 mod schema;
 mod scope;
 #[cfg(test)]
-pub(crate) use runner::check_loopback;
+pub(crate) use runner::{check_loopback, run_audit_probe};
 #[cfg(test)]
 mod tests;
 

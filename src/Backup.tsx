@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { CircleCheck, LoaderCircle } from "lucide-react"
-import { call, choosePath, t } from "./api"
+import { call, choosePath, language, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { PassphraseFields, takePassphrase } from "./Passphrase"
 import { backupChoices, backupScope, type BackupPreview } from "./backupModel"
-import type { Catalog } from "./model"
+import { bytes, type Catalog } from "./model"
 
 type BackupResult = {
   catalog: Catalog | null
@@ -15,6 +15,8 @@ type BackupResult = {
     trusted: number
     activity: number
     skippedActivity: number
+    audit: number
+    skippedAudit: number
     pendingAuth: number
     disabledStartup: number
     skippedForwards: number
@@ -44,6 +46,8 @@ function backupError(error: unknown, restore: boolean) {
       "Use at least 12 characters.",
       "The passphrases do not match.",
       "Invalid desktop backup",
+      "Incorrect backup passphrase or damaged file.",
+      "There is not enough room for this audit history. Restore without audit records or increase the audit limit.",
       "Truncated vault",
       "Backup too large",
       "Database unavailable",
@@ -127,7 +131,7 @@ export function Backup({ update }: BackupProps) {
         <div className="settingsCopy">
           {t("TamioX backup")}
           <small>
-            {t("Back up your connections and credentials. Optionally include settings, trusted host keys and activity.")}
+            {t("Back up your connections and credentials. Optionally include settings, trusted host keys, activity and MCP audit records.")}
           </small>
         </div>
         <div className="settingsActions">
@@ -163,6 +167,7 @@ function ReviewBackup({ preview }: { preview: BackupPreview }) {
     <>
       <strong>{t("Missing records to restore")} · {preview.added}</strong>
       <p>{t("Review the backup within five minutes. Local permissions, automatic login and sync credentials stay on this device.")}</p>
+      {preview.temporary && <p className="syncWarning">{t("Temporary vault. Sync is off. Export a backup before quitting or your changes will be lost.")}</p>}
       {preview.newVault && <p className="syncWarning">{t("TamioX will open a new database with a new system key. The previous database and its key will stay in place.")}</p>}
       {preview.conflicts.length > 0 && (
         <>
@@ -180,6 +185,22 @@ function ReviewBackup({ preview }: { preview: BackupPreview }) {
       )}
       {preview.activity > 0 && (
         <Option name="activity">{t("Add missing activity, including commands and output")} · {preview.activity}</Option>
+      )}
+      {preview.audit && preview.audit.count > 0 && (
+        <>
+          <Option name="audit">
+            {t("Import MCP audit records")} · {preview.audit.count} · {bytes(preview.audit.bytes)}
+            <br />
+            {new Date(preview.audit.from).toLocaleString(language)} – {new Date(preview.audit.to).toLocaleString(language)}
+            {preview.audit.devices.length > 0 && (
+              <>
+                <br />
+                {t("Source devices")} · <bdi>{preview.audit.devices.join(", ")}{preview.audit.moreDevices && "…"}</bdi>
+              </>
+            )}
+          </Option>
+          <p>{t("Historical approvals grant no permissions. Duplicate or expired records are skipped. Expired output is removed according to the destination vault’s retention settings.")}</p>
+        </>
       )}
       {preview.startup > 0 && (
         <Option name="startup">{t("Allow matching startup snippets to run on login for restored servers")} · {preview.startup}</Option>
@@ -275,7 +296,7 @@ function BackupDialog({ restore, update, close, recovery = false }: BackupProps 
     }
   }
 
-  const changed = review && (review.added || review.replaced || review.settings || review.trusted || review.activity)
+  const changed = review && (review.added || review.replaced || review.settings || review.trusted || review.activity || review.audit)
   const notes = [
     ["Records added", review?.added],
     ["Records replaced", review?.replaced],
@@ -283,6 +304,8 @@ function BackupDialog({ restore, update, close, recovery = false }: BackupProps 
     ["Host keys trusted", review?.trusted],
     ["Activity steps added", review?.activity],
     ["Activity steps skipped", review?.skippedActivity],
+    ["MCP audit records imported", review?.audit],
+    ["Duplicate or expired audit records skipped", review?.skippedAudit],
     ["Servers that need authentication setup", review?.pendingAuth],
     ["Servers that need local approval", review?.pendingLocal],
     ["Identities with automatic login disabled", review?.disabledAutomatic],
@@ -362,6 +385,11 @@ function BackupDialog({ restore, update, close, recovery = false }: BackupProps 
                   <Option name="settings">{t("Include app and terminal preferences, excluding shortcuts and device permissions")}</Option>
                   <Option name="known">{t("Include trusted host keys for individual review")}</Option>
                   <Option name="activity">{t("Include completed activity. Commands and output may contain sensitive data.")}</Option>
+                  <Option name="audit">
+                    {t("Include completed MCP audit records with approval history and full redacted output.")}
+                    <br />
+                    {t("This may create a large backup that older versions cannot read.")}
+                  </Option>
                 </>
               )}
               {error && (

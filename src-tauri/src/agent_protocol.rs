@@ -198,6 +198,37 @@ struct Session {
 }
 
 impl Session {
+    // A syntactically valid call can be rejected before it reaches a worker.
+    // Never persist the frame, JSON-RPC ID or the unvalidated arguments.
+    async fn rejected(
+        &self,
+        client: Option<&str>,
+        origin: &Origin,
+        tool: String,
+        reply: Value,
+    ) -> Result<Value> {
+        let app = self.app.clone();
+        let origin = origin.clone();
+        let name = client.unwrap_or_default().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let db = crate::store(&app)?;
+            let vault = db.snapshot()?;
+            super::trace::reject(
+                db,
+                &name,
+                &origin,
+                &tool,
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Invalid MCP request"),
+                &super::Secrets::new(&vault, &Value::Null),
+            )?;
+            super::trace::changed(&app);
+            Ok(reply)
+        })
+        .await?
+    }
+
     fn close_input(&self) {
         let agent = self.app.state::<Agent>();
         let mut live = agent.lock();
@@ -257,6 +288,11 @@ pub(super) async fn serve(
                     continue;
                 }
                 let action = frame(&line, &mut discarding, &mut client);
+                let rejected = match &action {
+                    Action::Reply(reply) if reply["error"].is_object() && line.len() as u64 <= MAX_REQUEST =>
+                        rejected_method(&line),
+                    _ => None,
+                };
                 line.clear();
                 match action {
                     Action::Ignore => continue,
@@ -266,11 +302,14 @@ pub(super) async fn serve(
                         }
                         continue;
                     }
-                    Action::Reply(reply) => reply,
+                    Action::Reply(reply) => match rejected {
+                        Some(method) => session.rejected(client.as_deref(), &origin, method.into(), reply).await?,
+                        None => reply,
+                    },
                     Action::Invoke { id, tool, args, resource } => {
                         let key = id.to_string();
                         let agent = session.app.state::<Agent>();
-                        if session.pending.contains_key(&key) {
+                        let reply = if session.pending.contains_key(&key) {
                             error(&id, -32600, "Duplicate request ID")
                         } else if session.pending.len() >= 8 {
                             error(&id, -32000, "At most 8 pending requests per connection. Wait for a reply and retry.")
@@ -282,13 +321,14 @@ pub(super) async fn serve(
                             let origin = origin.clone();
                             jobs.spawn_blocking(move || {
                                 let _permit = permit;
-                                let result = super::execute(&app, call, &name, &origin, &tool, &args);
+                                let result = super::execute(&app, call, &name, &origin, &tool, &args, resource);
                                 (key, output(&id, resource, result))
                             });
                             continue;
                         } else {
                             error(&id, -32000, "All 32 server workers are busy. Wait for a reply and retry.")
-                        }
+                        };
+                        session.rejected(client.as_deref(), &origin, tool, reply).await?
                     }
                 }
             }
@@ -304,12 +344,31 @@ pub(super) async fn serve(
     Ok(())
 }
 
+fn rejected_method(line: &[u8]) -> Option<&'static str> {
+    let message: Value = serde_json::from_slice(line).ok()?;
+    match message["method"].as_str()? {
+        "tools/call" => Some("tools/call"),
+        "resources/read" => Some("resources/read"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rpc(client: &mut Option<String>, message: Value) -> Action {
         parse(&message.to_string().into_bytes(), client)
+    }
+
+    #[test]
+    fn invalid_invocations_are_classified_without_saving_arguments() {
+        for method in ["tools/call", "resources/read"] {
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[123]});
+            assert_eq!(rejected_method(raw.to_string().as_bytes()), Some(method));
+        }
+        assert_eq!(rejected_method(br#"{"method":"ping"}"#), None);
+        assert_eq!(rejected_method(b"not a request"), None);
     }
 
     #[test]

@@ -62,14 +62,16 @@ import {
 import { Sidebar } from "./Sidebar"
 import type { SettingsSection } from "./Settings"
 import type { Shell } from "./Terminal"
-import { checkForUpdates, prepareUpdateOnQuit, UpdateDialog, useUpdateChecks } from "./Updates"
+import { checkForUpdates, plannedUpdate, UpdateDialog, useUpdateChecks } from "./Updates"
+import { useUpdateWait } from "./UpdateWait"
 import { useTray } from "./useTray"
 import { HostActions, WorkspaceToolbar } from "./WorkspaceToolbar"
 
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })))
 const SettingsPage = lazy(() => import("./Settings").then((m) => ({ default: m.SettingsPage })))
+const Audit = lazy(() => import("./Audit").then((m) => ({ default: m.Audit })))
 const mac = navigator.platform.startsWith("Mac")
-const mainPlaces = ["home", ...Object.keys(kindsMap), "settings"]
+const mainPlaces = ["home", ...Object.keys(kindsMap), "audit", "settings"]
 
 function App() {
   const [welcome, setWelcome] = useState(
@@ -122,7 +124,17 @@ function App() {
   }
   const forwards = useForwards(report)
   useTray(catalog, readings, shells, !background && shells.some((s) => s.id === page))
-  useUpdateChecks(loaded && !welcome)
+  const updateWait = useUpdateWait((active) => {
+    const sessions = shells.filter((s) => states[s.id] !== "ended")
+      .map((s) => ({ id: s.id, label: terminalLabel(s) }))
+    const routes = active.map((id) => {
+      const rule = catalog.forwards.find((r) => r.id === id)
+      const description = rule && forwardDescription(rule, forwards.boundPorts[id], prefs.redact !== "none", t)
+      return { id: "forward-" + id, label: description || t("Port Forward") }
+    })
+    return [...sessions, ...routes]
+  })
+  useUpdateChecks(loaded && !welcome, () => void requestQuit())
   const owners = ownersFor(catalog, shells, files, monitors)
   const owner = owners.find((o) => o.routes.some((r) => r.id === page))
   const selectedShell = shells.find((s) => s.id === page)
@@ -250,6 +262,7 @@ function App() {
     if (files.length && hasActiveTransfers()) return transferQueue.subscribe(closeIdle)
   }, [background, files, monitors])
   useNativeEvent("app-quit", () => void requestQuit())
+  useNativeEvent<string>("audit-error", report)
   useNativeEvent<string>("navigation", navigate)
   useEffect(() => {
     const handle = (e: Event) => report((e as CustomEvent).detail)
@@ -737,6 +750,11 @@ function App() {
     if (quitting.current) return
     quitting.current = true
     try {
+      const plan = plannedUpdate()
+      if (plan) {
+        await updateWait.install(plan)
+        return
+      }
       const transfers = hasActiveTransfers()
       const live = shells.length > 0 || Object.keys(forwards.active).length > 0 || !!snippet
       if (
@@ -758,7 +776,6 @@ function App() {
         setBusy("")
       }
       checkTransferRecovery()
-      await prepareUpdateOnQuit()
       await call("quit_app")
     } catch (e) {
       report(e)
@@ -825,7 +842,7 @@ function App() {
     function key(e: KeyboardEvent) {
       if (e.defaultPrevented || e.isComposing || document.querySelector("dialog[open]")) return
       const target = e.target as Element
-      if (e.key === "Escape" && main && page !== "settings") {
+      if (e.key === "Escape" && main && page !== "settings" && page !== "audit") {
         if (target?.closest(".search")) changeSearch("")
         else if (!target?.closest("input,textarea,select,[contenteditable=true]")) select([])
         return
@@ -879,7 +896,7 @@ function App() {
         updates={checkForUpdates}
       />
       <div className="main">
-        {page !== "settings" && (
+        {page !== "settings" && page !== "audit" && (
           <WorkspaceToolbar
             page={page}
             sidebar={sidebar}
@@ -971,6 +988,11 @@ function App() {
             forwardErrors={forwards.forwardErrors}
             boundPorts={forwards.boundPorts}
           />
+        )}
+        {page === "audit" && loaded && (
+          <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
+            <Audit sidebarCollapsed={!sidebar} onToggleSidebar={toggleSidebar} temporary={catalog.temporary} />
+          </Suspense>
         )}
         {page === "settings" && loaded && (
           <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
@@ -1102,6 +1124,7 @@ function App() {
       {welcome && !background && <Welcome accept={() => setWelcome(false)} />}
       {clipboard.notice}
       {dialog}
+      {updateWait.prompt}
       {busy && (
         <div role="status" className="notice">
           {busy}

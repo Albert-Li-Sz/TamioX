@@ -2,8 +2,9 @@
 # Distribution builds only. Keep ordinary test jobs free of signing credentials.
 set -euo pipefail
 umask 077
-[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == macOS ]]
-[[ "$GITHUB_REF" == refs/tags/v* && "$TAMIOX_APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+# On macOS Bash 3, a failed [[ ... ]] test alone does not abort under set -e.
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == macOS ]] || exit 1
+[[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ && "$TAMIOX_APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || exit 1
 : "${DEVELOPER_ID_P12:?Missing Developer ID Application certificate}"
 : "${DEVELOPER_ID_P12_PASSWORD:?Missing certificate password}"
 : "${NOTARY_APPLE_ID:?Missing notary account}"
@@ -28,7 +29,7 @@ unset DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
 identity=$(security find-identity -v -p codesigning "$keychain" | \
   awk -v team="($TAMIOX_APPLE_TEAM_ID)" '/Developer ID Application:/ && index($0, team) { print $2 }')
-[[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]]
+[[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || exit 1
 umask 022
 
 notarize() {

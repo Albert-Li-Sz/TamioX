@@ -4,7 +4,12 @@ import { memo, useEffect, useState, useSyncExternalStore } from "react"
 import { call, desktop, language, openUrl, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { bytes } from "./model"
-import { createUpdateCenter, relativeCheckTime, selectedPackage } from "./updateState"
+import {
+  canApply, createUpdateCenter, relativeCheckTime, reminderPending, selectedPackage,
+  type InstallOption, type InstallOutcome,
+} from "./updateState"
+// The sidebar can open this dialog before the lazy Settings page loads.
+import "./settings.css"
 import "./updates.css"
 
 const center = createUpdateCenter(
@@ -14,12 +19,15 @@ const center = createUpdateCenter(
     download: (name, progress) => call("download_update", { name, progress: new Channel(progress) }),
     cancel: () => call("cancel_update"),
     open: (name, reveal) => call("open_update", { name, reveal }),
-    installOnQuit: (name, expected) => call("install_update_on_quit", { name, expected }),
+    installOnQuit: (name, expected, restart) => call("install_update_on_quit", { name, expected, restart }),
   },
   localStorage,
 )
 
-export function useUpdateChecks(enabled = true) {
+export function useUpdateChecks(enabled = true, requestRestart?: () => void) {
+  useEffect(() => {
+    if (enabled && desktop && requestRestart) return center.onRestart(requestRestart)
+  }, [enabled, requestRestart])
   useEffect(() => {
     if (!enabled || !desktop) return
     const scheduled = () => void center.check(true)
@@ -34,27 +42,63 @@ export function useUpdateChecks(enabled = true) {
 }
 
 export const prepareUpdateOnQuit = center.prepareQuit
+export const plannedUpdate = center.plannedUpdate
+export const cancelPlannedUpdate = center.cancelPlan
 
 export function checkForUpdates() {
-  return center.showDialog(true)
+  return center.showDialog(!plannedUpdate())
 }
 
 export function UpdateNotice({ onOpen }: { onOpen: () => void }) {
-  const { release, current, prefs } = useSyncExternalStore(center.subscribe, center.snapshot)
+  const view = useSyncExternalStore(center.subscribe, center.snapshot)
+  const { release, current, prefs, outcome, plan } = view
   const version = release?.version || (current && prefs.offered)
-  if (!version) return null
+  if (!outcome && (!version || (!plan && reminderPending(view)))) return null
+  const label = outcome ? t("Update result") : plan ? t("Update scheduled") : t("New version available")
   return (
-    <button className="updateNotice" title={t("Show what’s new and update")} onClick={onOpen}>
+    <button className="updateNotice" title={outcome ? outcomeMessage(outcome) : t("Show what’s new and update")}
+      onClick={outcome ? () => center.showDialog() : onOpen}>
       <CircleArrowDown aria-hidden="true" />
       <span>
-        {t("New version available")}
-        <small>TamioX {version}</small>
+        {label}
+        <small>TamioX {outcome?.version ?? version}</small>
       </span>
     </button>
   )
 }
 
 const formats = { deb: "DEB", appimage: "AppImage", msi: "MSI", dmg: "DMG" }
+const methods: InstallOption[] = ["restart", "quit", "later"]
+
+function optionLabel(method: InstallOption) {
+  if (method === "restart") return t("Update and restart")
+  if (method === "quit") return t("Install on quit")
+  return t("Remind me later")
+}
+
+function outcomeMessage(outcome: InstallOutcome) {
+  const messages = {
+    installed: t("TamioX {version} was installed."),
+    cancelled: t("Installation of TamioX {version} was cancelled."),
+    failed: t("Could not install TamioX {version}. Check for updates to try again."),
+    unknown: t("Could not confirm installation of TamioX {version}. Check the installed version."),
+    restartFailed: t("TamioX {version} was installed but could not restart automatically."),
+    rebootRequired: t("Restart Windows to finish installing TamioX {version}."),
+  }
+  return messages[outcome.state].replace("{version}", outcome.version)
+}
+
+function Outcome({ outcome }: { outcome: InstallOutcome }) {
+  return (
+    <div className="settingsRow updateOutcome">
+      <div className="settingsCopy" role="status">
+        {t("Update result")}
+        <small>{outcomeMessage(outcome)}</small>
+      </div>
+      <button className="settingsButton" onClick={center.dismissOutcome}>{t("Dismiss")}</button>
+    </div>
+  )
+}
 
 function LastCheck({ last }: { last: number }) {
   const [, tick] = useState(0)
@@ -68,7 +112,9 @@ function LastCheck({ last }: { last: number }) {
   const locale = language === "zh" ? "zh-CN" : "en"
   return (
     <time dateTime={new Date(last).toISOString()} title={new Date(last).toLocaleString(locale)}>
-      {t("Last checked {time}.").replace("{time}", relativeCheckTime(last, locale))}
+      {Date.now() - last < 60_000
+        ? t("Checked just now.")
+        : t("Last checked {time}.").replace("{time}", relativeCheckTime(last, locale))}
     </time>
   )
 }
@@ -78,6 +124,8 @@ export function Updates() {
   const { automatic, prefs, busy, release } = view
   const checkLabel = t("Check for updates automatically")
   const downloadLabel = t("Download updates automatically")
+  const option = t("Default installation option")
+  const applyLabel = t("Apply the selected option automatically")
   return (
     <>
       <div className="settingsRow" id="update-settings">
@@ -102,7 +150,7 @@ export function Updates() {
       <div className="settingsRow">
         <div className="settingsCopy">
           {downloadLabel}
-          <small>{t("Download the package in the background. You choose when to install it.")}</small>
+          <small>{t("Download new versions in the background.")}</small>
         </div>
         <input
           className="settingsSwitch"
@@ -114,6 +162,42 @@ export function Updates() {
           onChange={(e) => center.setDownloads(e.target.checked)}
         />
       </div>
+      {automatic && view.canInstall && (
+        <>
+          <div className="settingsRow">
+            <div className="settingsCopy">
+              {option}
+              <small>
+                {prefs.method === "later"
+                  ? t("Hide the sidebar reminder for 24 hours. You can still check manually.")
+                  : t("TamioX waits for tasks to finish and asks before closing connections.")}
+              </small>
+            </div>
+            <select aria-label={option} value={prefs.method} onChange={(e) => center.setMethod(e.target.value)}>
+              {methods.map((method) => <option key={method} value={method}>{optionLabel(method)}</option>)}
+            </select>
+          </div>
+          <div className="settingsRow">
+            <div className="settingsCopy">
+              {applyLabel}
+              <small>
+                {prefs.autoApply
+                  ? t("Applies to verified downloads, including manual downloads. System approval may be required.")
+                  : t("Confirm your choice for each version.")}
+              </small>
+            </div>
+            <input
+              className="settingsSwitch"
+              type="checkbox"
+              role="switch"
+              aria-label={applyLabel}
+              checked={prefs.autoApply}
+              onChange={(e) => center.setAutoApply(e.target.checked)}
+            />
+          </div>
+        </>
+      )}
+      {view.outcome && <Outcome outcome={view.outcome} />}
       <div className="settingsRow">
         <div className="settingsCopy">
           {t("Check now")}
@@ -123,7 +207,7 @@ export function Updates() {
           </small>
           {view.current && prefs.offered && (
             <small>
-              {t("New version available")} · TamioX {prefs.offered}
+              {view.plan ? t("Update scheduled") : t("New version available")} · TamioX {prefs.offered}
             </small>
           )}
         </div>
@@ -183,10 +267,12 @@ function UpdateDetails() {
   const { busy, received, release } = view
   const [linkError, setLinkError] = useState(false)
   const item = selectedPackage(view)
-  const canOpen = item?.format === "msi" || item?.format === "dmg"
+  const installable = canApply(view)
+  const canOpen = (item?.format === "msi" && !installable) || item?.format === "dmg"
   const downloading = busy === "downloading" || busy === "cancelling"
   return (
     <>
+      {view.outcome && <Outcome outcome={view.outcome} />}
       <div className="settingsRow">
         <div className="settingsCopy" role="status">
           <strong>TamioX {view.current}</strong>
@@ -237,7 +323,7 @@ function UpdateDetails() {
                 {release.packages.length > 1 && (
                   <select
                     aria-label={t("Package format")}
-                    disabled={!!busy}
+                    disabled={!!busy || !!view.plan}
                     value={item.format}
                     onChange={(e) => center.choose(e.target.value)}
                   >
@@ -264,26 +350,45 @@ function UpdateDetails() {
                   {release.signed
                     ? t("The publisher’s signature and the package checksum are verified.")
                     : t("The checksum confirms file integrity. It does not verify the publisher’s signature.")}
-                  {item.format === "appimage" &&
+                  {item.format === "dmg" && !release.canInstallOnQuit &&
+                    " " + t("Open the disk image and drag TamioX to Applications to install manually.")}
+                  {!installable && item.format === "appimage" &&
                     " " +
                       t(
                         "Move the AppImage to a permanent folder and grant execute permission before opening it.",
                       )}
-                  {item.format === "deb" &&
+                  {!installable && item.format === "deb" &&
                     " " + t("Open the DEB in your system package manager to install it.")}
+                  {installable && !view.plan &&
+                    " " + t("TamioX waits for tasks to finish and asks before closing connections.")}
                 </small>
               )}
               {item.ready && release.signed && release.canInstallOnQuit && item.format === "dmg" && (
                 <label className="updateInstall">
                   <input
                     type="checkbox"
-                    checked={view.installOnQuit}
+                    checked={!!view.plan}
                     disabled={!!busy}
                     onChange={(event) => center.setInstallOnQuit(event.target.checked)}
                   />
                   {t("Install this version when I quit TamioX")}
                 </label>
               )}
+              {installable && view.plan && !view.plan.restart && (
+                <div className="updateScheduled">
+                  <span role="status">{t("This version will be installed when you quit TamioX.")}</span>
+                  <button className="settingsButton" disabled={!!busy} onClick={center.cancelPlan}>
+                    {t("Cancel scheduled update")}
+                  </button>
+                </div>
+              )}
+              {!item.ready && item.canInstall && release.signed && view.canInstall && view.prefs.autoApply &&
+                view.prefs.pausedVersion !== release.version && (
+                  <small className="updateGuidance">
+                    {t("After verification, TamioX will apply your selected option.")}
+                    {" "}<strong>{optionLabel(view.prefs.method)}</strong>
+                  </small>
+                )}
               {downloading && (
                 <div className="updateProgress">
                   <progress value={received} max={item.size} aria-label={t("Downloading update")} />
@@ -292,7 +397,7 @@ function UpdateDetails() {
                   </small>
                 </div>
               )}
-              <div className="settingsActions">
+              <div className="settingsActions updateActions">
                 {downloading ? (
                   <button
                     key="cancel"
@@ -313,6 +418,29 @@ function UpdateDetails() {
                       <FolderOpen aria-hidden="true" />
                       {t("Show in folder")}
                     </button>
+                    {installable && !view.plan && (
+                      <div className="updateChoices">
+                        {methods.map((method) => (
+                          <button key={method}
+                            className={method === view.prefs.method ? "primary" : "settingsButton"}
+                            disabled={!!busy}
+                            onClick={() => center.apply(method)}
+                            title={method === "later"
+                              ? t("Hide the sidebar reminder for 24 hours. You can still check manually.")
+                              : undefined}
+                          >
+                            {optionLabel(method)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {!installable && !view.plan && (
+                      <button className="settingsButton" disabled={!!busy}
+                        title={t("Hide the sidebar reminder for 24 hours. You can still check manually.")}
+                        onClick={() => center.apply("later")}>
+                        {optionLabel("later")}
+                      </button>
+                    )}
                     {canOpen && (
                       <button
                         key="open"

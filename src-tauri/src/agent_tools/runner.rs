@@ -340,6 +340,44 @@ impl Batch<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn run_audit_probe(
+    db: &crate::store::Store,
+    approved: &Vault,
+    plan: &super::Plan,
+    active: &Active<'_>,
+) -> Result<Value> {
+    // The SSH fixtures have an isolated store and no Tauri window. Use the
+    // same reviewed script, trust checks, transport and output handling.
+    let current = db.snapshot()?;
+    super::scope::execution(approved, &current, plan)?;
+    let (super::Action::Run(command), [id]) = (&plan.action, plan.hosts.as_slice()) else {
+        bail!("Expected one approved SSH command");
+    };
+    let host = current.host(id)?;
+    let (script, input) = command.transport();
+    let started = Instant::now();
+    let mut tail = Tail::new(PER_HOST);
+    ensure!(active(), "Cancelled");
+    let session = current.login(id)?.connect()?;
+    let code = execute(
+        &session,
+        &script,
+        input,
+        started + Duration::from_secs(command.timeout),
+        &mut tail,
+        active,
+    )?;
+    let (output, truncated) = tail.finish(&current);
+    Ok(Value::Array(vec![run_result(
+        host,
+        Ok(code),
+        &output,
+        truncated,
+        started.elapsed().as_secs_f64(),
+    )]))
+}
+
+#[cfg(test)]
 pub(crate) fn check_loopback(login: &crate::ssh::Login) {
     let invoke = |script: &str, limit: Duration, active: &Active<'_>| {
         let session = login.connect().unwrap();

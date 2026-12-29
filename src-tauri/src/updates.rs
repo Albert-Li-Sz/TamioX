@@ -30,8 +30,15 @@ const MAX_CHECKSUMS: u64 = 128 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const UPDATE_KEY: Option<&str> = option_env!("TAMIOX_UPDATE_PUBLIC_KEY");
 const SIGNATURE: &str = "The update signature is missing or invalid.";
+#[cfg(target_os = "macos")]
 const INSTALL: &str =
     "Could not install this update. Open the verified disk image to install it manually.";
+#[cfg(any(target_os = "linux", windows))]
+const PREPARE: &str =
+    "Could not prepare this update for installation. Check your permissions and try again.";
+const MANUAL: &str = "This package cannot be installed automatically. Open the verified download to install it manually.";
+const BUSY: &str = "An update operation is already in progress.";
+const IDENTIFIER: &str = "com.albertli.tamiox";
 
 const NETWORK: &str =
     "Could not fetch the update from GitHub. Check your connection and try again.";
@@ -62,7 +69,7 @@ struct Asset {
     digest: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Format {
     Msi,
@@ -71,13 +78,35 @@ enum Format {
     AppImage,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Package {
     name: String,
     format: Format,
     size: u64,
     sha256: String,
     ready: bool,
+    can_install: bool,
+}
+
+// Retain the exact signed bytes in native memory so an offline installation
+// can verify the publisher again, even after the original process has quit.
+#[derive(Clone, Serialize, Deserialize)]
+struct SignedManifest {
+    checksums: String,
+    signature: Vec<u8>,
+}
+
+impl SignedManifest {
+    fn verify(&self, key: &str, item: &Package) -> Result<()> {
+        ensure!(self.checksums.len() <= MAX_CHECKSUMS as usize, SIGNATURE);
+        verify_signature(key, self.checksums.as_bytes(), &self.signature)?;
+        ensure!(
+            checksum_for(&self.checksums, &item.name)? == item.sha256,
+            CORRUPT
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -89,13 +118,35 @@ pub struct Update {
     packages: Vec<Package>,
     signed: bool,
     can_install_on_quit: bool,
+    #[serde(skip)]
+    manifest: Option<SignedManifest>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum InstallState {
+    Installed,
+    Cancelled,
+    Failed,
+    Unknown,
+    RestartFailed,
+    RebootRequired,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallOutcome {
+    version: String,
+    state: InstallState,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     current: String,
     automatic: bool,
     release: Option<Update>,
+    can_install: bool,
+    outcome: Option<InstallOutcome>,
 }
 
 // A webview may select an offered file by name. Native metadata determines
@@ -104,13 +155,19 @@ pub struct Status {
 pub struct UpdateCenter {
     release: Mutex<Option<Update>>,
     cancellation: AtomicUsize,
+    #[cfg(any(windows, target_os = "linux"))]
+    prepared: Mutex<Option<handoff::Prepared>>,
 }
 
 impl UpdateCenter {
     fn lock(&self) -> Result<MutexGuard<'_, Option<Update>>> {
-        self.release
-            .try_lock()
-            .map_err(|_| anyhow!("An update operation is already in progress."))
+        let guard = self.release.try_lock().map_err(|_| anyhow!(BUSY))?;
+        #[cfg(any(windows, target_os = "linux"))]
+        ensure!(
+            self.prepared.lock().map_err(|_| anyhow!(BUSY))?.is_none(),
+            BUSY
+        );
+        Ok(guard)
     }
 }
 
@@ -272,20 +329,28 @@ fn load_checksums(
     release: &GitHubRelease,
     key: Option<&str>,
     fetch_asset: &mut impl FnMut(&str) -> Result<Vec<u8>>,
-) -> Result<String> {
+) -> Result<(String, Option<SignedManifest>)> {
     let manifest = asset(release, "SHA256SUMS", MAX_CHECKSUMS)?.ok_or_else(|| anyhow!(NO_HASH))?;
     let data = fetch_asset(&manifest.browser_download_url)?;
     ensure!(data.len() as u64 == manifest.size, NO_HASH);
     if let Some(hash) = digest(manifest)? {
         ensure!(hex(&Sha256::digest(&data)) == hash, NO_HASH);
     }
-    if let Some(key) = key {
+    let checksums = String::from_utf8(data).map_err(|_| anyhow!(NO_HASH))?;
+    let manifest = if let Some(key) = key {
         let signature = asset(release, "SHA256SUMS.sig", 64)?
             .filter(|file| file.size == 64)
             .ok_or_else(|| anyhow!(SIGNATURE))?;
-        verify_signature(key, &data, &fetch_asset(&signature.browser_download_url)?)?;
-    }
-    String::from_utf8(data).map_err(|_| anyhow!(NO_HASH))
+        let signature = fetch_asset(&signature.browser_download_url)?;
+        verify_signature(key, checksums.as_bytes(), &signature)?;
+        Some(SignedManifest {
+            checksums: checksums.clone(),
+            signature,
+        })
+    } else {
+        None
+    };
+    Ok((checksums, manifest))
 }
 
 fn select_release(
@@ -308,6 +373,7 @@ fn select_release(
 
     let mut packages = Vec::new();
     let mut sums = None;
+    let mut manifest = None;
     for (format, suffix) in targets {
         let name = format!("TamioX_{version}_{suffix}");
         let Some(file) = asset(&release, &name, MAX_PACKAGE)? else {
@@ -318,7 +384,9 @@ fn select_release(
             // Bind the checksum to this exact version and platform. Even a
             // valid API digest cannot override the publisher's manifest.
             if sums.is_none() {
-                sums = Some(load_checksums(&release, key, &mut fetch_sums)?);
+                let (checksums, proof) = load_checksums(&release, key, &mut fetch_sums)?;
+                sums = Some(checksums);
+                manifest = proof;
             }
             let hash = checksum_for(sums.as_deref().unwrap_or_default(), &name)?;
             ensure!(api_hash.is_none_or(|api| api == hash), NO_HASH);
@@ -332,6 +400,7 @@ fn select_release(
             size: file.size,
             sha256,
             ready: false,
+            can_install: false,
         });
     }
     let body = release.body.unwrap_or_default();
@@ -340,7 +409,8 @@ fn select_release(
         version: version.to_owned(),
         notes_truncated: notes.len() < body.len(),
         notes,
-        signed: key.is_some() && sums.is_some(),
+        signed: manifest.is_some(),
+        manifest,
         can_install_on_quit: false,
         packages,
     }))
@@ -362,11 +432,30 @@ fn cache_dir(app: &AppHandle) -> Result<PathBuf> {
         .recursive(true)
         .create(&dir)
         .map_err(|_| anyhow!(STORAGE))?;
-    ensure!(
-        fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()),
-        STORAGE
-    );
+    ensure!(private_cache(&dir), STORAGE);
     Ok(dir)
+}
+
+fn private_cache(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and has no failure mode.
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            == 0
+    }
 }
 
 impl Package {
@@ -412,13 +501,26 @@ impl Package {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(
-                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-            );
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            };
+            options
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut file = options.open(path).map_err(|_| anyhow!(CORRUPT))?;
         let meta = file.metadata().map_err(|_| anyhow!(CORRUPT))?;
         ensure!(meta.is_file() && meta.len() == self.size, CORRUPT);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    == 0,
+                CORRUPT
+            );
+        }
         self.copy_verified(&mut file, io::sink(), |_| Ok(()))
             .map_err(|_| anyhow!(CORRUPT))?;
         Ok(file)
@@ -494,19 +596,47 @@ fn package<'a>(release: &'a mut Option<Update>, name: &str) -> Result<(&'a str, 
 
 fn automatic_updates(app: &AppHandle) -> bool {
     !cfg!(debug_assertions)
-        && app.config().identifier == "com.albertli.tamiox"
+        && app.config().identifier == IDENTIFIER
         && !std::env::args_os().any(|arg| arg == "--mcp" || arg == "--mcp-host")
 }
 
+fn can_install(app: &AppHandle, format: Format) -> bool {
+    if UPDATE_KEY.is_none() || !automatic_updates(app) {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        platform::supported(format)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Preserve the existing one-off opt-in for notarized builds only.
+        // Independent update signing alone cannot authorize a bundle swap.
+        format == Format::Dmg && mac_install::supported(app)
+    }
+}
+
 #[tauri::command]
-pub fn update_status(app: AppHandle) -> Reply<Status> {
-    let center = app.state::<UpdateCenter>();
-    let release = center.lock().map_err(crate::message)?.clone();
-    Ok(Status {
-        current: app.package_info().version.to_string(),
-        automatic: automatic_updates(&app),
-        release,
+pub async fn update_status(app: AppHandle) -> Reply<Status> {
+    blocking(move || {
+        let center = app.state::<UpdateCenter>();
+        let release = center.lock()?.clone();
+        let can_install = packages(std::env::consts::OS, std::env::consts::ARCH, false)
+            .iter()
+            .any(|(format, _)| *format != Format::Dmg && can_install(&app, *format));
+        #[cfg(any(windows, target_os = "linux"))]
+        let outcome = automatic_updates(&app).then(handoff::take_result).flatten();
+        #[cfg(target_os = "macos")]
+        let outcome = None;
+        Ok(Status {
+            current: app.package_info().version.to_string(),
+            automatic: automatic_updates(&app),
+            can_install,
+            release,
+            outcome,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -537,6 +667,8 @@ pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
             }
             let dir = cache_dir(&app)?;
             for item in &mut update.packages {
+                item.can_install =
+                    item.format != Format::Dmg && update.signed && can_install(&app, item.format);
                 item.ready = item.verified(&dir.join(&item.name)).is_ok();
             }
         }
@@ -550,36 +682,124 @@ pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
 #[path = "updates_mac.rs"]
 mod mac_install;
 
+#[cfg(any(windows, target_os = "linux", test))]
+#[path = "updates_handoff.rs"]
+mod handoff;
+#[cfg(windows)]
+#[path = "updates_windows.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+#[path = "updates_linux.rs"]
+mod platform;
+
+pub fn run_helper(identifier: &str) -> bool {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--update-helper")) {
+        return false;
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if identifier == IDENTIFIER && !cfg!(debug_assertions) && std::env::args_os().len() == 2 {
+        if let Some(key) = UPDATE_KEY {
+            let _ = handoff::run(key);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = identifier;
+    true
+}
+
+// An unexpected exit or a reload must not turn a prepared update into consent.
+pub fn finish_exit(app: &AppHandle) {
+    #[cfg(any(windows, target_os = "linux"))]
+    if app
+        .state::<crate::desktop::Desktop>()
+        .closing
+        .load(Ordering::Acquire)
+    {
+        let center = app.state::<UpdateCenter>();
+        let prepared = center.prepared.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(prepared) = prepared {
+            prepared.commit();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app;
+}
+
+impl Update {
+    fn verified_selection(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<&Package> {
+        let item = self
+            .packages
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| anyhow!(STALE))?;
+        ensure!(
+            item.ready && expected.is_none_or(|hash| hash == item.sha256),
+            STALE
+        );
+        match (&self.manifest, key) {
+            (Some(proof), Some(key)) if self.signed => proof.verify(key, item)?,
+            (None, None) if !self.signed => (),
+            _ => anyhow::bail!(SIGNATURE),
+        }
+        Ok(item)
+    }
+}
+
 #[tauri::command]
-pub async fn install_update_on_quit(app: AppHandle, name: String, expected: String) -> Reply<()> {
+pub async fn install_update_on_quit(
+    app: AppHandle,
+    name: String,
+    expected: String,
+    restart: Option<bool>,
+) -> Reply<()> {
+    #[cfg(any(windows, target_os = "linux"))]
+    let generation = app
+        .state::<UpdateCenter>()
+        .cancellation
+        .load(Ordering::Acquire);
     blocking(move || {
         let center = app.state::<UpdateCenter>();
         let mut active = center.lock()?;
-        ensure!(
-            UPDATE_KEY.is_some()
-                && active
-                    .as_ref()
-                    .is_some_and(|update| update.signed && update.can_install_on_quit),
-            INSTALL
-        );
-        let (_version, item) = package(&mut active, &name)?;
-        // The frontend only echoes the identifier of the package the user
-        // approved. Verification always uses the native signed metadata.
-        ensure!(
-            item.ready && item.format == Format::Dmg && item.sha256 == expected,
-            STALE
-        );
+        let update = active.as_ref().ok_or_else(|| anyhow!(STALE))?;
+        let item = update.verified_selection(&name, Some(&expected), UPDATE_KEY)?;
+        ensure!(update.signed && can_install(&app, item.format), MANUAL);
+        let cache = cache_dir(&app)?;
+        let path = cache.join(&item.name);
+        if let Err(err) = item.verified(&path) {
+            package(&mut active, &name)?.1.ready = false;
+            return Err(err);
+        }
         #[cfg(target_os = "macos")]
         {
-            let path = cache_dir(&app)?.join(&item.name);
-            let result = mac_install::install(&app, item, &path, _version);
+            ensure!(
+                update.can_install_on_quit && !restart.unwrap_or(false),
+                MANUAL
+            );
+            let result = mac_install::install(&app, item, &path, &update.version);
             if result.is_err() {
-                item.ready = item.verified(&path).is_ok();
+                let ready = item.verified(&path).is_ok();
+                package(&mut active, &name)?.1.ready = ready;
             }
             result
         }
-        #[cfg(not(target_os = "macos"))]
-        anyhow::bail!(INSTALL)
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            ensure!(item.can_install, MANUAL);
+            let prepared = handoff::prepare(&cache, update, item, restart.unwrap_or(false))
+                .map_err(|_| anyhow!(PREPARE))?;
+            let mut slot = center.prepared.lock().map_err(|_| anyhow!(BUSY))?;
+            ensure!(
+                center.cancellation.load(Ordering::Acquire) == generation,
+                CANCELLED
+            );
+            *slot = Some(prepared);
+            Ok(())
+        }
     })
     .await
 }
@@ -638,9 +858,12 @@ pub async fn download_update(app: AppHandle, name: String, progress: Channel<u64
 
 #[tauri::command]
 pub fn cancel_update(app: AppHandle) {
-    app.state::<UpdateCenter>()
-        .cancellation
-        .fetch_add(1, Ordering::AcqRel);
+    let center = app.state::<UpdateCenter>();
+    center.cancellation.fetch_add(1, Ordering::AcqRel);
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Ok(mut slot) = center.prepared.lock() {
+        *slot = None;
+    };
 }
 
 #[tauri::command]
@@ -648,8 +871,9 @@ pub async fn open_update(app: AppHandle, name: String, reveal: bool) -> Reply<()
     blocking(move || {
         let center = app.state::<UpdateCenter>();
         let mut active = center.lock()?;
+        let update = active.as_ref().ok_or_else(|| anyhow!(STALE))?;
+        update.verified_selection(&name, None, UPDATE_KEY)?;
         let (_, item) = package(&mut active, &name)?;
-        ensure!(item.ready, STALE);
         let path = cache_dir(&app)?.join(&item.name);
         item.ready = false;
         let file = item.verified(&path)?;

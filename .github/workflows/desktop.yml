@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       distribution:
-        description: Require signed release artifacts for the selected version tag
+        description: Pin the project update key and sign the four-package manifest for this version tag
+        type: boolean
+        default: false
+      apple_notarization:
+        description: Also sign and notarize the Mac app and DMG with Developer ID (requires distribution)
         type: boolean
         default: false
   push:
@@ -31,7 +35,15 @@ jobs:
             package: deb/*.deb
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Require a distribution build for Apple notarization
+        if: inputs.apple_notarization && !inputs.distribution
+        shell: bash
+        run: |
+          echo "::error::Enable distribution and select the matching version tag for notarization."
+          exit 1
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -42,12 +54,15 @@ jobs:
         shell: bash
         env:
           UPDATE_KEY: ${{ vars.TAMIOX_UPDATE_PUBLIC_KEY }}
-          TEAM_ID: ${{ vars.TAMIOX_APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          [[ "$GITHUB_REF" == "refs/tags/v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+          # macOS Bash 3 does not honor errexit for a failed [[ ... ]] test.
+          [[ "$GITHUB_REF" == "refs/tags/v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Select the vX.Y.Z tag matching the package version for distribution."
+            exit 1
+          }
+          : "${UPDATE_KEY:?Missing TAMIOX_UPDATE_PUBLIC_KEY}"
           node <<'JS'
           const { createPublicKey } = require('node:crypto')
           const encoded = process.env.UPDATE_KEY
@@ -58,6 +73,17 @@ jobs:
           }
           JS
           echo "TAMIOX_UPDATE_PUBLIC_KEY=$UPDATE_KEY" >> "$GITHUB_ENV"
+      - name: Pin the Apple team only for a notarized Mac build
+        if: runner.os == 'macOS' && inputs.distribution && inputs.apple_notarization
+        shell: bash
+        env:
+          TEAM_ID: ${{ vars.TAMIOX_APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || {
+            echo "::error::Set TAMIOX_APPLE_TEAM_ID to the 10-character Apple team identifier."
+            exit 1
+          }
           echo "TAMIOX_APPLE_TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -68,6 +94,7 @@ jobs:
             gnome-keyring dbus-x11 xvfb xauth
       - name: Install NASM
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
           choco install nasm -y
           "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
@@ -78,15 +105,15 @@ jobs:
         if: runner.os != 'macOS'
         run: npm run package
       - name: Build DMG with an ad hoc app signature
-        if: runner.os == 'macOS' && !inputs.distribution
+        if: runner.os == 'macOS' && !inputs.apple_notarization
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri -- build --bundles dmg
       - name: Build macOS distribution app
-        if: runner.os == 'macOS' && inputs.distribution
+        if: runner.os == 'macOS' && inputs.distribution && inputs.apple_notarization
         run: npm run tauri -- build --bundles app --no-sign
       - name: Sign with Developer ID and notarize the app and disk image
-        if: runner.os == 'macOS' && inputs.distribution
+        if: runner.os == 'macOS' && inputs.distribution && inputs.apple_notarization
         shell: bash
         env:
           DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
@@ -120,6 +147,7 @@ jobs:
           python3 scripts/test-packaged-mcp.py
       - name: Verify MSI
         if: runner.os == 'Windows'
+        shell: pwsh
         env:
           TAMIOX_RUNNER: ${{ runner.environment }}
         run: |
@@ -187,21 +215,32 @@ jobs:
         with:
           pattern: candidate-*
           path: candidates
-      - name: Assemble and sign the update manifest
+      - name: Assemble the update manifest from the verified platform artifacts
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          mkdir distribution
+          copy_package() {
+            local name="TamioX_${GITHUB_REF_NAME#v}_$2"
+            mapfile -t paths < <(find "candidates/candidate-$1" -type f -name "$name")
+            test "${#paths[@]}" -eq 1
+            test -s "${paths[0]}"
+            cp "${paths[0]}" "distribution/$name"
+          }
+          copy_package macOS aarch64.dmg
+          copy_package Windows x64_en-US.msi
+          copy_package Linux amd64.deb
+          copy_package Linux amd64.AppImage
+          cd distribution
+          sha256sum TamioX_* > SHA256SUMS
+      - name: Sign and verify the update manifest
+        working-directory: distribution
         env:
           UPDATE_KEY: ${{ vars.TAMIOX_UPDATE_PUBLIC_KEY }}
           SIGNING_KEY: ${{ secrets.TAMIOX_UPDATE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          mkdir distribution
-          for suffix in aarch64.dmg x64_en-US.msi amd64.deb amd64.AppImage; do
-            name="TamioX_${GITHUB_REF_NAME#v}_$suffix"
-            mapfile -t paths < <(find candidates -type f -name "$name")
-            test "${#paths[@]}" -eq 1
-            cp "${paths[0]}" "distribution/$name"
-          done
-          cd distribution
-          sha256sum TamioX_* > SHA256SUMS
+          : "${SIGNING_KEY:?Missing TAMIOX_UPDATE_PRIVATE_KEY}"
           node <<'JS'
           const { createPrivateKey, createPublicKey, sign, verify } = require('node:crypto')
           const { readFileSync, writeFileSync } = require('node:fs')
@@ -209,6 +248,9 @@ jobs:
             key: Buffer.from(process.env.UPDATE_KEY, 'base64'), type: 'spki', format: 'der',
           })
           const privateKey = createPrivateKey(process.env.SIGNING_KEY)
+          if (privateKey.asymmetricKeyType !== 'ed25519' || !createPublicKey(privateKey).equals(publicKey)) {
+            throw Error('Expected the Ed25519 private key matching TAMIOX_UPDATE_PUBLIC_KEY')
+          }
           const checksums = readFileSync('SHA256SUMS')
           const signature = sign(null, checksums, privateKey)
           if (publicKey.asymmetricKeyType !== 'ed25519' || !verify(null, checksums, publicKey, signature)) {

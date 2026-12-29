@@ -13,15 +13,15 @@ const preview = {
 
 test("backup exports and restores sensitive categories only by consent", () => {
   const form = new FormData()
-  assert.deepEqual(backupScope(form), { settings: false, known: false, activity: false })
+  assert.deepEqual(backupScope(form), { settings: false, known: false, activity: false, audit: false })
   const choices = backupChoices(preview, form)
   assert.deepEqual(choices, {
     confirmed: false, newVault: true, replace: [], trust: {},
-    settings: false, activity: false, startup: false,
+    settings: false, activity: false, audit: false, startup: false,
   })
   form.set("known", "on")
   form.set("settings", "on")
-  assert.deepEqual(backupScope(form), { settings: true, known: true, activity: false })
+  assert.deepEqual(backupScope(form), { settings: true, known: true, activity: false, audit: false })
   assert.deepEqual(backupChoices(preview, form).trust, {})
 })
 
@@ -38,6 +38,22 @@ test("restore approves only the exact displayed fingerprints and chosen conflict
   assert.deepEqual(backupChoices({ ...preview, settings: 0, newVault: false }, form), {
     confirmed: true, newVault: false, replace: ["first"],
     trust: { "[two.test]:22": "second-pin" },
-    settings: false, activity: true, startup: true,
+    settings: false, activity: true, audit: false, startup: true,
   })
+})
+
+test("MCP audit backups need independent export and restore consent", () => {
+  const form = new FormData()
+  const withAudit = { ...preview, audit: { count: 2 } }
+  form.set("activity", "on")
+  assert.equal(backupScope(form).audit, false)
+  assert.equal(backupChoices(withAudit, form).audit, false)
+  form.delete("activity")
+  form.set("audit", "on")
+  assert.equal(backupScope(form).audit, true)
+  assert.equal(backupScope(form).activity, false)
+  assert.equal(backupChoices(withAudit, form).audit, true)
+  assert.equal(backupChoices(withAudit, form).activity, false)
+  assert.equal(backupChoices(preview, form).audit, false)
+  assert.equal(backupChoices({ ...preview, audit: { count: 0 } }, form).audit, false)
 })

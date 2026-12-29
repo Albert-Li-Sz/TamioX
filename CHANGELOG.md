@@ -5,6 +5,17 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Choose when to install an update.** Eligible Windows and Linux installations can update and restart, install on quit or remind you later. Automatic execution requires a separate opt-in, even if background downloads are already enabled.
+- **Wait for work to finish.** Updates wait for transfers, batch commands and MCP tasks. Review affected connections before disconnecting or confirm an immediate restart to interrupt active work.
+- **Trace MCP actions to their approvals.** Inspect requests and per-server results by task, including rejected and interrupted calls. Follow one-time approvals, reused grants, expiry and revocation. Search, filter and export audit records.
+- **Control how long audit data stays on the device.** The encrypted audit retains captured redacted output for 90 days and actions and approvals for 365 days by default, subject to a 1 GiB limit. Adjust these settings and opt into encrypted backup and restore separately.
+
+### Changed
+
+- **Verify project updates independently of Apple signing.** Distribution builds pin the Ed25519 key for the four-package checksum manifest. Upgrading from v0.4.0 requires one manual install. The default macOS distribution still uses a manually installed DMG.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

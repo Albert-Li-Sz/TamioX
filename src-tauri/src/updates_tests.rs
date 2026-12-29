@@ -341,3 +341,95 @@ fn serializes_the_expected_fields_and_verifies_large_streams_incrementally() {
     assert_eq!(progress.last(), Some(&package.size));
     assert_eq!(data, output);
 }
+
+pub(super) fn signed_release() -> (Update, String) {
+    // Exercise a complete in-memory test release. Nothing in this fixture
+    // uses the distribution signing identity or writes a key to disk.
+    let synthetic = PKey::generate_ed25519().unwrap();
+    let key = STANDARD.encode(synthetic.public_key_to_der().unwrap());
+    let checksums = format!("{}  {MSI}\n", hex(&Sha256::digest(DATA)));
+    let signature = openssl::sign::Signer::new_without_digest(&synthetic)
+        .unwrap()
+        .sign_oneshot_to_vec(checksums.as_bytes())
+        .unwrap();
+    let mut data = latest();
+    data.assets.push(file("SHA256SUMS", checksums.as_bytes()));
+    data.assets.push(file("SHA256SUMS.sig", &signature));
+    let update = select_release(
+        data,
+        &Version::new(0, 9, 9),
+        packages("windows", "x86_64", false),
+        Some(&key),
+        |url| {
+            Ok(if url.ends_with(".sig") {
+                signature.clone()
+            } else {
+                checksums.as_bytes().to_vec()
+            })
+        },
+    )
+    .unwrap()
+    .unwrap();
+    (update, key)
+}
+
+#[test]
+fn a_verified_selection_is_bound_to_the_approved_file_and_publisher() {
+    let (mut update, key) = signed_release();
+    let expected = update.packages[0].sha256.clone();
+    assert!(update.signed && !update.packages[0].can_install);
+    assert!(update.verified_selection(MSI, None, Some(&key)).is_err());
+    update.packages[0].ready = true;
+    assert!(update
+        .verified_selection(MSI, Some(&expected), Some(&key))
+        .is_ok());
+    assert!(update.verified_selection(MSI, None, None).is_err());
+    assert!(update
+        .verified_selection(MSI, Some("changed"), Some(&key))
+        .is_err());
+    let mut changed = update.clone();
+    changed.packages[0].sha256 = "b".repeat(64);
+    assert!(changed.verified_selection(MSI, None, Some(&key)).is_err());
+    assert!(update.verified_selection(IMAGE, None, Some(&key)).is_err());
+    let status = serde_json::to_value(Status {
+        current: "0.9.9".into(),
+        automatic: true,
+        can_install: true,
+        release: Some(update.clone()),
+        outcome: Some(InstallOutcome {
+            version: "0.9.9".into(),
+            state: InstallState::RestartFailed,
+        }),
+    })
+    .unwrap();
+    assert_eq!(status["outcome"]["state"], "restartFailed");
+    assert_eq!(status["canInstall"], true);
+    assert_eq!(status["release"]["packages"][0]["canInstall"], false);
+    assert!(status["release"].get("manifest").is_none());
+    update.manifest.as_mut().unwrap().signature[0] ^= 1;
+    assert!(update.verified_selection(MSI, None, Some(&key)).is_err());
+    update.manifest = None;
+    assert!(update.verified_selection(MSI, None, Some(&key)).is_err());
+}
+
+#[test]
+fn a_replaced_update_cache_is_never_an_installation_source() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("updates");
+    assert!(!private_cache(&cache));
+    fs::write(&cache, DATA).unwrap();
+    assert!(!private_cache(&cache));
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!private_cache(&cache));
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!private_cache(&link));
+    }
+    assert!(private_cache(&cache));
+}

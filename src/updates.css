@@ -23,6 +23,43 @@ nav button.updateNotice small {
 .updateDialog .settingsRow {
   gap: 12px;
 }
+.updateScheduled,
+.updateChoices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+.updateScheduled {
+  flex: 1 1 100%;
+  justify-content: space-between;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  padding: 10px;
+  border-radius: 10px;
+}
+.updateScheduled span {
+  flex: 1 1 190px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.updateDialog:has(.updateWaiting) .updateScheduled {
+  display: none;
+}
+.updateDialog .updateChoices {
+  justify-content: flex-end;
+}
+.updateActions {
+  width: 100%;
+}
+.updateActions > button:first-child:not(:only-child) {
+  margin-right: auto;
+}
+.updateActions button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .updateInstall {
   display: flex;
   align-items: center;

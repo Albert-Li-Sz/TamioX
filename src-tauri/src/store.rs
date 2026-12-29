@@ -1199,8 +1199,14 @@ impl Store {
         Self::open_file(dir, service, true)
     }
 
-    pub(crate) fn recover(dir: &Path, service: &str, vault: Vault) -> Result<Self> {
-        Self::recover_with(dir, vault, |path, id, create| {
+    pub(crate) fn recover_with_audit(
+        dir: &Path,
+        service: &str,
+        vault: Vault,
+        entries: impl IntoIterator<Item = Result<crate::audit::Entry>>,
+        require_audit: bool,
+    ) -> Result<(Self, usize)> {
+        Self::recover_with(dir, vault, entries, require_audit, |path, id, create| {
             Self::open_file(path, &format!("{service}.vault-{id}"), create)
         })
     }
@@ -1208,8 +1214,10 @@ impl Store {
     fn recover_with(
         dir: &Path,
         vault: Vault,
+        entries: impl IntoIterator<Item = Result<crate::audit::Entry>>,
+        require_audit: bool,
         open: impl Fn(&Path, uuid::Uuid, bool) -> Result<Self>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, usize)> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
         let previous = Self::selection_file(dir)?;
@@ -1217,12 +1225,23 @@ impl Store {
         let path = dir.join(format!("vault-{id}"));
         std::fs::create_dir(&path)?;
         let db = open(&path, id, true)?;
-        db.update(move |dest| {
+        let (_, update) = db.prepare(move |dest| {
             *dest = vault;
             Ok(())
         })?;
+        let (_, restored) = db.commit_transaction(update, |sql, key| {
+            let count = crate::audit::restore_rows(sql, key, entries)?;
+            ensure!(
+                !require_audit || count > 0,
+                "Choose data to restore to the new vault."
+            );
+            Ok(count)
+        })?;
         drop(db);
         let verified = open(&path, id, false)?;
+        if restored != 0 {
+            crate::audit::visit_completed(&verified, |_| Ok(()))?;
+        }
         if let Some(bytes) = &previous {
             // Keep the previous pointer even if it was itself unreadable.
             std::fs::write(path.join("previous-vault"), bytes)?;
@@ -1237,7 +1256,7 @@ impl Store {
         selection
             .persist(dir.join("active-vault"))
             .map_err(|e| e.error)?;
-        Ok(verified)
+        Ok((verified, restored))
     }
 
     fn open_file(dir: &Path, service: &str, create: bool) -> Result<Self> {
@@ -1320,6 +1339,23 @@ impl Store {
         update: PreparedUpdate,
         finish: impl FnOnce() -> Result<()>,
     ) -> Result<Catalog> {
+        self.commit_transaction(update, |_, _| finish())
+            .map(|(catalog, ())| catalog)
+    }
+    pub(crate) fn commit_with_audit(
+        &self,
+        update: PreparedUpdate,
+        entries: impl IntoIterator<Item = Result<crate::audit::Entry>>,
+    ) -> Result<(Catalog, usize)> {
+        self.commit_transaction(update, |db, key| {
+            crate::audit::restore_rows(db, key, entries)
+        })
+    }
+    fn commit_transaction<T>(
+        &self,
+        update: PreparedUpdate,
+        finish: impl FnOnce(&Connection, &[u8]) -> Result<T>,
+    ) -> Result<(Catalog, T)> {
         let vault = decode(&self.key, &update.replacement)?;
         let mut db = self
             .db
@@ -1342,9 +1378,9 @@ impl Store {
         );
         // Publish only after the local snapshot has passed its conflict check.
         // If the other side changed in the meantime, roll back this write.
-        finish()?;
+        let result = finish(&tx, &self.key)?;
         tx.commit()?;
-        Ok(vault.issued(self.temporary))
+        Ok((vault.issued(self.temporary), result))
     }
     pub fn catalog(&self) -> Result<Catalog> {
         let db = self
@@ -1400,6 +1436,16 @@ impl Store {
     }
 
     pub fn update(&self, apply: impl FnOnce(&mut Vault) -> Result<()>) -> Result<Catalog> {
+        self.update_with_audit(&[], apply)
+    }
+
+    // Persist a grant and its audit trail in one transaction. A failed write
+    // must never leave a new permission active without the matching event.
+    pub(crate) fn update_with_audit(
+        &self,
+        entries: &[crate::audit::Entry],
+        apply: impl FnOnce(&mut Vault) -> Result<()>,
+    ) -> Result<Catalog> {
         let mut db = self
             .db
             .lock()
@@ -1409,8 +1455,28 @@ impl Store {
         apply(&mut vault)?;
         let bytes = encode(&self.key, &vault)?;
         tx.execute("INSERT OR REPLACE INTO vault VALUES(1,?1)", [bytes])?;
+        if !entries.is_empty() {
+            crate::audit::write_rows(&tx, &self.key, entries)?;
+        }
         tx.commit()?;
         Ok(vault.issued(self.temporary))
+    }
+
+    // Audit rows share the selected vault's lifetime, key and writer lock,
+    // without changing the catalog revision on every command.
+    pub(crate) fn audit_transaction<T>(
+        &self,
+        behavior: TransactionBehavior,
+        run: impl FnOnce(&Connection, &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
+        let tx = db.transaction_with_behavior(behavior)?;
+        let result = run(&tx, &self.key)?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 pub fn encode(key: &[u8], vault: &Vault) -> Result<Vec<u8>> {
@@ -1492,7 +1558,8 @@ mod tests {
         };
         let mut source = Vault::default();
         source.edit(Edit::Host(host("recovered")), None)?;
-        let recovered = Store::recover_with(dir.path(), source.clone(), open)?;
+        let (recovered, count) = Store::recover_with(dir.path(), source.clone(), [], false, open)?;
+        assert_eq!(count, 0);
         assert_eq!(recovered.catalog()?.hosts[0].name, "recovered");
         let selected = Store::selected(dir.path())?.context("Selection missing")?;
         let folder = dir.path().join(format!("vault-{selected}"));
@@ -1504,12 +1571,33 @@ mod tests {
             open(&folder, selected, false)?.catalog()?.hosts[0].name,
             "recovered"
         );
-        let failed = Store::recover_with(dir.path(), source, |path, id, create| {
+        let failed = Store::recover_with(dir.path(), source, [], false, |path, id, create| {
             ensure!(create, "test keyring unavailable on reopen");
             open(path, id, create)
         });
         assert!(failed.is_err());
         assert_eq!(Store::selected(dir.path())?, Some(selected));
+        // An expired audit-only archive must not replace the user's vault
+        // with an empty one. A valid archive must survive a full reopen.
+        let mut audit = crate::audit::Entry::default();
+        audit.record.id = Uuid::new_v4().to_string();
+        audit.record.status = "success".into();
+        let expired = Store::recover_with(
+            dir.path(),
+            Vault::default(),
+            [Ok(audit.clone())],
+            true,
+            open,
+        );
+        assert!(expired.is_err());
+        assert_eq!(Store::selected(dir.path())?, Some(selected));
+        audit.record.time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let id = audit.record.id.clone();
+        let (db, count) =
+            Store::recover_with(dir.path(), Vault::default(), [Ok(audit)], true, open)?;
+        assert_eq!(count, 1);
+        assert!(crate::audit::get(&db, &id)?.unwrap().record.restored);
+        assert_ne!(Store::selected(dir.path())?, Some(selected));
         for name in ["vault.sqlite3", "vault.sqlite3-wal", "vault.sqlite3-shm"] {
             assert_eq!(fs::read(dir.path().join(name))?, b"damaged");
         }

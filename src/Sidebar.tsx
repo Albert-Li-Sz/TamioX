@@ -9,6 +9,7 @@ import {
   Plus,
   RotateCw,
   Settings,
+  ShieldCheck,
   SquareTerminal,
   X,
 } from "lucide-react"
@@ -221,6 +222,10 @@ export function Sidebar({
             </button>
           )
         })}
+        <button className={page === "audit" ? "chosen" : ""} onClick={() => go("audit")}>
+          <ShieldCheck />
+          {t("MCP Audit")}
+        </button>
         {rows.length > 0 && (
           <h3>
             {t("Sessions")}

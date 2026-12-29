@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> · English ·
+  <a href="docs/guide.en.md">Updates and audit guide</a> ·
   <a href="docs/guide.zh-CN.md">User guide (中文)</a> ·
   <a href="docs/parity.md">Feature comparison</a> ·
   <a href="docs/desktop.md">Build and test</a> ·
@@ -60,7 +61,12 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 | Dual-pane SFTP | Point either pane at a local or remote folder. Copy between servers, follow the terminal directory, handle conflicts, and track, cancel or retry transfers. For folder copies involving a server, **Replace** keeps files unique to the destination. Replacing a folder between local panes removes its original contents. Choose **Prepare for drag out** before dragging a remote file to the desktop. Local deletions go to the Trash. Remote deletions are permanent. |
 | Monitoring and tray | Read CPU, memory, disk, load and network usage on Linux and macOS hosts over SSH. Confirm process termination or Docker actions, follow logs, open a container shell, or pin a server to the menu bar or system tray. Pinned servers and open monitors keep sampling when you turn off live status. |
 | Port forwarding | Start local or remote TCP forwards on loopback. Request a free port, reconnect after network loss or stop all forwards. Tunnels can stay open after you close a terminal. Deleting a server stops its forwards and keeps the rules available to reassign. |
-| Updates | Check GitHub releases under **Settings → About**. New release builds check daily by default. Background downloads are optional. All packages undergo SHA-256 verification. Builds with a pinned publisher key also verify the signed manifest. Eligible Mac installations can install a verified update on quit. |
+| Updates | Check GitHub releases under **Settings → About**. New release builds check daily by default. Background downloads are optional. Version 0.4.0 checks SHA-256 and requires manual installation. |
+
+### Unreleased features
+
+- **[Choose when to install updates](docs/guide.en.md#install-updates).** Eligible Windows and Linux builds verify the signed manifest before offering to update and restart, install on quit or remind you later. Automatic installation is off by default. TamioX waits for transfers and commands and asks before disconnecting sessions or forwards. Mac users install the DMG manually.
+- **[Review MCP actions and approvals](docs/guide.en.md#mcp-audit).** Review commands, approvals and redacted results by task and server. Filter and export records or opt into an encrypted backup. The local encrypted audit defaults to 90 days of output, 365 days of actions and approvals, and a 1 GiB storage limit. You can adjust all three settings.
 
 ### Backups and sync
 

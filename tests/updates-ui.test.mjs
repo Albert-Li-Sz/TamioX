@@ -9,7 +9,7 @@ import * as state from "../src/updateState.ts"
 
 // Render the real dialog without Settings mounted or a running desktop client.
 const require = createRequire(import.meta.url)
-function loadComponent(name, api, storage) {
+function loadComponent(name, api, storage, observe) {
   const code = readFileSync(new URL("../src/" + name + ".tsx", import.meta.url), "utf8")
   const { outputText } = ts.transpileModule(code, {
     compilerOptions: {
@@ -23,7 +23,14 @@ function loadComponent(name, api, storage) {
     if (name === "./api") return api
     if (name === "./serverEditorModel") return {}
     if (name === "./model") return { bytes: (size) => size + " B" }
-    if (name === "./updateState") return state
+    if (name === "./updateState") return {
+      ...state,
+      createUpdateCenter(...args) {
+        const center = state.createUpdateCenter(...args)
+        observe?.(center)
+        return center
+      },
+    }
     if (name === "./EditorFrame") return loadComponent("EditorFrame", api, storage)
     if (name === "react")
       return { ...require(name), useSyncExternalStore: (_, snapshot) => snapshot() }
@@ -77,4 +84,81 @@ test("a filtered-out settings group cannot hide a manual check result, error or 
   const download = settings.match(/<input[^>]*aria-label="Download updates automatically"[^>]*>/)?.[0]
   assert.match(download, /disabled/)
   assert.match(download, /checked/)
+})
+
+async function readyUpdate(format, outcome = null, method = null) {
+  const canInstall = format !== "dmg"
+  const api = {
+    desktop: true,
+    language: "en",
+    t: (s) => s,
+    call: async (command) => {
+      if (command === "update_status")
+        return { current: "0.4.0", release: null, automatic: true, canInstall, outcome }
+      assert.equal(command, "check_for_updates")
+      return {
+        version: "0.5.0",
+        notes: "",
+        notesTruncated: false,
+        signed: true,
+        canInstallOnQuit: false,
+        packages: [{ format, name: "TamioX." + format, ready: true, canInstall, size: 42, sha256: "0".repeat(64) }],
+      }
+    },
+  }
+  let center
+  const app = loadComponent("Updates", api, { getItem: () => null, setItem: () => {} }, (c) => { center = c })
+  await app.checkForUpdates()
+  if (method) {
+    center.onRestart(() => {})
+    center.apply(method)
+    await app.checkForUpdates()
+  }
+  return {
+    settings: renderToStaticMarkup(createElement(app.Updates)),
+    dialog: renderToStaticMarkup(createElement(app.UpdateDialog)),
+    notice: renderToStaticMarkup(createElement(app.UpdateNotice, { onOpen() {} })),
+  }
+}
+
+test("supported packages show three choices, a preselected quit option and opt-in automation", async () => {
+  for (const format of ["msi", "appimage", "deb"]) {
+    const { settings, dialog } = await readyUpdate(format)
+    assert.match(settings, /aria-label="Default installation option"/)
+    assert.match(settings, /<option value="quit" selected="">Install on quit/)
+    const option = settings.match(/<input[^>]*aria-label="Apply the selected option automatically"[^>]*>/)?.[0]
+    assert.ok(option)
+    assert.doesNotMatch(option, /checked/)
+    assert.match(dialog, /Update and restart/)
+    assert.match(dialog, /class="primary">Install on quit/)
+    assert.match(dialog, /Remind me later/)
+    assert.doesNotMatch(dialog, /Open installer/)
+  }
+})
+
+test("a verified DMG without Developer ID keeps manual instructions and deferral", async () => {
+  const { settings, dialog } = await readyUpdate("dmg")
+  assert.doesNotMatch(settings, /Default installation option|Apply the selected option automatically/)
+  assert.match(dialog, /Open disk image/)
+  assert.match(dialog, /drag TamioX to Applications/)
+  assert.match(dialog, /Remind me later/)
+  assert.doesNotMatch(dialog, /Install on quit|Update and restart|Install this version when I quit/)
+})
+
+test("installation results are visible in the sidebar and distinguish an unconfirmed install", async () => {
+  const { settings, dialog, notice } = await readyUpdate("msi", { version: "0.4.1", state: "unknown" })
+  for (const surface of [settings, dialog, notice]) {
+    assert.match(surface, /Could not confirm installation of TamioX 0\.4\.1/)
+    assert.doesNotMatch(surface, /0\.4\.1 was installed/)
+  }
+})
+
+test("reopening from the sidebar during restart does not offer a second cancellation or promise installation on quit", async () => {
+  const restarting = await readyUpdate("msi", null, "restart")
+  assert.match(restarting.notice, /Update scheduled/)
+  assert.match(restarting.dialog, /TamioX 0\.5\.0/)
+  assert.doesNotMatch(restarting.dialog, /when you quit TamioX|Cancel scheduled update/)
+  const queued = await readyUpdate("msi", null, "quit")
+  assert.match(queued.dialog, /when you quit TamioX/)
+  assert.match(queued.dialog, /Cancel scheduled update/)
 })

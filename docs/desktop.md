@@ -2,7 +2,8 @@
 
 The `main` branch targets macOS, Windows and Linux. The desktop interface uses
 React and TypeScript in Tauri 2. Rust owns SSH, local PTYs, file operations,
-the encrypted vault and MCP. This guide covers TamioX v0.4.0.
+the encrypted vault and MCP. This guide tracks the development branch.
+For released builds, see the [v0.4.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/desktop.md).
 See the [user guide](guide.zh-CN.md) and [Tamio 0.3.3 comparison](parity.md)
 for the feature inventory and differences from the original Mac client.
 
@@ -88,8 +89,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked verified_remote -- --ig
 ```
 
 It checks SSH authentication, a PTY, basic and detailed metrics, process
-listing and SFTP reads. It does not exercise process termination, Docker state
-changes or file writes on that server.
+listing and SFTP reads. Both the loopback and remote tests also run read-only
+`printf` commands to check MCP authorization and audit records. The remote
+test avoids process termination, Docker state changes and remote file writes.
 
 ## Native packages
 
@@ -118,14 +120,27 @@ Linux uses Xvfb, a private D-Bus session and a temporary keyring.
 Ordinary Mac CI applies an ad hoc signature, mounts the DMG read-only and
 checks the signature, app ID and version. Keep all signing in CI.
 
-For distribution, manually run Desktop on a matching `vX.Y.Z` tag with
-`distribution` enabled. Configure the Apple team and update public key as
-Actions variables and supply the Apple signing, notary and update credentials
-through Actions secrets. The workflow signs with Developer ID, notarizes the
-app and DMG, and signs the installer manifest. Keep the same update signing key
-across releases. Use the four installers, `SHA256SUMS` and `SHA256SUMS.sig`
-from the final signed artifact together. The workflow only uploads artifacts.
-Publishing a GitHub release is a separate step.
+### Sign a distribution
+
+The project signs one manifest covering all four installers. Apple Developer
+ID signing and notarization are optional and independent of this signature.
+
+1. Configure `TAMIOX_UPDATE_PUBLIC_KEY` as a GitHub Actions variable containing
+   the Base64 encoding of the Ed25519 public key in DER SPKI format. Store the
+   corresponding PEM private key in the `TAMIOX_UPDATE_PRIVATE_KEY` Actions
+   secret. Keep this key pair stable across releases. Installed clients use
+   their embedded public key to verify the next release.
+2. Run **Desktop** manually on the `vX.Y.Z` tag matching the project version.
+   Enable `distribution`. This pins the public key in each build, signs
+   `SHA256SUMS` and verifies the signature. By default the Mac app uses an
+   ad hoc signature and the user installs the DMG manually.
+3. For an Apple-notarized build, also enable `apple_notarization` on that run.
+   Set the `TAMIOX_APPLE_TEAM_ID` variable and the `DEVELOPER_ID_P12`,
+   `DEVELOPER_ID_P12_PASSWORD`, `NOTARY_APPLE_ID` and `NOTARY_PASSWORD` secrets
+   beforehand. A failed signing or notarization step stops distribution.
+4. Publish the four installers, `SHA256SUMS` and `SHA256SUMS.sig` together from
+   the final verified artifact. The workflow only uploads artifacts. Publishing
+   a GitHub release is a separate step.
 
 CI artifacts may share a version with an earlier release. Identify test builds
 by commit and download stable builds from GitHub Releases.
@@ -167,7 +182,9 @@ by commit and download stable builds from GitHub Releases.
   accounts, session identifiers and host keys. Local deletion uses the system
   trash. Remote deletion is permanent. Downloading a remote item for an
   external drag creates a temporary local copy. Closing a Files tab leaves
-  the shared queue running. Quitting stops pending jobs and waits for cleanup.
+  the shared queue running. An ordinary quit stops pending jobs and waits for
+  cleanup. A scheduled update waits for work to finish unless the user
+  explicitly confirms an interruption.
 - **MCP.** Configure the executable and `--mcp` through Settings → MCP.
   Client processes communicate over stdio with a shared desktop host via
   a local Unix socket or Windows named pipe. Requests expire after two
@@ -177,9 +194,18 @@ by commit and download stable builds from GitHub Releases.
   before approving. A remembered grant covers all servers for that client.
   Saved login secrets are excluded from responses. Terminal output and
   snippets can still contain sensitive user data.
-- **Updates.** Release builds can check GitHub daily and download an installer
-  on request. Downloads are checked against the published SHA-256 digest.
-  Builds with a pinned update key also require a valid Ed25519 manifest
-  signature. A signed Mac app in a standard Applications directory may install
-  a specific verified download on quit after explicit consent. Other installs
-  use the system installer or file manager. Linux users choose DEB or AppImage.
+- **Audit.** Keep the audit trail in the current vault, separate from the
+  activity summaries returned in the catalog, synchronized with other devices
+  or read through `get_activity`. Redacted output and grant history require
+  a separate choice for encrypted backup and restore. The v2 backup stores
+  the selected audit in encrypted frames. Exports without audit data still
+  use v1. Restoring grant history never authorizes a client. Use a temporary
+  vault and synthetic output when testing redaction, retention, capacity
+  limits and export.
+- **Updates.** Release builds can check GitHub daily. Automatic downloads and
+  automatic installation require separate opt-ins. Builds with a pinned key
+  require a valid Ed25519 signature on the manifest and a matching SHA-256
+  digest for the selected package. Users on v0.4.0 must manually install
+  the first build that pins the key. Test installation with disposable
+  identities and synthetic data. See the [update and audit guide](guide.en.md)
+  for platform behavior and migration details.

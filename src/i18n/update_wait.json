@@ -1,0 +1,17 @@
+{
+  "MCP Audit": "MCP 审计",
+  "File transfers": "文件传输",
+  "Batch commands": "批量命令",
+  "MCP requests": "MCP 请求",
+  "Waiting for tasks to finish": "正在等待任务完成",
+  "Cancel update": "取消更新",
+  "Restart now…": "立即重启…",
+  "Quit and install now…": "立即退出并安装…",
+  "Preparing to install…": "正在准备安装…",
+  "Stop these tasks before installing?": "停止以下任务并安装更新？",
+  "These connections will close.": "以下连接将断开。",
+  "Remote commands may continue after disconnection.": "断开连接后，远程命令可能仍会继续执行。",
+  "Stop and restart": "停止并重启",
+  "Stop and install": "停止并安装",
+  "Tasks are still stopping. Try the update again when they finish.": "任务仍在停止中。请待任务结束后重试更新。"
+}

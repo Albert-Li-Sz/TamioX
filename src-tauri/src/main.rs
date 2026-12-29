@@ -3,6 +3,7 @@
 mod agent;
 mod agent_setup;
 mod agent_tools;
+mod audit;
 mod backup;
 mod batch;
 mod desktop;
@@ -25,6 +26,7 @@ mod tamio_source;
 mod tamio_sync;
 mod terminal_paste;
 mod tray;
+mod update_workload;
 mod updates;
 
 use anyhow::Result;
@@ -210,7 +212,9 @@ fn main() {
         std::process::exit(code);
     }
     let context = tauri::generate_context!();
-    if agent::stdio(&context.config().identifier) {
+    if updates::run_helper(&context.config().identifier)
+        || agent::stdio(&context.config().identifier)
+    {
         return;
     }
     let app = tauri::Builder::default()
@@ -261,6 +265,8 @@ fn main() {
                     .ready
                     .store(false, Ordering::Release);
                 window.state::<Jobs>().close();
+                updates::cancel_update(window.app_handle().clone());
+                agent::release_update(window.app_handle());
                 window.state::<monitor::LiveMetrics>().close();
                 window.state::<files::Browsers>().clear();
             }
@@ -333,6 +339,12 @@ fn main() {
             agent::agent_set_enabled,
             agent::agent_revoke,
             agent::agent_clear_activity,
+            audit::commands::audit_list,
+            audit::commands::audit_outputs,
+            audit::commands::audit_set_policy,
+            audit::commands::audit_clear,
+            audit::commands::audit_export,
+            update_workload::update_workload,
             agent_setup::agent_skill_status,
             agent_setup::agent_install_skill,
             backup::backup,
@@ -381,6 +393,7 @@ fn main() {
             app.state::<files::Browsers>().clear();
             app.state::<tamio_commands::Imports>().close();
             ssh::shutdown_proxies();
+            updates::finish_exit(app);
         }
         _ => {}
     });

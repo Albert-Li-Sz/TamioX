@@ -1,6 +1,6 @@
 //! Capture the targets before a change, including hosts being deleted.
 //! Treat client labels, reports, SSH output and error text as untrusted.
-use super::{millis, transport, Request, RunResult};
+use super::{millis, trace, transport, Request, RunResult};
 use crate::{
     agent_tools::Plan,
     store::{Store, Vault},
@@ -348,7 +348,7 @@ pub(crate) fn retain_recent(steps: &mut Vec<Step>) {
     steps.retain(|_| keep.next().unwrap());
 }
 
-pub(super) struct Log(String);
+pub(super) struct Log(pub(super) crate::audit::Entry);
 
 impl Log {
     pub(super) fn start(
@@ -365,10 +365,10 @@ impl Log {
             task: request.task.clone(),
             hosts: plan.hosts.clone(),
             host_names: plan.host_names.clone(),
-            tool: if request.tool == "log_activity" {
-                "report".into()
-            } else {
-                request.tool.clone()
+            tool: match request.tool.as_str() {
+                "log_activity" => "report".into(),
+                "resources/read" => "list_hosts".into(),
+                _ => request.tool.clone(),
             },
             summary: request.summary.clone(),
             detail: request.detail.clone(),
@@ -377,12 +377,22 @@ impl Log {
             ..Default::default()
         };
         secrets.apply(&mut step);
-        db.update(|vault| {
+        let mut entry = trace::pending(&step, request, secrets);
+        let catalog = db.update_with_audit(std::slice::from_ref(&entry), |vault| {
             vault.catalog.activity.push(step);
             retain_recent(&mut vault.catalog.activity);
             Ok(())
         })?;
-        Ok(Self(request.id.clone()))
+        // Derive the display group from the snapshot that included this call.
+        // It never provides authority for grants, even for imported history.
+        let steps = &catalog.activity;
+        if let Some(group) = Step::groups(steps)
+            .into_iter()
+            .find(|group| group.iter().any(|&index| steps[index].id == request.id))
+        {
+            entry.record.task_id = steps[group[0]].task_start().0.to_owned();
+        }
+        Ok(Self(entry))
     }
 
     pub(super) fn finish(
@@ -393,11 +403,11 @@ impl Log {
         secrets: &Secrets,
         args: &Value,
     ) -> Result<()> {
-        db.update(|vault| {
+        db.update_with_audit(std::slice::from_ref(&self.0), |vault| {
             let steps = &mut vault.catalog.activity;
             // A user clearing activity while a command runs must not have
             // old history resurrected when the command eventually finishes.
-            if let Some(step) = steps.iter_mut().rev().find(|s| s.id == self.0) {
+            if let Some(step) = steps.iter_mut().rev().find(|s| s.id == self.0.record.id) {
                 step.outcome = match result {
                     Err(_) if declined => "Declined".into(),
                     Err(e) => secrets.log(&e.to_string()).chars().take(1024).collect(),
@@ -667,7 +677,11 @@ mod tests {
                 });
                 Ok(())
             })?;
-            Log(expected.into()).finish(&db, &result, declined, &secrets, &Value::Null)?;
+            let mut audit = crate::audit::Entry::default();
+            audit.record.id = expected.into();
+            audit.record.time = millis();
+            audit.record.status = "success".into();
+            Log(audit).finish(&db, &result, declined, &secrets, &Value::Null)?;
             assert_eq!(
                 db.snapshot()?.catalog.activity.last().unwrap().outcome,
                 expected

@@ -16,6 +16,7 @@ import {
   type Parallelism,
 } from "./batch"
 import "./batch.css"
+import { batches } from "./updateGuard"
 
 const BatchTerminal = lazy(() => import("./BatchTerminal"))
 
@@ -80,10 +81,14 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
 
   function run(plan: BatchReview) {
     if (stop.current) return
+    const id = Symbol()
     stop.current = runBatch(
       plan,
       (request, onEvent) => stream("batch_snippet", crypto.randomUUID(), { request }, onEvent),
       (results) => {
+        const count = results.filter((row) => row.ended === undefined).length
+        if (count) batches.set(id, { count, stop: () => stop.current?.() })
+        else batches.delete(id)
         if (live.current) setRows(results)
       },
     )

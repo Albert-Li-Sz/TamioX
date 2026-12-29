@@ -1,3 +1,5 @@
+mod archive;
+
 use crate::{
     blocking, store,
     store::{Auth, Catalog, Edit, Store, Vault},
@@ -35,6 +37,8 @@ struct Review {
     trusted: usize,
     activity: usize,
     skipped_activity: usize,
+    audit: usize,
+    skipped_audit: usize,
     pending_auth: usize,
     pending_local: usize,
     disabled_automatic: usize,
@@ -44,7 +48,7 @@ struct Review {
 
 impl Review {
     fn changed(&self) -> bool {
-        self.added + self.replaced + self.settings + self.trusted + self.activity != 0
+        self.added + self.replaced + self.settings + self.trusted + self.activity + self.audit != 0
     }
 }
 
@@ -54,6 +58,7 @@ pub(crate) struct Scope {
     settings: bool,
     known: bool,
     activity: bool,
+    audit: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -65,6 +70,7 @@ pub(crate) struct Choices {
     settings: bool,
     trust: BTreeMap<String, String>,
     activity: bool,
+    audit: bool,
     startup: bool,
 }
 
@@ -81,12 +87,14 @@ struct Conflict {
 pub(crate) struct Preview {
     token: String,
     new_vault: bool,
+    temporary: bool,
     added: usize,
     conflicts: Vec<Conflict>,
     known: BTreeMap<String, String>,
     skipped_keys: usize,
     settings: usize,
     activity: usize,
+    audit: Option<archive::Summary>,
     startup: usize,
 }
 
@@ -194,35 +202,54 @@ fn portable(mut vault: Vault) -> Vault {
     vault
 }
 
-fn read_backup(path: &Path, password: &str) -> Result<Vault> {
+fn read_backup(
+    path: &Path,
+    password: &str,
+    local: &Vault,
+) -> Result<(Vault, Option<archive::Archive>)> {
+    let mut file = fs::File::open(path)?;
+    let mut version = [0; FORMAT.len()];
+    file.read_exact(&mut version)
+        .context("Invalid desktop backup")?;
+    if version == archive::FORMAT {
+        let (vault, archive) = archive::Archive::open(file, password, local)?;
+        return Ok((vault, Some(archive)));
+    }
+    ensure!(version == FORMAT, "Invalid desktop backup");
     let mut input = Vec::new();
-    fs::File::open(path)?
-        .take((LIMIT + 1) as u64)
+    file.take((LIMIT + 1 - FORMAT.len()) as u64)
         .read_to_end(&mut input)?;
     ensure!(
-        input.len() <= LIMIT && input.starts_with(FORMAT) && input.len() > FORMAT.len() + 16,
+        input.len() + FORMAT.len() <= LIMIT && input.len() > 16,
         "Invalid desktop backup"
     );
-    let (salt, bytes) = input[FORMAT.len()..].split_at(16);
+    let (salt, bytes) = input.split_at(16);
     let key = derive(password, salt);
-    store::decode(&*key, bytes)
+    Ok((store::decode(&*key, bytes)?, None))
 }
 
-fn write_backup(path: &Path, password: &str, vault: Vault, scope: &Scope) -> Result<()> {
-    let vault = selected_data(vault, scope);
-    let salt = uuid::Uuid::new_v4();
-    let key = derive(password, salt.as_bytes());
-    let data = store::encode(&*key, &vault)?;
-    ensure!(data.len() + FORMAT.len() + 16 <= LIMIT, "Backup too large");
+fn write_backup(path: &Path, password: &str, db: &Store, scope: &Scope) -> Result<()> {
+    let vault = db.snapshot()?;
     // Publish only complete data at the chosen path. A failed write leaves
     // no partial destination and cannot overwrite a previous backup.
     let directory = path
         .parent()
         .context("Enter an absolute backup file path")?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(FORMAT)?;
-    file.write_all(salt.as_bytes())?;
-    file.write_all(&data)?;
+    if scope.audit {
+        let portable = selected_data(vault.clone(), scope);
+        archive::write(file.as_file_mut(), password, db, &vault, &portable)?;
+    } else {
+        // Old versions can still read exports without the new audit section.
+        let vault = selected_data(vault, scope);
+        let salt = uuid::Uuid::new_v4();
+        let key = derive(password, salt.as_bytes());
+        let data = store::encode(&*key, &vault)?;
+        ensure!(data.len() + FORMAT.len() + 16 <= LIMIT, "Backup too large");
+        file.write_all(FORMAT)?;
+        file.write_all(salt.as_bytes())?;
+        file.write_all(&data)?;
+    }
     file.as_file().sync_all()?;
     file.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
@@ -362,6 +389,7 @@ fn preview(local: &Vault, incoming: &Vault, new_vault: bool) -> Result<Preview> 
     Ok(Preview {
         token: uuid::Uuid::new_v4().to_string(),
         new_vault,
+        temporary: false,
         added,
         conflicts,
         skipped_keys: incoming.catalog.known.len() - known.len(),
@@ -370,6 +398,7 @@ fn preview(local: &Vault, incoming: &Vault, new_vault: bool) -> Result<Preview> 
             .as_object()
             .map_or(0, |fields| fields.len()),
         activity: incoming.catalog.activity.len(),
+        audit: None,
         startup: incoming
             .catalog
             .hosts
@@ -636,6 +665,7 @@ struct Pending {
     new_vault: bool,
     key: Zeroizing<[u8; 32]>,
     bytes: Vec<u8>,
+    audit: Option<archive::Archive>,
 }
 
 impl Pending {
@@ -648,6 +678,7 @@ impl Pending {
             created: Instant::now(),
             revision,
             bytes: store::encode(&*key, incoming)?,
+            audit: None,
             key,
         })
     }
@@ -670,14 +701,52 @@ impl Pending {
         restore_selected(local, incoming, choices)
     }
 
+    fn audit_entries(
+        &self,
+        choices: &Choices,
+        local: &Vault,
+    ) -> Result<(usize, impl Iterator<Item = Result<crate::audit::Entry>>)> {
+        let selected = if choices.audit {
+            Some(
+                self.audit
+                    .as_ref()
+                    .filter(|a| a.summary.count > 0)
+                    .context(CHANGED)?,
+            )
+        } else {
+            None
+        };
+        let count = selected.map_or(0, |a| a.summary.count);
+        let entries = selected.map(archive::Archive::entries).transpose()?;
+        let incoming = selected
+            .map(|_| store::decode(&*self.key, &self.bytes))
+            .transpose()?;
+        let local = selected.map(|_| local.clone());
+        Ok((
+            count,
+            entries.into_iter().flatten().map(move |item| {
+                let mut entry = item?;
+                crate::agent::scrub_audit(incoming.as_ref().context(CHANGED)?, &mut entry);
+                crate::agent::scrub_audit(local.as_ref().context(CHANGED)?, &mut entry);
+                Ok(entry)
+            }),
+        ))
+    }
+
     fn merge(&self, db: &Store, choices: &Choices) -> Result<BackupResult> {
         ensure!(!self.new_vault, CHANGED);
-        let ((review, preferences), update) = db.prepare(|local| {
+        let ((mut review, preferences, audit), update) = db.prepare(|local| {
+            let audit = self.audit_entries(choices, local)?;
             let review = self.apply(local, choices)?;
-            Ok((review, local.local.get("preferences").cloned()))
+            Ok((review, local.local.get("preferences").cloned(), audit))
         })?;
         ensure!(self.revision == db.revision()?, CHANGED);
-        let catalog = if review.changed() {
+        let catalog = if audit.0 > 0 {
+            let (catalog, added) = db.commit_with_audit(update, audit.1)?;
+            review.audit = added;
+            review.skipped_audit = audit.0.saturating_sub(added);
+            review.changed().then_some(catalog)
+        } else if review.changed() {
             Some(db.commit(update)?)
         } else {
             None
@@ -688,6 +757,30 @@ impl Pending {
             preferences,
         })
     }
+}
+
+fn review_file(
+    path: &Path,
+    password: &str,
+    local: &Vault,
+    recovery: bool,
+    revision: Option<Vec<u8>>,
+) -> Result<(Preview, Pending)> {
+    let (incoming, audit) = read_backup(path, password, local)?;
+    let incoming = selected_data(
+        incoming,
+        &Scope {
+            settings: true,
+            known: true,
+            activity: true,
+            audit: false,
+        },
+    );
+    let mut preview = preview(local, &incoming, recovery)?;
+    preview.audit = audit.as_ref().map(|a| a.summary.clone());
+    let mut pending = Pending::new(&preview, &incoming, revision)?;
+    pending.audit = audit;
+    Ok((preview, pending))
 }
 
 fn desktop_only(window: &WebviewWindow) -> Reply<()> {
@@ -741,25 +834,17 @@ pub async fn backup(
             "Use at least 12 characters."
         );
         if import {
-            let incoming = selected_data(
-                read_backup(&path, &password)?,
-                &Scope {
-                    settings: true,
-                    known: true,
-                    activity: true,
-                },
-            );
             let recovery = new_vault.unwrap_or(false);
-            let (local, revision) = if recovery {
+            let (local, revision, temporary) = if recovery {
                 ensure!(app.state::<OnceLock<Store>>().get().is_none(), CHANGED);
-                (Vault::default(), None)
+                (Vault::default(), None, false)
             } else {
                 let db = store(&app)?;
                 let revision = db.revision()?;
-                (db.snapshot()?, revision)
+                (db.snapshot()?, revision, db.is_temporary())
             };
-            let preview = preview(&local, &incoming, recovery)?;
-            let pending = Pending::new(&preview, &incoming, revision)?;
+            let (mut preview, pending) = review_file(&path, &password, &local, recovery, revision)?;
+            preview.temporary = temporary;
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
             let token = preview.token.clone();
             tauri::async_runtime::spawn(async move {
@@ -771,12 +856,7 @@ pub async fn backup(
             });
             Ok(Some(preview))
         } else {
-            write_backup(
-                &path,
-                &password,
-                store(&app)?.snapshot()?,
-                &scope.unwrap_or_default(),
-            )?;
+            write_backup(&path, &password, store(&app)?, &scope.unwrap_or_default())?;
             Ok(None)
         }
     })
@@ -800,17 +880,30 @@ pub(crate) async fn restore_backup(
         let Some(choices) = choices else { return Ok(None) };
         let result = if pending.new_vault {
             let mut vault = Vault::default();
-            let review = pending.apply(&mut vault, &choices)?;
-            ensure!(review.changed(), "Choose data to restore to the new vault.");
+            let mut review = pending.apply(&mut vault, &choices)?;
+            let (count, entries) = pending.audit_entries(&choices, &vault)?;
+            ensure!(review.changed() || count > 0, "Choose data to restore to the new vault.");
             let preferences = vault.local.get("preferences").cloned();
             let catalog = install_store(&app, || {
-                Store::recover(&app.path().app_data_dir()?, &app.config().identifier, vault)
-                    .map_err(|_| anyhow::anyhow!("Could not create a new vault. Check your system keyring and available disk space."))
+                let (db, added) = Store::recover_with_audit(
+                    &app.path().app_data_dir()?, &app.config().identifier, vault, entries, !review.changed()
+                ).map_err(|error| match error.to_string().as_str() {
+                    "There is not enough room for this audit history. Restore without audit records or increase the audit limit."
+                    | "Choose data to restore to the new vault." | "Invalid desktop backup"
+                    | "Incorrect backup passphrase or damaged file." => error,
+                    _ => anyhow::anyhow!("Could not create a new vault. Check your system keyring and available disk space."),
+                })?;
+                review.audit = added;
+                review.skipped_audit = count.saturating_sub(added);
+                Ok(db)
             })?;
             BackupResult { catalog: Some(catalog), review, preferences }
         } else {
             pending.merge(store(&app)?, &choices)?
         };
+        if result.review.audit > 0 {
+            let _ = app.emit("audit-changed", ());
+        }
         if let Some(catalog) = &result.catalog {
             crate::reconcile_connections(&app, catalog);
             if let Some(prefs) = result.preferences.as_ref().filter(|_| result.review.settings > 0) {
@@ -957,12 +1050,19 @@ mod tests {
             settings: true,
             known: true,
             activity: true,
+            audit: false,
         };
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("complete.backup");
         let password = Zeroizing::new(id());
-        write_backup(&file, &password, src, &scope)?;
-        let data = read_backup(&file, &password)?;
+        let source_db = Store::memory_store()?;
+        source_db.update(|v| {
+            *v = src;
+            Ok(())
+        })?;
+        write_backup(&file, &password, &source_db, &scope)?;
+        let (data, audit) = read_backup(&file, &password, &Vault::default())?;
+        assert!(audit.is_none());
         assert_eq!(data.local.len(), 1);
         assert_eq!(
             data.local["preferences"],
@@ -1010,6 +1110,209 @@ mod tests {
         let repeat = pending.merge(&db, &choices)?;
         assert!(repeat.catalog.is_none());
         assert_eq!(repeat.review.skipped_activity, 1);
+        Ok(())
+    }
+
+    fn audit_entry(outputs: Vec<String>) -> crate::audit::Entry {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        crate::audit::Entry {
+            record: crate::audit::Record {
+                id: id(),
+                time,
+                task_id: id(),
+                grant_id: id(),
+                device: "Fixture desktop".into(),
+                client: "Example client".into(),
+                task: "Check uptime".into(),
+                tool: "run_command".into(),
+                status: "success".into(),
+                decision: "reused".into(),
+                scope: "hour".into(),
+                hosts: outputs
+                    .iter()
+                    .map(|_| crate::audit::Host {
+                        id: id(),
+                        name: "Example host".into(),
+                        status: "success".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            outputs,
+        }
+    }
+
+    #[test]
+    fn audit_requires_separate_consent_and_never_restores_permissions() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut vault = source()?;
+        let marker = vault.credentials.values().next().unwrap().value.clone();
+        vault
+            .local
+            .insert("mcp".to_owned(), json!({"enabled":true}));
+        db.update(|v| {
+            *v = vault;
+            Ok(())
+        })?;
+        let message = "Fixture output".repeat(400);
+        let mut item = audit_entry(vec![message.clone(), marker.clone()]);
+        let original = item.record.clone();
+        crate::audit::put(&db, &item)?;
+        item.record.id = id();
+        item.record.status = "running".into();
+        crate::audit::put(&db, &item)?;
+        let dir = tempfile::tempdir()?;
+        let password = Zeroizing::new(id());
+        let path = dir.path().join("audit.backup");
+        let scope = Scope {
+            audit: true,
+            ..Default::default()
+        };
+        write_backup(&path, &password, &db, &scope)?;
+        let data = fs::read(&path)?;
+        assert!(data.starts_with(archive::FORMAT));
+        for text in ["Fixture output", "Fixture desktop", &marker] {
+            assert!(!data.windows(text.len()).any(|x| x == text.as_bytes()));
+        }
+        assert!(read_backup(&path, &id(), &Vault::default()).is_err());
+        assert!(write_backup(&path, &password, &db, &scope).is_err());
+        let dest = Store::temporary()?;
+        let review = || review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?);
+        let (preview, pending) = review()?;
+        let metadata = serde_json::to_value(&preview)?;
+        assert_eq!(metadata["audit"]["count"], 1);
+        assert_eq!(metadata["audit"]["devices"][0], "Fixture desktop");
+        assert_eq!(metadata["audit"]["from"], original.time);
+        assert_eq!(metadata["audit"]["to"], original.time);
+        assert!(metadata["audit"]["bytes"].as_u64().unwrap() > message.len() as u64);
+        assert!(!metadata.to_string().contains("Fixture output"));
+        let mut options = Choices {
+            confirmed: true,
+            activity: true,
+            ..Default::default()
+        };
+        assert_eq!(pending.merge(&dest, &options)?.review.audit, 0);
+        assert!(crate::audit::scan(&dest, 0, 10)?.is_empty());
+        options.audit = true;
+        let result = review()?.1.merge(&dest, &options)?;
+        assert_eq!(result.review.audit, 1);
+        assert!(result.catalog.is_some());
+        let copy = crate::audit::get(&dest, &original.id)?.unwrap();
+        assert!(copy.record.restored);
+        assert_ne!(copy.record.grant_id, original.grant_id);
+        assert_eq!(copy.record.decision, "reused");
+        assert_eq!(copy.outputs[0], message);
+        assert!(copy.outputs[1] == "[redacted]");
+        assert!(!dest.snapshot()?.local.contains_key("mcp"));
+        assert!(dest.catalog()?.activity.is_empty());
+        let repeated = review()?.1.merge(&dest, &options)?;
+        assert_eq!(repeated.review.audit, 0);
+        assert_eq!(repeated.review.skipped_audit, 1);
+        let activity_only = dir.path().join("activity.backup");
+        write_backup(
+            &activity_only,
+            &password,
+            &db,
+            &Scope {
+                activity: true,
+                ..Default::default()
+            },
+        )?;
+        let (preview, pending) = review_file(
+            &activity_only,
+            &password,
+            &dest.snapshot()?,
+            false,
+            dest.revision()?,
+        )?;
+        assert!(preview.audit.is_none());
+        assert!(pending.merge(&dest, &options).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_after_preview_must_remain_intact_or_entire_restore_rolls_back() -> Result<()> {
+        let db = Store::memory_store()?;
+        db.update(|v| {
+            *v = source()?;
+            Ok(())
+        })?;
+        crate::audit::put(&db, &audit_entry(vec!["hello".into()]))?;
+        let dir = tempfile::tempdir()?;
+        let password = Zeroizing::new(id());
+        let path = dir.path().join("audit.backup");
+        write_backup(
+            &path,
+            &password,
+            &db,
+            &Scope {
+                audit: true,
+                ..Default::default()
+            },
+        )?;
+        let dest = Store::memory_store()?;
+        let (_, pending) =
+            review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?)?;
+        let mut data = fs::read(&path)?;
+        let end = data.len() - 1;
+        data[end] ^= 1;
+        fs::write(&path, &data)?;
+        let options = Choices {
+            confirmed: true,
+            audit: true,
+            ..Default::default()
+        };
+        assert!(pending.merge(&dest, &options).is_err());
+        assert!(dest.catalog()?.hosts.is_empty());
+        assert!(crate::audit::scan(&dest, 0, 10)?.is_empty());
+        assert!(read_backup(&path, &password, &dest.snapshot()?).is_err());
+        fs::write(&path, &data[..end])?;
+        assert!(read_backup(&path, &password, &dest.snapshot()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_archive_exceeds_the_legacy_limit_without_truncation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("large.backup");
+        let password = Zeroizing::new(id());
+        let scope = Scope {
+            audit: true,
+            ..Default::default()
+        };
+        let db = Store::memory_store()?;
+        for _ in 0..2 {
+            let item = audit_entry(vec!["ok".repeat(500_000); 17]);
+            crate::audit::put(&db, &item)?;
+        }
+        write_backup(&path, &password, &db, &scope)?;
+        assert!(fs::metadata(&path)?.len() > LIMIT as u64);
+        let dest = Store::temporary()?;
+        let (_, pending) =
+            review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?)?;
+        let result = pending.merge(
+            &dest,
+            &Choices {
+                confirmed: true,
+                audit: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(result.review.audit, 2);
+        let records = crate::audit::scan(&dest, 0, 10)?;
+        assert_eq!(records.len(), 2);
+        for (_, record) in records {
+            let copy = crate::audit::get(&dest, &record.id)?.unwrap();
+            assert_eq!(copy.outputs.len(), 17);
+            assert!(copy
+                .outputs
+                .iter()
+                .all(|s| s.len() == 1_000_000 && s.ends_with("ok")));
+        }
         Ok(())
     }
 
@@ -1131,14 +1434,20 @@ mod tests {
         src.local
             .insert("sync".into(), serde_json::json!({"passphrase":id()}));
         let password = Zeroizing::new(id());
-        write_backup(&path, &password, src.clone(), &Scope::default())?;
+        let source_db = Store::memory_store()?;
+        source_db.update(|v| {
+            *v = src.clone();
+            Ok(())
+        })?;
+        write_backup(&path, &password, &source_db, &Scope::default())?;
         let first = fs::read(&path)?;
         assert!(first.starts_with(b"TamioDesktop\x01"));
-        assert!(write_backup(&path, &password, Vault::default(), &Scope::default()).is_err());
+        assert!(write_backup(&path, &password, &source_db, &Scope::default()).is_err());
         assert!(fs::read(&path)? == first);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
-        assert!(read_backup(&path, &id()).is_err());
-        let incoming = read_backup(&path, &password)?;
+        assert!(read_backup(&path, &id(), &Vault::default()).is_err());
+        let (incoming, audit) = read_backup(&path, &password, &Vault::default())?;
+        assert!(audit.is_none());
         assert!(incoming.local.is_empty());
         let mut dest = Vault::default();
         restore(&mut dest, incoming)?;

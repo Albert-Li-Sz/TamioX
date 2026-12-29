@@ -11,7 +11,6 @@
   "Use a temporary vault?": "使用临时保险库？",
   "Start with an empty vault in memory. The saved database stays untouched. Sync is off and all changes disappear when you quit unless you export a backup.": "在内存中打开一个空的保险库，原数据库保持不变。临时模式下停用同步。退出后所有改动都会丢失，请在退出前导出备份。",
   "Start temporary mode": "启动临时模式",
-  "Back up your connections and credentials. Optionally include settings, trusted host keys and activity.": "备份连接和凭据，还可选择包含设置、已信任的主机密钥和活动记录。",
   "Missing records to restore": "可补充的记录",
   "Review the backup within five minutes. Local permissions, automatic login and sync credentials stay on this device.": "请在五分钟内核对备份。不会从备份导入本机权限、自动登录授权或同步口令。",
   "TamioX will open a new database with a new system key. The previous database and its key will stay in place.": "TamioX 将使用新的系统密钥打开新数据库。原数据库及其密钥都会保留。",
@@ -38,5 +37,14 @@
   "Include trusted host keys for individual review": "包含已信任的主机密钥，恢复时需逐一核对",
   "Include completed activity. Commands and output may contain sensitive data.": "包含已完成的活动记录。命令和输出可能含敏感数据。",
   "Review backup": "预览备份",
-  "Create and open vault": "创建并打开新保险库"
+  "Create and open vault": "创建并打开新保险库",
+  "Back up your connections and credentials. Optionally include settings, trusted host keys, activity and MCP audit records.": "备份连接和凭据，还可选择包含设置、已信任的主机密钥、活动记录和 MCP 审计记录。",
+  "There is not enough room for this audit history. Restore without audit records or increase the audit limit.": "审计记录将超出容量限制，请取消勾选审计记录或提高审计容量上限后再恢复。",
+  "Import MCP audit records": "导入 MCP 审计记录",
+  "Source devices": "来源设备",
+  "Historical approvals grant no permissions. Duplicate or expired records are skipped. Expired output is removed according to the destination vault’s retention settings.": "历史审批不会授予任何权限。重复和已过期的记录会跳过，过期输出将按目标保险库的保留设置清理。",
+  "MCP audit records imported": "导入的 MCP 审计记录",
+  "Duplicate or expired audit records skipped": "跳过的重复或过期审计记录",
+  "Include completed MCP audit records with approval history and full redacted output.": "包含已完成的 MCP 审计记录，含授权历史和完整脱敏输出。",
+  "This may create a large backup that older versions cannot read.": "备份文件可能较大，旧版 TamioX 无法读取。"
 }

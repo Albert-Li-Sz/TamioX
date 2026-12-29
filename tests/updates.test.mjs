@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createUpdateCenter, relativeCheckTime, selectedPackage } from "../src/updateState.ts"
+import { canApply, createUpdateCenter, relativeCheckTime, reminderPending, selectedPackage } from "../src/updateState.ts"
 
 function fixture(preferences = {}, overrides = {}) {
   let time = Date.UTC(2026, 10, 15)
@@ -324,7 +324,7 @@ test("refresh cannot transfer installation consent to a changed update", async (
     ...release, packages: [{ ...release.packages[0], sha256: "1".repeat(64) }],
   })
   await center.check()
-  assert.equal(center.snapshot().installOnQuit, false)
+  assert.equal(center.plannedUpdate(), null)
   await center.prepareQuit()
   assert.deepEqual(calls, ["check"])
 })
@@ -336,6 +336,233 @@ test("failed installation reports the error and permits quitting again without r
   backend.installOnQuit = async () => { throw new Error("changed") }
   await assert.rejects(center.prepareQuit(), /changed/)
   assert.match(center.snapshot().error, /changed/)
-  assert.equal(center.snapshot().installOnQuit, false)
+  assert.equal(center.plannedUpdate(), null)
   await center.prepareQuit()
+})
+
+function installer(options = {}, overrides = {}) {
+  const state = fixture(options, {
+    status: async () => ({ current: "0.9.9", automatic: true, canInstall: true, release: null }),
+    ...overrides,
+  })
+  state.release.signed = true
+  for (const item of state.release.packages) item.canInstall = true
+  return state
+}
+
+test("the old check and download preferences never grant install or restart consent", async () => {
+  for (const options of [{}, { installOnQuit: true }, { method: "bad", autoApply: true }]) {
+    const { center, calls, disk } = installer({ downloads: true, checks: true, format: "appimage", ...options })
+    await center.check(true)
+    assert.equal(center.plannedUpdate(), null)
+    assert.equal(center.snapshot().prefs.method, "quit")
+    assert.equal(center.snapshot().prefs.autoApply, false)
+    assert.equal(disk().format, "appimage")
+    await center.prepareQuit()
+    assert.deepEqual(calls, ["check", "download package.appimage"])
+  }
+})
+
+test("explicit immediate install calls the quit coordinator before passing a verified package to native", async () => {
+  const { center, calls, release, backend } = installer()
+  const item = release.packages[0]
+  let planned
+  const detach = center.onRestart(() => {
+    planned = center.plannedUpdate()
+    calls.push("coordinating")
+  })
+  backend.installOnQuit = async (...args) => calls.push(args)
+  await center.showDialog(true)
+  center.apply("restart")
+  assert.equal(center.plannedUpdate(), null)
+  await center.download()
+  center.apply("restart")
+  assert.equal(planned.version, release.version)
+  assert.equal(planned.restart, true)
+  assert.equal(planned.automatic, false)
+  assert.equal(center.snapshot().dialog, false)
+  assert.deepEqual(calls, ["check", "download package.deb", "coordinating"])
+  await center.prepareQuit(planned)
+  assert.deepEqual(calls.at(-1), [item.name, item.sha256, true])
+  assert.equal(center.plannedUpdate(), null)
+  await assert.rejects(center.prepareQuit(planned), /Check for updates again/)
+  detach()
+})
+
+test("a verified automatic download can schedule a single update on quit without restarting", async () => {
+  const { center, calls, disk, restart, backend } = installer({ downloads: true, checks: true })
+  await center.start()
+  center.setMethod("quit")
+  center.setAutoApply(true)
+  const next = restart()
+  backend.installOnQuit = async (...args) => calls.push(args)
+  await next.check(true)
+  const pending = next.plannedUpdate()
+  assert.ok(pending.automatic)
+  assert.equal(pending.restart, false)
+  assert.equal(disk().autoApply, true)
+  assert.equal(JSON.stringify(disk()).includes("package."), false)
+  assert.deepEqual(calls, ["check", "download package.deb"])
+  await next.prepareQuit(pending)
+  await next.prepareQuit()
+  assert.deepEqual(calls.slice(2), [["package.deb", "0".repeat(64), false]])
+})
+
+test("opting out while downloading, or cancelling a scheduled install, wins over the saved choice", async () => {
+  const result = Promise.withResolvers()
+  const { center, release } = installer({ autoApply: true, method: "quit" }, { download: () => result.promise })
+  await center.check()
+  const downloading = center.download()
+  center.setAutoApply(false)
+  result.resolve()
+  await downloading
+  assert.equal(center.plannedUpdate(), null)
+  center.setAutoApply(true)
+  release.packages[0].ready = true
+  center.setDownloads(true)
+  await center.check()
+  const previous = center.plannedUpdate()
+  assert.equal(previous.automatic, true)
+  center.cancelPlan()
+  await center.check()
+  assert.equal(center.plannedUpdate(), null)
+  center.apply("quit")
+  await assert.rejects(center.prepareQuit(previous), /Check for updates again/)
+  assert.equal(center.plannedUpdate().automatic, false)
+  center.choose("appimage")
+  assert.equal(center.plannedUpdate(), null)
+})
+
+test("cancellation arriving after file publication prevents automatic installation", async () => {
+  const result = Promise.withResolvers()
+  const { center } = installer({ autoApply: true, method: "quit" }, {
+    download: () => result.promise,
+    cancel: async () => result.resolve(),
+  })
+  await center.check()
+  const pending = center.download()
+  await center.cancel()
+  await pending
+  assert.equal(center.plannedUpdate(), null)
+  assert.ok(canApply(center.snapshot()))
+})
+
+test("deferral suppresses the sidebar for one day without repeatedly hiding the same offer", async () => {
+  const { center, restart, release, advance } = installer({ downloads: true, method: "later", autoApply: true })
+  await center.check(true)
+  assert.equal(center.plannedUpdate(), null)
+  assert.ok(reminderPending(center.snapshot()))
+  release.packages[0].ready = true
+  const resumed = restart()
+  advance(86_399_999)
+  await resumed.check(true)
+  assert.ok(reminderPending(resumed.snapshot()))
+  advance(1)
+  await resumed.check(true)
+  assert.equal(reminderPending(resumed.snapshot()), false)
+  assert.equal(resumed.plannedUpdate(), null)
+  assert.equal(selectedPackage(resumed.snapshot()).ready, true)
+  resumed.apply("later")
+  assert.ok(reminderPending(resumed.snapshot()))
+  release.version = "0.11.0"
+  resumed.setAutoApply(false)
+  await resumed.check()
+  assert.equal(reminderPending(resumed.snapshot()), false)
+})
+
+test("automatic restart requires a capable build and package, a verified manifest, and a live handler", async () => {
+  for (const variant of ["dev", "unavailable", "manual", "unsigned", "dmg", "noHandler", "ok"]) {
+    const { center, backend, release, calls } = installer({ method: "restart", autoApply: true })
+    const item = release.packages[0]
+    if (variant === "unsigned") release.signed = false
+    if (variant === "manual") item.canInstall = false
+    if (variant === "dmg") item.format = "dmg"
+    if (variant === "dev" || variant === "unavailable") {
+      backend.status = async () => ({
+        current: "0.9.9", automatic: variant !== "dev", canInstall: variant !== "unavailable", release: null,
+      })
+    }
+    if (variant !== "noHandler") center.onRestart(() => calls.push("coordinating"))
+    await center.check()
+    await center.download()
+    assert.equal(calls.includes("coordinating"), variant === "ok", variant)
+    assert.equal(!!center.plannedUpdate(), variant === "ok", variant)
+    if (variant === "noHandler") assert.match(center.snapshot().error, /not ready to restart/)
+  }
+})
+
+test("changed package invalidates a queued quit even if automatic installation is enabled", async () => {
+  const { center, backend, release } = installer({ downloads: true, method: "quit", autoApply: true })
+  await center.check()
+  const original = center.plannedUpdate()
+  backend.check = async () => ({
+    ...release, packages: [{ ...release.packages[0], ready: true, sha256: "1".repeat(64) }],
+  })
+  await center.check()
+  assert.equal(center.plannedUpdate(), null)
+  await assert.rejects(center.prepareQuit(original))
+  await center.check()
+  assert.equal(center.plannedUpdate(), null)
+})
+
+test("an installer failure is surfaced without automatically retrying the same version", async () => {
+  for (const state of ["cancelled", "failed", "unknown", "rebootRequired", "restartFailed"]) {
+    const outcome = { version: "0.10.0", state }
+    const { center, release } = installer({ autoApply: true, method: "quit", downloads: true }, {
+      status: async () => ({ current: "0.9.9", automatic: true, canInstall: true, release: null, outcome }),
+    })
+    release.packages[0].ready = true
+    await center.check(true)
+    assert.deepEqual(center.snapshot().outcome, outcome)
+    assert.equal(center.plannedUpdate(), null)
+    center.dismissOutcome()
+    assert.equal(center.snapshot().outcome, null)
+    center.apply("quit")
+    assert.equal(center.plannedUpdate().automatic, false)
+  }
+})
+
+test("failure to persist an installation preference leaves automatic installation off", async () => {
+  const { center, storage } = installer()
+  await center.start()
+  storage.setItem = () => { throw new Error("read only") }
+  center.setAutoApply(true)
+  assert.equal(center.snapshot().prefs.autoApply, false)
+  assert.match(center.snapshot().error, /could not be saved/)
+})
+
+test("cancelling a background download leaves the same version available for an explicit retry", async () => {
+  const result = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const { center, backend, calls } = installer({ downloads: true, autoApply: true, method: "quit" }, {
+    download: () => { started.resolve(); return result.promise },
+    cancel: async () => result.reject("Download cancelled."),
+  })
+  const pending = center.check(true)
+  await started.promise
+  await center.cancel()
+  await pending
+  backend.download = async () => calls.push("download")
+  await center.check()
+  assert.deepEqual(calls, ["check", "check"])
+  await center.download()
+  assert.equal(calls.at(-1), "download")
+  assert.equal(center.plannedUpdate(), null)
+  center.apply("quit")
+  assert.equal(center.plannedUpdate().restart, false)
+})
+
+test("pausing background downloads during a transfer does not auto-install the completed file", async () => {
+  const result = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const { center } = installer({ downloads: true, autoApply: true, method: "quit" }, {
+    download: () => { started.resolve(); return result.promise },
+  })
+  const pending = center.check(true)
+  await started.promise
+  center.setDownloads(false)
+  result.resolve()
+  await pending
+  assert.equal(center.plannedUpdate(), null)
+  assert.equal(selectedPackage(center.snapshot()).ready, true)
 })

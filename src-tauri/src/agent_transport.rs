@@ -206,6 +206,15 @@ fn verify_helper(pid: u32) -> Result<()> {
     Ok(())
 }
 
+// A staged Windows updater must be a copy of its actual parent's image.
+// Reuse the same account and binary checks as the desktop transport.
+#[cfg(windows)]
+pub(crate) fn verified_parent(pid: u32) -> Result<PathBuf> {
+    ensure!(pid > 1 && platform::parent(std::process::id())? == pid);
+    verify_helper(pid)?;
+    Ok(platform::image(pid)?.canonicalize()?)
+}
+
 fn origin(pid: u32) -> Result<Origin> {
     verify_helper(pid)?;
     let Some(path) = platform::parent(pid)
@@ -511,10 +520,26 @@ async fn serve(
     }
     changed(app);
     let mut clients = JoinSet::new();
+    // Expiry must also appear in the audit when no client is connected.
+    // Grant::active checks the actual deadline on every use independently.
+    let mut expiry = tokio::time::interval(Duration::from_secs(10));
+    expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         let accepted = tokio::select! {
             biased;
             _ = stop.changed() => break Ok(()),
+            _ = expiry.tick() => {
+                let handle = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = crate::store(&handle) {
+                        let updated = handle.state::<Agent>().lock().expire(db);
+                        if matches!(updated, Ok(true)) {
+                            changed(&handle);
+                        }
+                    }
+                });
+                continue;
+            }
             _ = clients.join_next(), if !clients.is_empty() => continue,
             accepted = listener.accept() => accepted,
         };

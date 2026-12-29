@@ -52,6 +52,7 @@ export interface Forward {
 export type Item = Host | Identity | Snippet | Forward
 export type Kind = "host" | "identity" | "snippet" | "forward"
 export interface Catalog {
+  temporary?: boolean
   generation?: number
   pinOrder?: string[]
   keyAlgorithms?: Record<string, string>
