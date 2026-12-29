@@ -16,6 +16,7 @@ The version number identifies the port's starting point.
 
 ### Changed
 
+- **Read the project overview in Simplified Chinese by default.** Choose English at the top of the README to switch languages.
 - **Download a native package for your desktop.** Windows uses MSI, macOS uses DMG, and Linux offers AppImage and DEB as separate downloads.
 - **TamioX now uses its own application identity.** Its vault is separate from Tamio and the earlier Tauri preview. Use an encrypted desktop backup to transfer records from the Tauri preview.
 - **TamioX contributions use MITNC-1.1.** Upstream Tamio material retains its MIT license.

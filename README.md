@@ -4,48 +4,44 @@
 
 <h1 align="center">TamioX</h1>
 
-<p align="center">
-  SSH terminals, SFTP and live server monitoring for macOS, Windows and Linux
-</p>
+<p align="center">适用于 macOS、Windows 和 Linux 的 SSH 终端、SFTP 文件管理与服务器监控客户端</p>
 
 <p align="center">
-  English · <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="docs/desktop.md">Desktop guide</a> ·
-  <a href="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml">Builds</a> ·
+  简体中文 · <a href="README.en.md">English</a> ·
+  <a href="docs/desktop.md">桌面版指南</a> ·
+  <a href="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml">构建下载</a> ·
   <a href="LICENSE">MITNC-1.1</a>
 </p>
 
-TamioX puts your servers on one screen. Click a card to see which processes
-are using CPU, double-click to open a shell, or choose **Files** to transfer
-a directory over SFTP. The same Tauri 2, Rust and React application runs on
-all three platforms.
+在概览页就能看到每台服务器的负载。单击卡片查看哪个进程占用了 CPU，双击打开 SSH 终端，选择「文件」即可通过 SFTP 传输目录。三个桌面平台共用一套 Tauri 2、Rust 和 React 代码。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/en-dark.png">
-  <img src="docs/images/en-light.png" alt="Ten example servers on the TamioX dashboard, with CPU, memory, disk and network readings for the selected Ubuntu host">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-dark.png">
+  <img src="docs/images/zh-light.png" alt="TamioX 概览页列出十台示例服务器，右侧显示选中主机的处理器、内存、磁盘和网络用量">
 </picture>
 
-*Home with sample hosts and simulated readings.*
+*截图中的主机和监控读数均为演示数据。*
 
-## Try the preview
+## 试用预览版
 
-Open a successful [Desktop build](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
-and choose a file under **Artifacts**. Preview packages are unsigned.
+在 [GitHub Actions](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 中打开构建成功的记录，从 **Artifacts** 按需下载。预览包未经发布签名。
 
-| Platform | Download | Installation |
+| 平台 | 下载格式 | 安装方式 |
 | --- | --- | --- |
-| Windows | `.msi` | Open the installer and follow the prompts. |
-| macOS | `.dmg` | Open the disk image and drag TamioX to Applications. |
-| Linux | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
-| Debian / Ubuntu | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
+| Windows | `.msi` | 双击安装包，按向导完成安装。 |
+| macOS | `.dmg` | 打开磁盘映像，将 TamioX 拖入「应用程序」。 |
+| Linux | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
+| Debian / Ubuntu | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
 
-## Build from source
+## 从源码构建
 
-| Platform | Build requirements in addition to Node.js 24 and stable Rust |
+三个平台都需要 Node.js 24 和稳定版 Rust。其余依赖如下。
+
+| 平台 | 环境要求 |
 | --- | --- |
-| macOS 14+ | Xcode Command Line Tools |
-| Windows x64 | MSVC Rust toolchain, Visual Studio C++ Build Tools, Windows SDK, WebView2, Perl and NASM |
-| Ubuntu 24.04 | [WebKitGTK and other build dependencies](docs/desktop.md#build-and-test), plus a running Secret Service for the vault |
+| macOS 14 及以上 | Xcode 命令行工具 |
+| Windows x64 | MSVC 版 Rust、Visual Studio C++ 构建工具、Windows SDK、WebView2、Perl 和 NASM |
+| Ubuntu 24.04 | [WebKitGTK 等构建依赖](docs/desktop.md#build-and-test)，以及已启动的 Secret Service 密钥服务 |
 
 ```sh
 git clone https://github.com/Albert-Li-Sz/TamioX.git
@@ -54,36 +50,24 @@ npm ci
 npm run desktop
 ```
 
-For a first connection, choose **New** and paste an address such as
-`ssh ops@example.org -p 2222`. Choose your authentication method, then
-compare the server fingerprint with a trusted copy before accepting it.
-For a local shell, press **Cmd+T** on macOS or **Ctrl+T** on Windows and Linux.
+首次连接时，点击「新建」，在地址栏粘贴 `ssh ops@example.org -p 2222` 这样的连接命令。选择认证方式，通过可信渠道核对服务器指纹后再确认连接。打开本地终端可在 macOS 上按 **Cmd+T**，在 Windows 和 Linux 上按 **Ctrl+T**。
 
-## Work with your servers
+## 功能
 
-- **Connections and terminals.** Organize hosts by group and tag, import simple OpenSSH host blocks, and reuse saved identities. Run startup snippets or paste a saved command into an xterm.js session.
-- **Live status.** Check CPU, memory, root disk usage, load and traffic on Linux and macOS hosts over SSH. Open the process list or inspect Docker containers from the same panel.
-- **Files and tunnels.** Drag files or folders between local and remote panes. Queue, cancel or retry transfers. Create local and remote TCP forwards that listen on loopback.
-- **Encrypted backups.** TamioX stores its encrypted SQLite vault locally. The system keyring holds the vault key. Use **Settings → Encrypted backups** to move records between computers.
-- **MCP with approval.** Copy the stdio configuration from **Settings → MCP**. A separate window shows each request and its targets. Approve it once or decline it. Review recorded activity by server and task.
+- **连接与终端**　按分组和标签管理主机，导入简单的 OpenSSH 主机配置，复用身份凭证。支持在连接时执行启动片段，也可以在 xterm.js 终端里粘贴已保存的命令。
+- **实时监控**　通过 SSH 查看 Linux 和 macOS 主机的 CPU、内存、根分区、负载及网络流量。详情面板还提供进程和 Docker 容器列表。
+- **文件与端口转发**　在本地和远程双栏间拖放文件或文件夹，支持排队、取消和重试。可创建本地与远程 TCP 转发，监听地址限定为回环地址。
+- **加密备份**　加密数据保存在本地 SQLite 数据库中，密钥由系统凭据服务保管。通过「设置 → 加密备份」可以在不同电脑之间转移记录。
+- **MCP 审批**　从「设置 → MCP」复制标准输入输出配置。每次请求都会在独立窗口中展示操作和目标主机，由你决定单次允许或拒绝。可按服务器和任务查看活动记录。
 
-## Moving from Tamio
+## 从 Tamio 迁移
 
-TamioX is an independent desktop port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3).
-It uses a separate vault. Keep your existing client and data while you set up
-TamioX. Automatic Swift vault migration, iCloud and WebDAV sync, jump hosts
-and automatic updates are still pending.
+TamioX 基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 独立开发，使用单独的凭据库。配置完成前，请保留原客户端及数据。当前版本尚未支持自动迁移 Swift 版数据、iCloud 和 WebDAV 同步、跳板机及自动更新。
 
-For package commands, tests, backup behavior and the six MCP tools, see the
-[desktop guide](docs/desktop.md).
+打包命令、测试方法、备份恢复规则和六个 MCP 工具的说明见[桌面版指南](docs/desktop.md)。
 
-## Credits and license
+## 致谢与许可
 
-TamioX builds on [Tamio](https://github.com/missuo/tamio),
-[catussh](https://github.com/mizorewww/catussh) and
-[Rayon](https://github.com/Lakr233/Rayon).
+感谢 [Tamio](https://github.com/missuo/tamio)、[catussh](https://github.com/mizorewww/catussh) 和 [Rayon](https://github.com/Lakr233/Rayon) 的贡献者。
 
-Original TamioX contributions are source-available under
-[MIT + No Capture 1.1](LICENSE) ([official template](https://github.com/the-shop/mitnc)).
-Upstream Tamio material retains its [MIT license](LICENSE-Tamio).
-Third-party assets and libraries retain their respective licenses.
+TamioX 的原创部分采用源码可用许可证 [MIT + No Capture 1.1](LICENSE)，详见[许可证官方项目](https://github.com/the-shop/mitnc)。来自 Tamio 的内容保留[原 MIT 许可证](LICENSE-Tamio)，第三方资源和依赖沿用各自的许可证。
