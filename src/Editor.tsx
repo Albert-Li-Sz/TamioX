@@ -3,7 +3,6 @@ import { ChevronRight, X } from "lucide-react"
 import { t, edit } from "./api"
 import {
   newHost,
-  parseConfig,
   quick,
   type Auth,
   type Catalog,
@@ -20,7 +19,7 @@ export function Modal({
 }: {
   title: string
   children: ReactNode
-  close: () => void
+  close?: () => void
   wide?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -37,12 +36,12 @@ export function Modal({
       aria-label={title}
       onCancel={(e) => {
         e.preventDefault()
-        close()
+        close?.()
       }}
     >
       <div className="sheetTitle">
         <strong>{title}</strong>
-        <button aria-label={t("Close")} className="icon" onClick={close}>
+        <button aria-label={t("Close")} className="icon" disabled={!close} onClick={close}>
           <X />
         </button>
       </div>
@@ -94,7 +93,7 @@ export function Editor({ draft: { kind, item, initial }, catalog, close, done }:
   const retain = item && "auth" in item && item.auth === auth
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (busy) return
+    if (busy || auth === "pending") return
     const data = new FormData(e.currentTarget),
       get = (k: string) => String(data.get(k) ?? "").trim()
     const id = item?.id ?? crypto.randomUUID(),
@@ -272,6 +271,7 @@ export function Editor({ draft: { kind, item, initial }, catalog, close, done }:
           {(server || identity) && (
             <fieldset>
               <legend>{t("Credentials")}</legend>
+              {auth === "pending" && <p>{t("Choose an authentication method before connecting.")}</p>}
               <div className="field">
                 <span>{t("Sign in with")}</span>
                 <div className="segments">
@@ -383,59 +383,16 @@ export function Editor({ draft: { kind, item, initial }, catalog, close, done }:
             {t("Cancel")}
           </button>
           <span className="grow" />
-          <button disabled={busy} className={server ? "border" : "primary"}>
+          <button disabled={busy || auth === "pending"} className={server ? "border" : "primary"}>
             {t("Save")}
           </button>
           {server && (
-            <button disabled={busy} value="connect" className="primary">
+            <button disabled={busy || auth === "pending"} value="connect" className="primary">
               {t("Connect")}
             </button>
           )}
         </footer>
       </form>
-    </Modal>
-  )
-}
-export function Import({ catalog, close, done }: Omit<EditorProps, "draft">) {
-  const [text, setText] = useState(""),
-    [error, setError] = useState("")
-  const hosts = parseConfig(text, catalog.hosts)
-  return (
-    <Modal wide title={t("Import from SSH Config")} close={close}>
-      <div className="sheetBody">
-        <p>
-          {t(
-            "Paste simple Host blocks. Only explicit addresses, usernames and ports are imported. Review each server before connecting with your SSH agent.",
-          )}
-        </p>
-        <textarea
-          rows={9}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={"Host example\n  HostName example.org\n  User root\n  Port 22"}
-        />
-        {hosts.map((h) => (
-          <div key={h.id}>
-            {h.name} · {h.username}@{h.address} · {h.port}
-          </div>
-        ))}
-        {error && <p className="error">{error}</p>}
-      </div>
-      <footer>
-        <button onClick={close}>{t("Cancel")}</button>
-        <span className="grow" />
-        <button
-          className="primary"
-          disabled={!hosts.length}
-          onClick={() =>
-            edit("import", hosts)
-              .then((v) => done(v))
-              .catch((e) => setError(String(e)))
-          }
-        >
-          {t("Import")} ({hosts.length})
-        </button>
-      </footer>
     </Modal>
   )
 }

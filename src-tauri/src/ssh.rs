@@ -85,6 +85,7 @@ impl Login {
                 let _ = session.auth_methods(user);
             }
             Auth::Identity => bail!("Missing identity"),
+            Auth::Pending => bail!("Choose an authentication method before connecting."),
         }
         ensure!(session.authenticated(), "Authentication failed");
         session.set_keepalive(true, 25);

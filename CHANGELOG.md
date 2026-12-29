@@ -5,6 +5,11 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Import from Tamio 0.3.3.** On macOS, preview local servers, identities, snippets and port forwards before adding them to TamioX. All three platforms also accept an existing encrypted Tamio sync document with its passphrase. Existing entries stay unchanged.
+- **Review imported login settings.** Servers that need a different authentication method are marked **Set up login** and stay disconnected until configured. Startup snippets stay disabled.
+
 ### Fixed
 
 - **Fix the incomplete macOS signature that caused a damaged-app warning.** The macOS build now signs the complete app bundle and verifies its signature inside the DMG. macOS may still ask for approval because the app is not notarized.

@@ -6,6 +6,10 @@ mod forward;
 mod session;
 mod ssh;
 mod store;
+mod tamio_commands;
+mod tamio_import;
+mod tamio_source;
+mod tamio_sync;
 mod tray;
 
 use anyhow::Result;
@@ -129,6 +133,7 @@ fn main() {
         .manage(OnceLock::<Store>::new())
         .manage(Jobs::default())
         .manage(agent::Agent::default())
+        .manage(tamio_commands::Imports::default())
         .setup(|app| {
             if std::env::args_os().any(|v| v == "--mcp") {
                 let handle = app.handle().clone();
@@ -156,7 +161,11 @@ fn main() {
             forward::forward,
             agent::agent_status,
             agent::decide,
-            backup::backup
+            backup::backup,
+            tamio_commands::tamio_local_available,
+            tamio_commands::tamio_preview,
+            tamio_commands::tamio_commit,
+            tamio_commands::tamio_cancel
         ])
         .run(tauri::generate_context!())
         .expect("TamioX could not start");

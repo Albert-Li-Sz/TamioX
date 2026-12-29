@@ -1,4 +1,4 @@
-export type Auth = "agent" | "password" | "key" | "identity" | "none"
+export type Auth = "agent" | "password" | "key" | "identity" | "none" | "pending"
 export interface Host {
   id: string
   name: string

@@ -17,6 +17,7 @@ pub enum Auth {
     Key,
     Identity,
     None,
+    Pending,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -164,6 +165,10 @@ impl Vault {
     }
     pub fn login(&self, id: &str) -> Result<crate::ssh::Login> {
         let mut host = self.host(id)?.clone();
+        ensure!(
+            host.auth != Auth::Pending,
+            "Choose an authentication method before connecting."
+        );
         let mut key = &host.id;
         if host.auth == Auth::Identity {
             let identity = self
@@ -339,6 +344,14 @@ pub struct Store {
     db: Mutex<Connection>,
     key: Zeroizing<Vec<u8>>,
 }
+
+// A preview holds only encrypted snapshots. The original blob is the
+// compare-and-swap guard, including edits made by another TamioX process.
+pub(crate) struct PreparedUpdate {
+    original: Option<Vec<u8>>,
+    replacement: Vec<u8>,
+}
+
 impl Store {
     pub fn open(dir: &Path, service: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -365,14 +378,63 @@ impl Store {
             key,
         })
     }
-    fn read(&self, db: &Connection) -> Result<Vault> {
-        let data: Option<Vec<u8>> = db
+    fn encrypted(db: &Connection) -> Result<Option<Vec<u8>>> {
+        Ok(db
             .query_row("SELECT data FROM vault WHERE id=1", [], |r| r.get(0))
-            .optional()?;
+            .optional()?)
+    }
+    fn decrypt(&self, data: Option<&[u8]>) -> Result<Vault> {
         match data {
-            Some(bytes) => decode(&self.key, &bytes),
+            Some(bytes) => decode(&self.key, bytes),
             None => Ok(Vault::default()),
         }
+    }
+    fn read(&self, db: &Connection) -> Result<Vault> {
+        self.decrypt(Self::encrypted(db)?.as_deref())
+    }
+    pub(crate) fn prepare<T>(
+        &self,
+        apply: impl FnOnce(&mut Vault) -> Result<T>,
+    ) -> Result<(T, PreparedUpdate)> {
+        let original = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
+            Self::encrypted(&db)?
+        };
+        let mut vault = self.decrypt(original.as_deref())?;
+        let summary = apply(&mut vault)?;
+        let replacement = encode(&self.key, &vault)?;
+        Ok((
+            summary,
+            PreparedUpdate {
+                original,
+                replacement,
+            },
+        ))
+    }
+    pub(crate) fn commit(&self, update: PreparedUpdate) -> Result<Catalog> {
+        let vault = decode(&self.key, &update.replacement)?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
+        let writes = match update.original {
+            Some(old) => db.execute(
+                "UPDATE vault SET data=?1 WHERE id=1 AND data=?2",
+                [&update.replacement, &old],
+            )?,
+            None => db.execute(
+                "INSERT OR IGNORE INTO vault (id, data) VALUES(1, ?1)",
+                [&update.replacement],
+            )?,
+        };
+        ensure!(
+            writes == 1,
+            "Your saved data changed. Preview the import again."
+        );
+        Ok(vault.catalog)
     }
     pub fn snapshot(&self) -> Result<Vault> {
         let db = self
@@ -417,27 +479,88 @@ pub fn decode(key: &[u8], data: &[u8]) -> Result<Vault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Store {
+        pub(crate) fn memory_store() -> Result<Store> {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch("CREATE TABLE vault (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
+            Ok(Store {
+                db: Mutex::new(db),
+                key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
+            })
+        }
+    }
+
+    fn host(name: &str) -> Host {
+        Host {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.into(),
+            address: "example.org".into(),
+            port: 22,
+            username: "guest".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preview_is_read_only_and_can_be_committed_only_once() -> Result<()> {
+        for existing in [false, true] {
+            let store = Store::memory_store()?;
+            if existing {
+                store.update(|v| v.edit(Edit::Host(host("Existing")), None))?;
+            }
+            let before = Store::encrypted(&store.db.lock().unwrap())?;
+            let (count, preview) = store.prepare(|v| {
+                v.edit(Edit::Host(host("Imported")), None)?;
+                Ok(v.catalog.hosts.len())
+            })?;
+            assert_eq!(count, usize::from(existing) + 1);
+            assert_eq!(Store::encrypted(&store.db.lock().unwrap())?, before);
+
+            // Reproduce a second confirmation of the same preview.
+            let replay = PreparedUpdate {
+                original: preview.original.clone(),
+                replacement: preview.replacement.clone(),
+            };
+            let saved = store.commit(preview)?;
+            assert_eq!(saved.hosts.len(), count);
+            let imported = saved.hosts.last().unwrap();
+            assert_eq!(store.snapshot()?.host(&imported.id)?.name, "Imported");
+            assert!(store.commit(replay).is_err());
+            assert_eq!(store.snapshot()?.catalog.hosts.len(), count);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_preview_cannot_overwrite_an_intervening_insert_or_edit() -> Result<()> {
+        for existing in [false, true] {
+            let store = Store::memory_store()?;
+            let mut other = host("Existing");
+            if existing {
+                store.update(|v| v.edit(Edit::Host(other.clone()), None))?;
+            }
+            let (_, preview) = store.prepare(|v| v.edit(Edit::Host(host("Imported")), None))?;
+            other.name = "Newer change".into();
+            store.update(|v| v.edit(Edit::Host(other.clone()), None))?;
+            let latest = Store::encrypted(&store.db.lock().unwrap())?;
+            assert!(store.commit(preview).is_err_and(
+                |err| err.to_string() == "Your saved data changed. Preview the import again."
+            ));
+            assert_eq!(Store::encrypted(&store.db.lock().unwrap())?, latest);
+            let saved = store.snapshot()?;
+            assert_eq!(saved.catalog.hosts.len(), 1);
+            assert_eq!(saved.host(&other.id)?.name, "Newer change");
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejected_batch_leaves_store_intact() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE vault (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
-        let store = Store {
-            db: Mutex::new(db),
-            key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
-        };
-        let id = uuid::Uuid::new_v4().to_string();
-        store.update(|v| {
-            v.edit(
-                Edit::Host(Host {
-                    id: id.clone(),
-                    address: "example.org".into(),
-                    port: 22,
-                    username: "guest".into(),
-                    ..Default::default()
-                }),
-                None,
-            )
-        })?;
+        let store = Store::memory_store()?;
+        let record = host("Example");
+        let id = record.id.clone();
+        store.update(|v| v.edit(Edit::Host(record), None))?;
         assert!(store
             .update(|v| v.edit(Edit::DeleteHosts(vec![id.clone(), "missing".into()]), None))
             .is_err());

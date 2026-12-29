@@ -48,7 +48,7 @@ export function useMetrics(catalog: Catalog, poll: boolean) {
     setData({})
     if (!poll) return
     const clean = catalog.hosts
-      .filter((h) => catalog.known[endpoint(h)])
+      .filter((h) => h.auth !== "pending" && catalog.known[endpoint(h)])
       .map((h) => {
         let disposed = false
         let timer: number, cancel: () => void
@@ -240,7 +240,7 @@ function Inspector({
         ) : !verified ? (
           <button className="border" onClick={() => act.enable(host, () => {})}>
             <ShieldCheck />
-            {t("Verify host key")}
+            {t(host.auth === "pending" ? "Set up login" : "Verify host key")}
           </button>
         ) : tab !== "Overview" ? (
           <pre>{text || t("Loading…")}</pre>
@@ -338,7 +338,7 @@ export function Home({
             {hosts.map((h) => {
               const flag = countryFlag(h.name),
                 m = metrics[h.id],
-                verified = !!catalog.known[endpoint(h)]
+                verified = h.auth !== "pending" && !!catalog.known[endpoint(h)]
               return (
                 <article
                   key={h.id}
@@ -397,7 +397,7 @@ export function Home({
                         }}
                       >
                         <ShieldCheck />
-                        {t("Verify host key")}
+                        {t(h.auth === "pending" ? "Set up login" : "Verify host key")}
                       </button>
                     ) : m?.os ? (
                       <>
@@ -421,7 +421,7 @@ export function Home({
           host={inspector}
           m={metrics[inspector.id]}
           act={act}
-          verified={!!catalog.known[endpoint(inspector)]}
+          verified={inspector.auth !== "pending" && !!catalog.known[endpoint(inspector)]}
           poll={poll}
           close={() => select([])}
         />
@@ -500,7 +500,7 @@ export function Manage({
                         <td>
                           {item.auth === "identity"
                             ? catalog.identities.find((i) => i.id === item.identity)?.name
-                            : t(item.auth)}
+                            : t(item.auth === "pending" ? "Set up login" : item.auth)}
                         </td>
                         <td>{pct(m?.cpu)}</td>
                         <td>{pct(m?.memory)}</td>

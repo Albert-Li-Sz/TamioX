@@ -32,7 +32,8 @@ import {
   type Snippet,
   type Forward,
 } from "./model"
-import { Editor, Import, Modal, kinds, type Draft } from "./Editor"
+import { Editor, Modal, kinds, type Draft } from "./Editor"
+import { Import } from "./Import"
 import { Home, Manage, icons, labels, useMetrics } from "./Home"
 import { Files } from "./Files"
 import type { Shell } from "./Terminal"
@@ -125,6 +126,10 @@ function App() {
   }
   function enable(h: Host, act: () => void, c = catalog) {
     setMenu(undefined)
+    if (h.auth === "pending") {
+      setDraft({ kind: "host", item: h })
+      return
+    }
     if (c.known[endpoint(h)]) {
       act()
       return
@@ -164,7 +169,6 @@ function App() {
     select("")
     setCatalog(c)
     setDraft(undefined)
-    setImporting(false)
     setGroup("")
     setSearch("")
     if (open) enable(open, () => shell(open), c)
@@ -384,7 +388,11 @@ function App() {
             </>
           )}
           {page === "host" && (
-            <button className="icon" title={t("Import from SSH Config")} onClick={() => setImporting(true)}>
+            <button
+              className="icon"
+              title={t("Import from Tamio or SSH Config")}
+              onClick={() => setImporting(true)}
+            >
               <FileInput />
             </button>
           )}
@@ -516,6 +524,18 @@ function App() {
                   onChange={(e) => prefer("monitor", String(e.target.checked))}
                 />
               </label>
+            </div>
+            <h2>{t("Import from Tamio")}</h2>
+            <div className="card preferences">
+              <div className="inline">
+                <p className="grow">
+                  {t("Preview servers, identities, snippets and port forwards before importing.")}
+                </p>
+                <button className="border" onClick={() => setImporting(true)}>
+                  <FileInput />
+                  {t("Import from Tamio")}
+                </button>
+              </div>
             </div>
             <Backup update={setCatalog} />
             <AgentSettings />

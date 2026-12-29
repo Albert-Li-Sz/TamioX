@@ -94,7 +94,34 @@ To move data from the earlier Tauri preview or another computer, use **Settings 
 path to a new file and a passphrase of at least 12 characters. Backups use
 PBKDF2-HMAC-SHA256 and AES-256-GCM. Restore adds missing servers, identities,
 snippets and forwards by ID. Existing records, history and host trust are
-unchanged. The original Swift client uses a different format. Only restore files you trust. Review startup snippets before use.
+unchanged. Only restore files you trust. Review startup snippets before use.
+
+## Import from Tamio 0.3.3
+
+In the development build, open **Settings → Import from Tamio** or use the
+import button in **Servers**. On macOS, **Tamio on this Mac** reads the release
+app's saved preferences and requests the matching Keychain item only after you
+choose **Preview**. Switch away from Tamio after saving to let it finish writing.
+The importer reads authenticated RGCM1 groups. Access denial, damaged data and
+unsupported legacy encryption stop the import without changing either vault.
+
+On any platform, **Tamio sync file** accepts a local copy of the encrypted
+`sync.v1` JSON value and the original sync passphrase. Tamio normally keeps
+this value in iCloud's key-value store. TamioX does not fetch it from iCloud.
+If you have no such file, use direct import on the Mac and transfer an
+encrypted TamioX backup to the other computer.
+
+The preview displays counts. Confirm within five minutes. If another edit
+changes the vault in the meantime, preview again. Canceling discards the
+pending import. Existing IDs and matching username, address and port
+combinations are preserved. A private credential stays with its server.
+Shared passwords and private keys become reusable identities. Unsupported
+credentials and automatic authentication require **Set up login** before
+connecting. The default SSH agent is used only when explicitly configured.
+
+Servers with proxy commands and forwarding rules without a matching server
+are skipped. Imported snippets never run automatically. Host trust, app
+preferences, connection history and MCP activity stay on the original device.
 
 ## MCP
 

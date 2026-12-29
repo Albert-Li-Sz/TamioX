@@ -805,6 +805,48 @@ footer {
   border-radius: 10px;
   box-shadow: none;
 }
+.importBody {
+  gap: 16px;
+}
+.importBody .segments {
+  flex-wrap: wrap;
+}
+.importBody p {
+  color: var(--secondary);
+  line-height: 1.5;
+}
+.importBody p.error {
+  padding: 0;
+  color: var(--danger);
+}
+.importCounts,
+.importNotes {
+  margin: 0;
+  display: grid;
+  gap: 8px 20px;
+}
+.importCounts {
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  background: var(--sunken);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.importNotes {
+  color: var(--secondary);
+}
+.importCounts > div,
+.importNotes > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.importCounts dd,
+.importNotes dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
 fieldset {
   margin: 0;
   padding: 0;

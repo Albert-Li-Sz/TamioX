@@ -39,11 +39,9 @@ Check your download against the included `SHA256SUMS` file.
 | Linux x64 | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
 | Debian / Ubuntu x64 | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
 
-**First launch on macOS.** The app has an ad hoc signature and has not been
-notarized by Apple. If macOS cannot verify the developer, check the download
-and confirm you trust its source before using **Open Anyway** in **System
-Settings → Privacy & Security**. See [Apple's guidance](https://support.apple.com/en-us/102445).
-If macOS reports the app is damaged, stop and verify a fresh download.
+**First launch on macOS.** The app has not been notarized by Apple. If macOS
+reports that the v0.1.0 app is damaged, stop there. A signature fix on the
+development branch is scheduled for the next release.
 
 ## Build from source
 
@@ -76,9 +74,25 @@ For a local shell, press **Cmd+T** on macOS or **Ctrl+T** on Windows and Linux.
 ## Moving from Tamio
 
 TamioX is an independent desktop port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3).
-It uses a separate vault. Keep your existing client and data while you set up
-TamioX. Automatic Swift vault migration, iCloud and WebDAV sync, jump hosts
-and automatic updates are still pending.
+It uses a separate vault. The following import options are on the development
+branch for the next release.
+
+1. Save your changes in Tamio and switch to TamioX on the same Mac.
+   Open **Settings → Import from Tamio**.
+2. Choose **Tamio on this Mac → Preview**. Confirm any Keychain request
+   only if you initiated the import.
+3. Review the counts for servers, identities, snippets and port forwards.
+   Click **Import** to add new records. Both the source and existing entries
+   in TamioX stay unchanged.
+
+Verify host fingerprints before connecting. Choose **Set up login** for
+servers that need authentication. Proxy-dependent servers are skipped and
+startup snippets remain disabled.
+
+To move to Windows or Linux, import on the Mac first, then use **Settings →
+Encrypted backups** to transfer records. All platforms also accept an existing
+encrypted **Tamio sync file** with its sync passphrase. Ongoing iCloud and
+WebDAV sync, jump hosts and automatic updates are still pending.
 
 For package commands, tests, backup behavior and the six MCP tools, see the
 [desktop guide](docs/desktop.md).
