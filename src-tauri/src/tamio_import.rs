@@ -228,9 +228,7 @@ impl Login {
                 if let Some(existing) = dest.catalog.identities.iter().find(|i| {
                     normalized(&i.id).as_ref() == Some(&self.id)
                         && i.auth == auth
-                        && dest.credentials.get(&i.id).is_some_and(|s| {
-                            s.value == secret.value && s.passphrase == secret.passphrase
-                        })
+                        && dest.credentials.get(&i.id) == Some(&secret)
                 }) {
                     Method::Shared(existing.id.clone())
                 } else {

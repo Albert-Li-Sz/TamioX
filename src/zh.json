@@ -196,6 +196,7 @@
   "Username": "用户名",
   "Verify host key": "验证主机密钥",
   "Set up login": "设置登录方式",
+  "Port forwards skipped because the server changed or is missing": "因服务器已变更或缺失而跳过的转发规则",
   "Choose an authentication method before connecting.": "请先选择登录方式，再连接此服务器。",
   "agent": "SSH 代理",
   "dark": "深色",

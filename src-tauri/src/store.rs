@@ -76,7 +76,7 @@ pub struct Catalog {
     #[serde(default)]
     pub activity: Vec<crate::agent::Step>,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Credential {
     pub value: String,
     pub passphrase: String,

@@ -14,6 +14,7 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ### Fixed
 
+- **Keep restored servers from using unrelated local credentials.** When records with the same ID differ across devices, review the login method, disabled startup snippets and skipped port forwards after restoring.
 - **Fix the incomplete macOS signature that caused a damaged-app warning.** The macOS build now signs the complete app bundle and verifies its signature inside the DMG. macOS may still ask for approval because the app is not notarized.
 
 ## [0.1.0] - 2026-12-29

@@ -1,17 +1,25 @@
 import { useState } from "react"
 import { call, t } from "./api"
 import type { Catalog } from "./model"
+type BackupResult = {
+  catalog: Catalog | null
+  review: { pendingAuth: number; disabledStartup: number; skippedForwards: number }
+}
+
 export function Backup({ update }: { update: (c: Catalog) => void }) {
   const [path, file] = useState(""),
     [password, passwordChanged] = useState("")
   const [message, status] = useState(""),
     [busy, loading] = useState(false)
+  const [review, setReview] = useState<BackupResult["review"]>()
   async function save(restore: boolean) {
     loading(true)
+    setReview(undefined)
     status(t("Loading…"))
     try {
-      const result = await call<Catalog>("backup", { path, password, import: restore })
-      if (restore) update(result)
+      const result = await call<BackupResult>("backup", { path, password, import: restore })
+      if (result.catalog) update(result.catalog)
+      setReview(result.review)
       passwordChanged("")
       status(t("Complete"))
     } catch (e) {
@@ -21,6 +29,11 @@ export function Backup({ update }: { update: (c: Catalog) => void }) {
     }
   }
   const disabled = !path || Array.from(password).length < 12 || busy
+  const notes = [
+    [t("Servers that need authentication setup"), review?.pendingAuth],
+    [t("Servers with startup snippets disabled"), review?.disabledStartup],
+    [t("Port forwards skipped because the server changed or is missing"), review?.skippedForwards],
+  ] as const
   return (
     <>
       <h2>{t("Encrypted backups")}</h2>
@@ -50,8 +63,20 @@ export function Backup({ update }: { update: (c: Catalog) => void }) {
             placeholder={t("Use at least 12 characters.")}
           />
         </label>
+        {notes.some(([, n]) => n) && (
+          <dl className="importNotes" role="status">
+            {notes.map(([label, n]) =>
+              n ? (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>{n}</dd>
+                </div>
+              ) : null,
+            )}
+          </dl>
+        )}
         <div className="inline">
-          <small>{message}</small>
+          <small role="status">{message}</small>
           <span className="grow" />
           <button className="border" disabled={disabled} onClick={() => save(true)}>
             {t("Restore")}

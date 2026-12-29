@@ -95,6 +95,10 @@ path to a new file and a passphrase of at least 12 characters. Backups use
 PBKDF2-HMAC-SHA256 and AES-256-GCM. Restore adds missing servers, identities,
 snippets and forwards by ID. Existing records, history and host trust are
 unchanged. Only restore files you trust. Review startup snippets before use.
+If a shared login has changed on the destination, a newly restored server
+will require login setup. Conflicting startup snippets stay disabled and
+forwards pointing to a different server are skipped. Settings shows the
+affected counts after a restore.
 
 ## Import from Tamio 0.3.3
 
