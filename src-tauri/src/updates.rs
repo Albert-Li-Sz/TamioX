@@ -1,0 +1,575 @@
+// GitHub publishes a SHA-256 digest for each release asset. It protects against a
+// damaged download. The OS remains responsible for checking the publisher.
+use crate::{blocking, Reply};
+use anyhow::{anyhow, ensure, Result};
+use reqwest::{blocking::Client, redirect::Policy, StatusCode, Url};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{ipc::Channel, AppHandle, Manager};
+
+const LATEST: &str = "https://api.github.com/repos/Albert-Li-Sz/TamioX/releases/latest";
+const ASSETS: &str = "https://github.com/Albert-Li-Sz/TamioX/releases/download";
+const MAX_METADATA: u64 = 2 * 1024 * 1024;
+const MAX_CHECKSUMS: u64 = 128 * 1024;
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+const NETWORK: &str =
+    "Could not fetch the update from GitHub. Check your connection and try again.";
+const INVALID: &str = "The GitHub release metadata is invalid.";
+const NO_HASH: &str = "GitHub did not provide a valid SHA-256 checksum for this package.";
+const CORRUPT: &str = "The package failed verification. Download it again before opening it.";
+const STALE: &str = "Check for updates again before downloading or opening this package.";
+const STORAGE: &str = "Could not save the update. Check your storage space and folder permissions.";
+#[cfg(any(target_os = "macos", windows))]
+const ORIGIN: &str = "Could not mark this file as downloaded from the Internet.";
+const CANCELLED: &str = "Download cancelled.";
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    body: Option<String>,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    state: String,
+    size: u64,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    Msi,
+    Dmg,
+    Deb,
+    AppImage,
+}
+
+#[derive(Clone, Serialize)]
+struct Package {
+    name: String,
+    format: Format,
+    size: u64,
+    sha256: String,
+    ready: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Update {
+    version: String,
+    notes: String,
+    packages: Vec<Package>,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    current: String,
+    automatic: bool,
+    release: Option<Update>,
+}
+
+// A webview may select an offered file by name. It cannot supply a URL, a
+// checksum or a local path, including when it remembers a previous update.
+#[derive(Default)]
+pub struct UpdateCenter {
+    release: Mutex<Option<Update>>,
+    cancellation: AtomicUsize,
+}
+
+impl UpdateCenter {
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Update>>> {
+        self.release
+            .try_lock()
+            .map_err(|_| anyhow!("An update operation is already in progress."))
+    }
+}
+
+fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
+    // The metadata endpoint must respond directly. Only downloads may cross
+    // over to GitHub's signed, short-lived asset storage URLs.
+    previous.len() <= 3
+        && previous.first().is_some_and(|url| {
+            url.as_str()
+                .strip_prefix(ASSETS)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+        && next.scheme() == "https"
+        && next.username().is_empty()
+        && next.password().is_none()
+        && next.port().is_none()
+        && matches!(
+            next.host_str(),
+            Some(
+                "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+}
+
+fn client() -> Result<Client> {
+    Client::builder()
+        .user_agent(concat!("TamioX/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .referer(false)
+        .redirect(Policy::custom(|attempt| {
+            if allowed_redirect(attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| anyhow!(NETWORK))
+}
+
+fn fetch(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>> {
+    // Never surface a redirected URL to the UI. It may contain a temporary
+    // credential, even for a public asset.
+    let response = client.get(url).send().map_err(|_| anyhow!(NETWORK))?;
+    ensure!(response.status() == StatusCode::OK, NETWORK);
+    let mut body = Vec::new();
+    response
+        .take(limit + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| anyhow!(NETWORK))?;
+    ensure!(body.len() as u64 <= limit, INVALID);
+    Ok(body)
+}
+
+fn packages(os: &str, arch: &str, appimage: bool) -> Vec<(Format, &'static str)> {
+    use Format::*;
+    match (os, arch) {
+        ("windows", "x86_64") => vec![(Msi, "x64_en-US.msi")],
+        ("windows", "aarch64") => vec![(Msi, "arm64_en-US.msi")],
+        ("macos", "aarch64") => vec![(Dmg, "aarch64.dmg")],
+        ("macos", "x86_64") => vec![(Dmg, "x64.dmg")],
+        ("linux", "x86_64" | "aarch64") => {
+            let mut choices = if arch == "x86_64" {
+                vec![(Deb, "amd64.deb"), (AppImage, "amd64.AppImage")]
+            } else {
+                vec![(Deb, "arm64.deb"), (AppImage, "aarch64.AppImage")]
+            };
+            if appimage {
+                choices.reverse();
+            }
+            choices
+        }
+        _ => vec![],
+    }
+}
+
+fn asset<'a>(release: &'a GitHubRelease, name: &str, limit: u64) -> Result<Option<&'a Asset>> {
+    let mut matches = release.assets.iter().filter(|a| a.name == name);
+    let Some(file) = matches.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        matches.next().is_none()
+            && file.state == "uploaded"
+            && (1..=limit).contains(&file.size)
+            && file.browser_download_url == format!("{ASSETS}/{}/{name}", release.tag_name),
+        INVALID
+    );
+    Ok(Some(file))
+}
+
+fn checksum(value: &str) -> Result<String> {
+    ensure!(
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        NO_HASH
+    );
+    Ok(value.to_ascii_lowercase())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut text, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    text
+}
+
+fn digest(asset: &Asset) -> Result<Option<String>> {
+    asset
+        .digest
+        .as_deref()
+        .map(|value| {
+            checksum(
+                value
+                    .strip_prefix("sha256:")
+                    .ok_or_else(|| anyhow!(NO_HASH))?,
+            )
+        })
+        .transpose()
+}
+
+fn checksum_for(sums: &str, name: &str) -> Result<String> {
+    let mut entries = sums.lines().filter_map(|line| {
+        let (hash, path) = line.split_once(' ')?;
+        matches!(path.as_bytes().first(), Some(b' ' | b'*'))
+            .then(|| path[1..].strip_prefix("./").unwrap_or(&path[1..]))
+            .filter(|path| *path == name)
+            .map(|_| hash)
+    });
+    let hash = entries.next().ok_or_else(|| anyhow!(NO_HASH))?;
+    ensure!(entries.next().is_none(), NO_HASH);
+    checksum(hash)
+}
+
+fn select_release(
+    release: GitHubRelease,
+    current: &Version,
+    targets: Vec<(Format, &str)>,
+    mut fetch_sums: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Option<Update>> {
+    ensure!(!release.draft && !release.prerelease, INVALID);
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .ok_or_else(|| anyhow!(INVALID))?;
+    let latest = Version::parse(version).map_err(|_| anyhow!(INVALID))?;
+    ensure!(latest.pre.is_empty() && latest.build.is_empty(), INVALID);
+    if !latest.cmp_precedence(current).is_gt() {
+        return Ok(None);
+    }
+
+    let mut packages = Vec::new();
+    let mut sums = None;
+    for (format, suffix) in targets {
+        let name = format!("TamioX_{version}_{suffix}");
+        let Some(file) = asset(&release, &name, MAX_PACKAGE)? else {
+            continue;
+        };
+        let sha256 = if let Some(hash) = digest(file)? {
+            hash
+        } else {
+            // Older releases may have no API digest. Only use the checksum
+            // file attached to this exact release and require one exact match.
+            if sums.is_none() {
+                let manifest = asset(&release, "SHA256SUMS", MAX_CHECKSUMS)?
+                    .ok_or_else(|| anyhow!(NO_HASH))?;
+                let data = fetch_sums(&manifest.browser_download_url)?;
+                ensure!(data.len() as u64 == manifest.size, NO_HASH);
+                if let Some(hash) = digest(manifest)? {
+                    ensure!(hex(&Sha256::digest(&data)) == hash, NO_HASH);
+                }
+                sums = Some(String::from_utf8(data).map_err(|_| anyhow!(NO_HASH))?);
+            }
+            checksum_for(sums.as_deref().unwrap_or_default(), &name)?
+        };
+        packages.push(Package {
+            name,
+            format,
+            size: file.size,
+            sha256,
+            ready: false,
+        });
+    }
+    Ok(Some(Update {
+        version: version.to_owned(),
+        notes: release
+            .body
+            .unwrap_or_default()
+            .chars()
+            .take(32_768)
+            .collect(),
+        packages,
+    }))
+}
+
+fn cache_dir(app: &AppHandle) -> Result<PathBuf> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| anyhow!(STORAGE))?
+        .join("updates");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(&dir)
+        .map_err(|_| anyhow!(STORAGE))?;
+    ensure!(
+        fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()),
+        STORAGE
+    );
+    Ok(dir)
+}
+
+impl Package {
+    fn copy_verified(
+        &self,
+        mut input: impl Read,
+        mut output: impl Write,
+        mut progress: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut hash = Sha256::new();
+        let mut buf = [0; 64 * 1024];
+        let mut total = 0;
+        progress(0)?;
+        loop {
+            let n = input.read(&mut buf).map_err(|_| anyhow!(NETWORK))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            ensure!(total <= self.size, CORRUPT);
+            if total < self.size {
+                progress(total)?;
+            }
+            hash.update(&buf[..n]);
+            output.write_all(&buf[..n]).map_err(|_| anyhow!(STORAGE))?;
+        }
+        ensure!(
+            total == self.size && hex(&hash.finalize()) == self.sha256,
+            CORRUPT
+        );
+        progress(total)?;
+        Ok(())
+    }
+
+    fn verified(&self, path: &Path) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let mut file = options.open(path).map_err(|_| anyhow!(CORRUPT))?;
+        let meta = file.metadata().map_err(|_| anyhow!(CORRUPT))?;
+        ensure!(meta.is_file() && meta.len() == self.size, CORRUPT);
+        self.copy_verified(&mut file, io::sink(), |_| Ok(()))
+            .map_err(|_| anyhow!(CORRUPT))?;
+        Ok(file)
+    }
+
+    fn store(
+        &self,
+        dir: &Path,
+        input: impl Read,
+        progress: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        // Keep incomplete files private and extensionless. Publish the final
+        // name only after the entire response matches the release.
+        let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(|_| anyhow!(STORAGE))?;
+        self.copy_verified(input, &mut staged, progress)?;
+        mark_download(staged.as_file(), staged.path())?;
+        staged.as_file().sync_all().map_err(|_| anyhow!(STORAGE))?;
+        staged
+            .persist(dir.join(&self.name))
+            .map_err(|_| anyhow!(STORAGE))?;
+        Ok(())
+    }
+}
+
+// A native HTTP client does not set the download markers that a browser adds.
+// Preserve Gatekeeper and Windows Internet zone checks on our downloads too.
+#[cfg(target_os = "macos")]
+fn mark_download(file: &File, _: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let value = format!("0081;{time:x};TamioX;{}", uuid::Uuid::new_v4());
+    // SAFETY: The file stays open and the attribute name and value live
+    // through the call. The value length excludes any trailing NUL.
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    ensure!(result == 0, ORIGIN);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn mark_download(_: &File, path: &Path) -> Result<()> {
+    let mut zone = path.as_os_str().to_owned();
+    zone.push(":Zone.Identifier");
+    fs::write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|_| anyhow!(ORIGIN))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn mark_download(_: &File, _: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn package<'a>(release: &'a mut Option<Update>, name: &str) -> Result<(&'a str, &'a mut Package)> {
+    let release = release.as_mut().ok_or_else(|| anyhow!(STALE))?;
+    let file = release
+        .packages
+        .iter_mut()
+        .find(|item| item.name == name)
+        .ok_or_else(|| anyhow!(STALE))?;
+    Ok((&release.version, file))
+}
+
+#[tauri::command]
+pub fn update_status(app: AppHandle) -> Reply<Status> {
+    let center = app.state::<UpdateCenter>();
+    let release = center.lock().map_err(crate::message)?.clone();
+    Ok(Status {
+        current: app.package_info().version.to_string(),
+        automatic: !cfg!(debug_assertions)
+            && app.config().identifier == "com.albertli.tamiox"
+            && !std::env::args_os().any(|arg| arg == "--mcp"),
+        release,
+    })
+}
+
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
+    blocking(move || {
+        let center = app.state::<UpdateCenter>();
+        let mut active = center.lock()?;
+        *active = None;
+        let client = client()?;
+        let data = fetch(&client, LATEST, MAX_METADATA)?;
+        let release = serde_json::from_slice(&data).map_err(|_| anyhow!(INVALID))?;
+        let targets = packages(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::var_os("APPIMAGE").is_some(),
+        );
+        let mut latest = select_release(release, &app.package_info().version, targets, |url| {
+            fetch(&client, url, MAX_CHECKSUMS)
+        })?;
+        if let Some(update) = latest.as_mut() {
+            let dir = cache_dir(&app)?;
+            for item in &mut update.packages {
+                item.ready = item.verified(&dir.join(&item.name)).is_ok();
+            }
+        }
+        *active = latest.clone();
+        Ok(latest)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn download_update(app: AppHandle, name: String, progress: Channel<u64>) -> Reply<()> {
+    // Capture the counter before queuing the worker so a quick cancellation
+    // cannot be lost while waiting for a blocking thread.
+    let generation = app
+        .state::<UpdateCenter>()
+        .cancellation
+        .load(Ordering::Acquire);
+    blocking(move || {
+        let center = app.state::<UpdateCenter>();
+        let cancelled = || center.cancellation.load(Ordering::Acquire) != generation;
+        let mut active = center.lock()?;
+        let (version, item) = package(&mut active, &name)?;
+        ensure!(!cancelled(), CANCELLED);
+        let dir = cache_dir(&app)?;
+        item.ready = item.verified(&dir.join(&item.name)).is_ok();
+        if !item.ready {
+            let start = Instant::now();
+            // The client bounds each stalled read. Limit the whole transfer
+            // separately so a slow response cannot hold the updater forever.
+            let response = client()?
+                .get(format!("{ASSETS}/v{version}/{}", item.name))
+                .send();
+            ensure!(!cancelled(), CANCELLED);
+            let response = response.map_err(|_| anyhow!(NETWORK))?;
+            ensure!(response.status() == StatusCode::OK, NETWORK);
+            ensure!(
+                response
+                    .content_length()
+                    .is_none_or(|size| size == item.size),
+                CORRUPT
+            );
+            let mut sent = 0;
+            let stored = item.store(&dir, response, |total| {
+                ensure!(!cancelled(), CANCELLED);
+                ensure!(start.elapsed() < Duration::from_secs(15 * 60), NETWORK);
+                let percent = total * 100 / item.size;
+                if percent > sent {
+                    progress.send(total).map_err(|_| anyhow!(CANCELLED))?;
+                    sent = percent;
+                }
+                Ok(())
+            });
+            ensure!(stored.is_ok() || !cancelled(), CANCELLED);
+            stored?;
+            item.ready = true;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_update(app: AppHandle) {
+    app.state::<UpdateCenter>()
+        .cancellation
+        .fetch_add(1, Ordering::AcqRel);
+}
+
+#[tauri::command]
+pub async fn open_update(app: AppHandle, name: String, reveal: bool) -> Reply<()> {
+    blocking(move || {
+        let center = app.state::<UpdateCenter>();
+        let mut active = center.lock()?;
+        let (_, item) = package(&mut active, &name)?;
+        ensure!(item.ready, STALE);
+        let path = cache_dir(&app)?.join(&item.name);
+        item.ready = false;
+        let file = item.verified(&path)?;
+        mark_download(&file, &path)?;
+        item.ready = true;
+        // AppImages are programs. Neither package format on Linux should be
+        // run by the updater, even if a desktop file association would do so.
+        if reveal || matches!(item.format, Format::Deb | Format::AppImage) {
+            tauri_plugin_opener::reveal_item_in_dir(&path)
+        } else {
+            tauri_plugin_opener::open_path(&path, None::<&str>)
+        }
+        .map_err(|_| anyhow!("The operating system could not open the downloaded package."))
+    })
+    .await
+}
+
+#[cfg(test)]
+#[path = "updates_tests.rs"]
+mod tests;

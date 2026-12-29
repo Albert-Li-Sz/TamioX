@@ -1,0 +1,238 @@
+.mcpPolicy .settingsCopy {
+  max-width: 425px;
+}
+
+.mcpGroup .settingsButton {
+  flex: none;
+  font-size: 12px;
+}
+
+.mcpStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+}
+
+.mcpStatus::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+
+.mcpStatus.running::before {
+  background: var(--good);
+}
+
+.mcpSource,
+.mcpSkillPath {
+  display: block;
+  font-size: 11px;
+  margin-top: 2px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.settingsRow.mcpCopyRow {
+  align-items: flex-start;
+}
+
+.mcpCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-end;
+  width: fit-content;
+  max-width: min(100%, 360px);
+  min-width: 0;
+  margin-left: auto;
+}
+
+.mcpCopy pre,
+.mcpApproval pre,
+.mcpActivity pre {
+  padding: 8px;
+  max-width: 100%;
+  border-radius: 8px;
+  background: var(--sunken);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mcpError {
+  color: var(--danger);
+}
+
+.sheetBody.mcpApproval {
+  gap: 12px;
+  line-height: 1.45;
+  color: var(--secondary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.mcpApproval > *,
+.mcpApproval dl > * {
+  min-width: 0;
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcpHeading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.mcpHeading svg.lucide {
+  width: 22px;
+  height: 22px;
+  color: var(--accent);
+}
+
+.mcpApproval dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(80px, max-content) 1fr;
+  gap: 6px 12px;
+}
+
+.mcpApproval dd {
+  margin: 0;
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+
+.mcpApproval pre {
+  color: var(--ink);
+}
+
+.mcpDecisions {
+  /* Keep approval scopes in separate columns when the language changes. */
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+  padding-block: 12px;
+}
+
+.mcpDecisions button:first-child {
+  justify-self: start;
+}
+
+.mcpDecisions button:last-child {
+  grid-column: 4;
+}
+
+.mcpActivity {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mcpActivity select {
+  max-width: min(300px, 100%);
+}
+
+.mcpActivity input.mcpSearch {
+  width: 100%;
+  margin: 6px 0 10px;
+  font-size: 12px;
+}
+
+.mcpEntry {
+  border-top: 1px solid var(--line);
+  padding-block: 9px;
+}
+
+.mcpEntry summary,
+.mcpActivityLabel strong,
+.mcpActivityActions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.mcpEntry summary {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mcpEntry time {
+  flex: none;
+  font-size: 11px;
+  color: var(--secondary);
+}
+
+.mcpActivityLabel {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.mcpActivityLabel strong,
+.mcpStep strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mcpActivityLabel svg.lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--secondary);
+}
+
+.mcpActivityLabel strong small {
+  border-radius: 10px;
+  padding: 1px 6px;
+  background: var(--pill);
+  font-variant-numeric: tabular-nums;
+}
+
+.mcpActivityLabel small {
+  display: block;
+  font-weight: 400;
+}
+
+.mcpActivityLabel .mcpDeclined {
+  color: var(--warning);
+}
+
+.mcpStep {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  user-select: text;
+  -webkit-user-select: text;
+  margin-left: 18px;
+  padding: 0 0 4px 10px;
+  border-left: 2px solid var(--line);
+}
+
+.mcpStep + .mcpStep {
+  padding-top: 10px;
+}
+
+.mcpResult {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding-top: 4px;
+}
+
+.mcpResult pre {
+  width: 100%;
+}
+
+.mcpActivityActions:not(:empty) {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+}

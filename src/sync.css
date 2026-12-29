@@ -1,0 +1,93 @@
+.syncForm {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: calc(min(740px, 100vh - 32px) - 52px);
+}
+
+.syncForm .sheetBody {
+  gap: 16px;
+  min-height: 0;
+}
+
+.syncForm .sheetBody > *,
+.syncForm footer {
+  flex-shrink: 0;
+}
+
+.syncForm footer {
+  flex-wrap: wrap;
+  padding-block: 10px;
+}
+
+.syncScope {
+  display: flex;
+  flex: 1 1 130px;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+}
+
+.syncScope svg {
+  color: var(--warning);
+}
+
+.syncForm p {
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+.syncForm p.syncWarning {
+  color: var(--ink);
+}
+
+.syncForm p.syncError,
+.settingsCopy small.syncError,
+.sheetBody .syncError {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.syncForm > .syncError {
+  padding: 8px 20px;
+  overflow: auto;
+  max-height: 20vh;
+  border-top: 1px solid var(--line);
+}
+
+.syncFolder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.syncPath {
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.syncForm .syncKindList .settingsRow {
+  min-height: 40px;
+  gap: 6px 16px;
+  padding-block: 8px;
+}
+
+.syncFields.field,
+.syncFields .field,
+.syncFields label {
+  grid-template-columns: minmax(100px, 26%) minmax(0, 1fr);
+}
+
+.syncFields .inline button {
+  flex-shrink: 0;
+}
+
+@media (max-width: 520px) {
+  .syncFields.field,
+  .syncFields .field,
+  .syncFields label {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

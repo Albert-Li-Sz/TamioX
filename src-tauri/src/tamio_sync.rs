@@ -1,5 +1,8 @@
 //! Import a local copy of the encrypted sync.v1 value written by Tamio 0.3.3.
-use crate::tamio_import::{decode_sync, TamioData};
+use crate::{
+    store::{Edit, Vault},
+    tamio_import::{decode_sync, normalized, swift_ms, ImportOptions, Summary, TamioData},
+};
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -8,8 +11,16 @@ use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Decompress, FlushDecompress, Status};
 use serde::Deserialize;
-use std::{fs::File, io::Read, path::Path};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
@@ -111,6 +122,403 @@ fn unpack(packed: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>> {
         }
         // A truncated stream can run out of bytes before reporting StreamEnd.
         ensure!(end > start || added > 0, INVALID);
+    }
+}
+
+// These categories exist only in the authenticated Swift sync document.
+// Permissions, startup commands, keyboard actions and clipboard settings are
+// deliberately absent. Deleted or unknown entries never change local data.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Extras {
+    known_hosts: BTreeMap<String, Value>,
+    preferences: BTreeMap<String, Value>,
+    activity: Vec<Value>,
+}
+
+fn live(entries: BTreeMap<String, Value>) -> impl Iterator<Item = Value> {
+    entries.into_iter().filter_map(|(id, mut entry)| {
+        let value = entry.get_mut("value")?.take();
+        (normalized(value.get("id")?.as_str()?)? == normalized(&id)?).then_some(value)
+    })
+}
+
+fn terminal_styles(raw: &Value) -> Option<BTreeMap<String, Value>> {
+    let encoded = raw["data"]["_0"].as_str()?;
+    if encoded.len() > 512 * 1024 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    let document: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut map = BTreeMap::new();
+    for (key, list) in document["overrides"].as_object()? {
+        let Some(list) = list.as_array() else {
+            continue;
+        };
+        let mut settings = Vec::new();
+        for item in list.iter().take(256) {
+            let Some(s) = item.as_str() else { continue };
+            if s.is_empty()
+                || s.len() > 256
+                || s.chars().any(char::is_control)
+                || s.contains("PRIVATE KEY-----")
+            {
+                continue;
+            }
+            let valid = match key.as_str() {
+                "theme"
+                | "font-family"
+                | "font-family-bold"
+                | "font-family-italic"
+                | "font-family-bold-italic"
+                | "font-style"
+                | "font-style-italic"
+                | "font-style-bold"
+                | "font-style-bold-italic" => s
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -_.,:+()".contains(c)),
+                "background"
+                | "foreground"
+                | "selection-background"
+                | "selection-foreground"
+                | "cursor-color"
+                | "cursor-text"
+                | "bold-color" => {
+                    let color = s.strip_prefix('#').unwrap_or(s);
+                    color.len() == 6 && color.bytes().all(|c| c.is_ascii_hexdigit())
+                }
+                "palette" => s.split_once('=').is_some_and(|(idx, color)| {
+                    let color = color.trim_start_matches('#');
+                    idx.parse::<u8>().is_ok()
+                        && color.len() == 6
+                        && color.bytes().all(|c| c.is_ascii_hexdigit())
+                }),
+                "font-size" => s.parse::<f64>().is_ok_and(|n| (4.0..=144.0).contains(&n)),
+                "cursor-opacity" | "background-opacity" => {
+                    s.parse::<f64>().is_ok_and(|n| (0.0..=1.0).contains(&n))
+                }
+                "cursor-style" => matches!(s, "block" | "bar" | "underline" | "block_hollow"),
+                "font-thicken"
+                | "cursor-style-blink"
+                | "background-opacity-cells"
+                | "window-padding-balance"
+                | "mouse-hide-while-typing" => matches!(s, "true" | "false"),
+                "window-padding-x" | "window-padding-y" => s.parse::<u8>().is_ok(),
+                _ => false,
+            };
+            if valid {
+                settings.push(s);
+            }
+        }
+        if !settings.is_empty() {
+            map.insert(key.clone(), Value::String(settings.join("\n")));
+        }
+    }
+    Some(map)
+}
+
+fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts: &mut Summary) {
+    let mut current = dest
+        .local
+        .get("preferences")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(prefs) = current.as_object_mut() else {
+        return;
+    };
+    let mut styles = BTreeMap::new();
+    let mut font = None;
+    for item in live(entries) {
+        let Some(key) = item["key"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("sb.moe.tamio."))
+        else {
+            continue;
+        };
+        let v = &item["value"];
+        let int = v["int"]["_0"].as_i64();
+        let boolean = v["bool"]["_0"].as_bool();
+        let (key, value, default) = match key {
+            "appearance"
+                if matches!(
+                    v["string"]["_0"].as_str(),
+                    Some("system" | "light" | "dark")
+                ) =>
+            {
+                ("theme", v["string"]["_0"].clone(), json!("system"))
+            }
+            "monitorInterval" if matches!(int, Some(3 | 5 | 10 | 15 | 30 | 60)) => {
+                ("interval", json!(int), json!(5))
+            }
+            "timeout" if matches!(int, Some(2..=30)) => ("timeout", json!(int), json!(5)),
+            "files.showsHidden" if boolean.is_some() => {
+                ("hiddenFiles", json!(boolean), json!(false))
+            }
+            "openInterfaceAutomatically" if boolean.is_some() => {
+                ("openSession", json!(boolean), json!(true))
+            }
+            "liveStatus" if boolean == Some(false) => ("monitor", json!(false), json!(true)),
+            "terminalFontSize" if matches!(int, Some(4..=144)) => {
+                font = int;
+                continue;
+            }
+            "ghosttyConfiguration" => {
+                if let Some(items) = terminal_styles(v) {
+                    styles.extend(items);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        // The app writes the complete set of defaults on a clean install.
+        if prefs.get(key).is_none_or(|old| *old == default) && value != default {
+            counts.preferences.insert(key.to_owned(), value.clone());
+            prefs.insert(key.to_owned(), value);
+        }
+    }
+    if let Some(number) = font {
+        styles
+            .entry("font-size".into())
+            .or_insert_with(|| json!(number.to_string()));
+    }
+    for (key, value) in styles {
+        let size = if key == "font-size" {
+            if prefs.get("font").is_some_and(|v| *v != json!(14)) {
+                continue;
+            }
+            value.as_str().and_then(|s| s.parse::<f64>().ok())
+        } else {
+            None
+        };
+        let Some(terminal) = prefs
+            .entry("terminal")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        else {
+            continue;
+        };
+        if terminal.contains_key(&key) {
+            continue;
+        }
+        counts
+            .preferences
+            .insert(format!("terminal.{key}"), value.clone());
+        terminal.insert(key, value);
+        if let Some(size) = size {
+            prefs.insert("font".to_owned(), json!(size));
+        }
+    }
+    if !counts.preferences.is_empty() {
+        dest.local.insert("preferences".into(), current);
+    }
+}
+
+fn host_key(entry: &Value) -> Option<(&str, String)> {
+    let name = entry["name"].as_str()?;
+    let line = entry["line"].as_str()?;
+    let key = crate::keys::validate_public_key(line).ok()?;
+    let blob = STANDARD.decode(key.split_whitespace().nth(1)?).ok()?;
+    Some((name, crate::keys::fingerprint(&blob)))
+}
+
+fn string(value: &Value, key: &str, limit: usize) -> String {
+    value[key]
+        .as_str()
+        .filter(|s| s.len() <= limit && !s.chars().any(char::is_control))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn merge_activity(
+    dest: &mut Vault,
+    activity: Vec<Value>,
+    hosts: &HashMap<String, String>,
+    counts: &mut Summary,
+) {
+    let mut ids = dest
+        .catalog
+        .activity
+        .iter()
+        .map(|s| s.id.clone())
+        .collect::<HashSet<_>>();
+    let cleared = dest
+        .local
+        .get("activityClearedAt")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    // A grouped task can repeat long host lists on each individual step.
+    let mut remaining = FILE_LIMIT;
+    for entry in activity.into_iter().rev().take(200) {
+        let Some(entry_id) = entry["id"].as_str().and_then(normalized) else {
+            continue;
+        };
+        let client = string(&entry, "client", 256);
+        let device = string(&entry, "device", 256);
+        let task = string(&entry, "task", 1024);
+        let targets = entry["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(256)
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let id = id
+                    .as_str()
+                    .and_then(normalized)
+                    .and_then(|id| hosts.get(&id))?;
+                let name = entry["hostNames"][index]
+                    .as_str()
+                    .filter(|name| name.len() <= 256 && !name.chars().any(char::is_control))
+                    .unwrap_or_default();
+                Some((id, name))
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() || client.is_empty() {
+            continue;
+        }
+        let steps = entry["steps"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| std::slice::from_ref(&entry), Vec::as_slice);
+        for (offset, step) in steps.iter().enumerate().rev().take(100) {
+            if dest.catalog.activity.len() >= 5000 || counts.activity >= 1000 {
+                return;
+            }
+            let time = swift_ms(&step["date"]);
+            let tool = string(step, "tool", 64);
+            let outcome = string(step, "outcome", 1024);
+            if time <= cleared
+                || tool.is_empty()
+                || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || outcome.is_empty()
+                || outcome.eq_ignore_ascii_case("pending")
+            {
+                continue;
+            }
+            let id = if offset == 0 {
+                entry_id.clone()
+            } else {
+                let digest = Sha256::digest(format!("tamio:{entry_id}:{offset}:{time}"));
+                let mut bytes = [0; 16];
+                bytes.copy_from_slice(&digest[..16]);
+                Uuid::from_bytes(bytes).to_string()
+            };
+            if !ids.insert(id.clone()) {
+                continue;
+            }
+            // Tamio stores a group-wide list of IDs, but each run identifies
+            // its individual servers by name. Keep only unambiguous matches.
+            let runs = step["results"].as_array().filter(|v| !v.is_empty());
+            let mut applied = Vec::new();
+            let mut results = Vec::new();
+            if let Some(runs) = runs.filter(|_| tool.starts_with("run_")) {
+                for run in runs.iter().take(256) {
+                    let Some(name) = run["host"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let mut matches = targets.iter().filter(|(_, target)| *target == name);
+                    let Some(target) = matches.next() else {
+                        continue;
+                    };
+                    if matches.next().is_some() || applied.contains(target) {
+                        continue;
+                    }
+                    applied.push(*target);
+                    results.push(crate::agent::RunResult {
+                        host: name.into(),
+                        exit_code: run["exitCode"].as_i64().and_then(|n| n.try_into().ok()),
+                        tail: String::new(),
+                    });
+                }
+                if applied.is_empty() {
+                    continue;
+                }
+            } else {
+                applied.extend_from_slice(&targets);
+            }
+            // Import attribution and outcomes, never the original terminal output
+            // or commands, which can contain credentials the vault does not know.
+            let mut step = crate::agent::Step {
+                id,
+                time,
+                client: client.clone(),
+                device: device.clone(),
+                task: task.clone(),
+                hosts: applied.iter().map(|(id, _)| (*id).clone()).collect(),
+                host_names: applied.iter().map(|(_, name)| (*name).into()).collect(),
+                results,
+                tool,
+                summary: string(step, "summary", 1024),
+                outcome,
+                ..Default::default()
+            };
+            crate::agent::scrub_activity(dest, &mut step);
+            let size = serde_json::to_vec(&step).map_or(remaining + 1, |v| v.len());
+            let Some(left) = remaining.checked_sub(size) else {
+                return;
+            };
+            remaining = left;
+            dest.catalog.activity.push(step);
+            counts.activity += 1;
+        }
+    }
+}
+
+impl Extras {
+    pub(crate) fn len(&self) -> usize {
+        self.known_hosts.len() + self.preferences.len() + self.activity.len()
+    }
+
+    pub(crate) fn apply(
+        self,
+        dest: &mut Vault,
+        options: &ImportOptions,
+        counts: &mut Summary,
+        hosts: &HashMap<String, String>,
+    ) -> Result<()> {
+        if options.known_hosts {
+            let endpoints: HashMap<_, _> = dest
+                .catalog
+                .hosts
+                .iter()
+                .filter(|h| hosts.contains_key(&h.id.to_ascii_lowercase()))
+                .map(|h| (h.endpoint(), h.id.clone()))
+                .collect();
+            for value in live(self.known_hosts) {
+                let Some((name, fingerprint)) = host_key(&value) else {
+                    counts.skipped += 1;
+                    continue;
+                };
+                let Some(id) = endpoints.get(name) else {
+                    counts.skipped += 1;
+                    continue;
+                };
+                if dest.catalog.known.contains_key(name) {
+                    counts.duplicates += 1;
+                    continue;
+                }
+                dest.edit(
+                    Edit::Trust {
+                        username: None,
+                        id: id.clone(),
+                        endpoint: name.into(),
+                        fingerprint: fingerprint.clone(),
+                    },
+                    None,
+                )?;
+                counts.known_hosts.insert(name.into(), fingerprint);
+            }
+        }
+        if options.preferences {
+            merge_preferences(dest, self.preferences, counts);
+        }
+        if options.activity {
+            merge_activity(dest, self.activity, hosts, counts);
+            if counts.activity > 0 {
+                dest.catalog.activity.sort_by_key(|step| step.time);
+            }
+        }
+        Ok(())
     }
 }
 

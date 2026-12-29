@@ -4,12 +4,12 @@ use crate::tamio_import::TamioData;
 use anyhow::Result;
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn load_local() -> Result<TamioData> {
+pub(crate) fn load_local(_allow_legacy: bool) -> Result<TamioData> {
     anyhow::bail!("Direct import from Tamio requires macOS.")
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn load_local() -> Result<TamioData> {
+pub(crate) fn load_local(allow_legacy: bool) -> Result<TamioData> {
     use anyhow::{anyhow, ensure, Context};
     use std::io::{ErrorKind, Read};
     use zeroize::Zeroizing;
@@ -31,13 +31,20 @@ pub(crate) fn load_local() -> Result<TamioData> {
         bytes.len() <= 32 * 1024 * 1024,
         "Tamio data is too large to import."
     );
-    let groups = local::read_groups(&bytes, || {
+    let loaded = local::read_selected(&bytes, allow_legacy, || {
         keyring::Entry::new("sb.moe.tamio.kcAccess", "sb.moe.tamio.MasterCrypto")
             .and_then(|entry| entry.get_secret())
             .map(Zeroizing::new)
             .map_err(|_| anyhow!("Allow access to the Tamio key in Keychain and try again."))
     })?;
-    decode(groups)
+    let mut data = decode(loaded.groups)?;
+    data.legacy = loaded.legacy;
+    data.pinned = loaded
+        .pinned
+        .into_iter()
+        .filter_map(|id| crate::tamio_import::normalized(&id))
+        .collect();
+    Ok(data)
 }
 
 #[cfg(target_os = "macos")]
@@ -71,14 +78,31 @@ mod local {
         identity_group_encrypted: Option<plist::Data>,
         snippet_group_encrypted: Option<plist::Data>,
         port_forward_encrypted: Option<plist::Data>,
+        #[serde(default, rename = "sb.moe.tamio.menubarMachines")]
+        pinned: Vec<String>,
     }
 
     pub(super) type Groups = [Option<Zeroizing<Vec<u8>>>; 4];
 
-    pub(super) fn read_groups(
+    pub(super) struct Loaded {
+        pub(super) groups: Groups,
+        pub(super) legacy: bool,
+        pub(super) pinned: Vec<String>,
+    }
+
+    #[cfg(test)]
+    fn read_groups(
         bytes: &[u8],
         get_master: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
     ) -> Result<Groups> {
+        Ok(read_selected(bytes, false, get_master)?.groups)
+    }
+
+    pub(super) fn read_selected(
+        bytes: &[u8],
+        allow_legacy: bool,
+        get_master: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
+    ) -> Result<Loaded> {
         let prefs: Preferences = plist::from_bytes(bytes).map_err(|_| anyhow!(UNREADABLE))?;
         let mut groups = [
             prefs.machine_group_encrypted,
@@ -90,9 +114,20 @@ mod local {
 
         // Don't prompt for Keychain access if there is nothing we can read.
         ensure!(groups.iter().any(Option::is_some), NOT_FOUND);
+        let mut legacy = false;
         for data in groups.iter().flatten() {
-            ensure!(data.starts_with(PREFIX), UNSUPPORTED);
-            ensure!(data.len() >= PREFIX.len() + NONCE + TAG, UNVERIFIED);
+            if data.starts_with(PREFIX) {
+                ensure!(data.len() >= PREFIX.len() + NONCE + TAG, UNVERIFIED);
+            } else {
+                ensure!(
+                    allow_legacy
+                        && !data.starts_with(b"RGCM")
+                        && !data.is_empty()
+                        && data.len().is_multiple_of(16),
+                    UNSUPPORTED
+                );
+                legacy = true;
+            }
         }
 
         // Tamio's AES.swift takes the first 32 characters of its UUID string,
@@ -105,13 +140,29 @@ mod local {
         }
         let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| anyhow!(UNVERIFIED))?;
         for group in groups.iter_mut().flatten() {
-            let (nonce, sealed) = group[PREFIX.len()..].split_at(NONCE);
-            let plain = cipher
-                .decrypt(Nonce::from_slice(nonce), sealed)
-                .map_err(|_| anyhow!(UNVERIFIED))?;
+            // The legacy release used CBC with PKCS#7 padding. Read it only
+            // when explicitly requested. Never retry a failed GCM record as CBC.
+            let plain = if let Some(body) = group.strip_prefix(PREFIX) {
+                let (nonce, sealed) = body.split_at(NONCE);
+                cipher
+                    .decrypt(Nonce::from_slice(nonce), sealed)
+                    .map_err(|_| anyhow!(UNVERIFIED))?
+            } else {
+                openssl::symm::decrypt(
+                    openssl::symm::Cipher::aes_256_cbc(),
+                    &*key,
+                    Some(&key[..16]),
+                    group,
+                )
+                .map_err(|_| anyhow!(UNVERIFIED))?
+            };
             *group = Zeroizing::new(plain);
         }
-        Ok(groups)
+        Ok(Loaded {
+            groups,
+            legacy,
+            pinned: prefs.pinned,
+        })
     }
 
     #[cfg(test)]
@@ -187,6 +238,31 @@ mod local {
             ]);
             let err = read_groups(&bytes, || Ok(Zeroizing::new(master))).unwrap_err();
             assert_eq!(err.to_string(), UNVERIFIED);
+        }
+
+        #[test]
+        fn legacy_requires_opt_in_and_cannot_bypass_authenticated_records() -> Result<()> {
+            let master = uuid::Uuid::new_v4().to_string().into_bytes();
+            let encrypted = openssl::symm::encrypt(
+                openssl::symm::Cipher::aes_256_cbc(),
+                &master[..32],
+                Some(&master[..16]),
+                b"synthetic",
+            )?;
+            let bytes = preferences(&[("machineGroupEncrypted", encrypted)]);
+            assert!(read_selected(&bytes, false, || panic!("unexpected key request")).is_err());
+            let opened = read_selected(&bytes, true, || Ok(Zeroizing::new(master.clone())))?;
+            assert!(opened.legacy && opened.pinned.is_empty());
+            assert_eq!(
+                opened.groups[0].as_deref().unwrap().as_slice(),
+                b"synthetic"
+            );
+
+            let mut damaged = envelope(&master, b"synthesized");
+            *damaged.last_mut().unwrap() ^= 1;
+            let bytes = preferences(&[("machineGroupEncrypted", damaged)]);
+            assert!(read_selected(&bytes, true, || Ok(Zeroizing::new(master))).is_err());
+            Ok(())
         }
     }
 }

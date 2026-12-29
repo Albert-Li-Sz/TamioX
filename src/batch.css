@@ -1,0 +1,227 @@
+/* Keep long commands, server names and errors inside the sheet at small sizes. */
+dialog.batchSheet {
+  width: min(540px, calc(100vw - 32px));
+  font-variant-numeric: tabular-nums;
+}
+.batchSheet > .sheetTitle > div {
+  min-width: 0;
+  max-height: 20vh;
+  overflow: auto;
+  padding-block: 10px;
+}
+.batchSheet > .sheetTitle small {
+  display: block;
+  margin-top: 3px;
+}
+.batchSheet > footer {
+  padding-block: 10px;
+  flex-wrap: wrap;
+}
+.batchOptions,
+.batchOptions label,
+.batchSummary,
+.batchOutputBar,
+.batchState,
+.batchTargets small {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.batchOptions {
+  flex-wrap: wrap;
+  padding: 0 20px 16px;
+  color: var(--secondary);
+}
+.batchOptions .error {
+  flex-basis: 100%;
+  padding: 0;
+}
+.batchPicker .managementChoices {
+  height: clamp(100px, calc(100vh - 290px), 340px);
+}
+.batchReviewBody,
+.batchRunBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  min-height: 0;
+}
+.batchReviewBody {
+  height: min(420px, calc(100vh - 170px));
+  min-height: 200px;
+}
+.batchReviewBody > pre,
+.batchTargets,
+.batchHosts,
+.batchOutput {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.batchReviewBody > pre {
+  padding: 10px 12px;
+  background: var(--sunken);
+  max-height: 40%;
+  flex-shrink: 0;
+  white-space: break-spaces;
+}
+.batchSummary {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.batchSummary span,
+.batchTargets small {
+  color: var(--secondary);
+}
+.batchTargets {
+  flex: 1;
+  min-height: 68px;
+  padding: 0 12px;
+}
+.batchTargets > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 0;
+}
+.batchTargets > div + div {
+  border-top: 1px solid var(--line);
+}
+.batchTargets code {
+  min-width: 0;
+}
+.batchTargets small code {
+  font-size: 11px;
+}
+.batchTargets small svg {
+  width: 14px;
+  height: 14px;
+  color: var(--good);
+}
+dialog.batchResults {
+  width: min(820px, calc(100vw - 32px));
+}
+.batchRunBody {
+  height: min(362px, calc(100vh - 158px));
+  min-height: 228px;
+}
+.batchSplit {
+  display: grid;
+  grid-template-columns: minmax(156px, 220px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.batchHosts {
+  padding: 4px;
+}
+.batchHosts > button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 6px;
+  width: 100%;
+  min-height: 42px;
+  text-align: left;
+  padding: 6px 8px;
+  justify-content: space-between;
+}
+.batchHosts > button[aria-pressed="true"],
+.batchHosts > button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--row);
+}
+.batchHosts bdi,
+.batchHosts small {
+  display: block;
+  min-width: 0;
+}
+.batchHosts small {
+  grid-column: 1 / -1;
+  font-family: var(--mono);
+}
+.batchState {
+  font-size: 12px;
+  gap: 4px;
+  color: var(--secondary);
+  max-width: 100px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.batchState .batchSuccess {
+  color: var(--good);
+}
+.batchRunBody progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--pill);
+}
+.batchRunBody progress::-webkit-progress-bar {
+  background: var(--pill);
+}
+.batchRunBody progress::-webkit-progress-value {
+  background: var(--accent);
+}
+.batchOutput {
+  display: flex;
+  flex-direction: column;
+}
+.batchOutputBar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 6px 8px 6px 12px;
+  flex-wrap: wrap;
+}
+.batchNotice {
+  padding: 5px 12px;
+  color: var(--warning);
+}
+.batchTerminal {
+  flex: 1;
+  min-height: 80px;
+  min-width: 0;
+  overflow: hidden;
+}
+.batchEmpty {
+  margin: auto;
+  padding: 10px;
+  color: var(--secondary);
+}
+.batchFailure {
+  padding: 12px;
+  color: var(--danger);
+  overflow: auto;
+  min-height: 42px;
+}
+.batchSpin {
+  animation: batch-spin 1.2s linear infinite;
+}
+@keyframes batch-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .batchSpin {
+    animation: none;
+  }
+}
+@media (max-width: 640px) {
+  .batchSplit {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(70px, 1fr) minmax(125px, 2fr);
+    gap: 8px;
+  }
+  .batchRunBody {
+    min-height: 300px;
+    height: calc(100vh - 170px);
+  }
+}

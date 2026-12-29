@@ -1,0 +1,4 @@
+{
+  "Choose an absolute directory without control characters.": "请选择不含控制字符的绝对目录。",
+  "Missing PTY descriptor": "找不到伪终端描述符。"
+}

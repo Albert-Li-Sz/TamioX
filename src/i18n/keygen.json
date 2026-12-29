@@ -1,0 +1,14 @@
+{
+  "Choose a single OpenSSH public key": "请选择一个只包含一把 OpenSSH 公钥的文件，或粘贴一行公钥。",
+  "Check the private key format and passphrase": "请检查私钥格式和口令。",
+  "The public key does not match the private key": "公钥与私钥不匹配。",
+  "Choose SSH key authentication": "请选择 SSH 密钥认证。",
+  "Check the identity before replacing its key": "身份信息已变化，请重新核对后再替换密钥。",
+  "Choose a saved SSH key": "请选择已保存的 SSH 密钥。",
+  "Choose one private key": "请仅选择一把私钥。",
+  "Cannot list SSH agent keys": "无法列出 SSH 代理中的密钥。",
+  "No supported SSH agent keys": "SSH 代理中没有受支持的密钥。",
+  "SSH agent unavailable": "SSH 代理不可用。",
+  "An SSH agent request is already in progress": "SSH 代理正在处理请求，请稍后再试。",
+  "SSH agent did not respond in time": "SSH 代理响应超时。"
+}

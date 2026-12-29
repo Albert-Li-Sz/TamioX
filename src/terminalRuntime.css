@@ -1,0 +1,156 @@
+/* The terminal surface owns the background, including the space outside the grid. */
+.xterm.tamio-terminal {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background-repeat: no-repeat;
+  overflow: hidden;
+}
+.xterm.tamio-terminal > .xterm-viewport,
+.xterm.tamio-terminal > .xterm-scrollable-element {
+  background-color: transparent !important;
+}
+.xterm.tamio-terminal .xterm-rows,
+.xterm.tamio-terminal .xterm-width-cache-measure-container {
+  font-size: var(--terminal-font-size) !important;
+  font-feature-settings: var(--terminal-features);
+}
+.xterm.tamio-terminal .xterm-rows > div > span {
+  position: relative;
+  line-height: var(--terminal-line-height);
+  -webkit-text-stroke-width: var(--terminal-stroke);
+}
+.xterm.tamio-terminal .terminal-box {
+  font: inherit;
+  -webkit-text-stroke: var(--terminal-box-stroke);
+}
+
+/* Use identical faces for measuring and drawing. xterm caches each of the four
+   styles separately and uses the widths to align wide and fallback glyphs. */
+.xterm.tamio-terminal .xterm-rows span:not(.xterm-bold, .xterm-italic),
+.xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(1) {
+  font-family: var(--terminal-regular-family);
+  font-weight: var(--terminal-regular-weight) !important;
+  font-style: var(--terminal-regular-style) !important;
+  font-synthesis: var(--terminal-regular-synthesis);
+  font-variation-settings: var(--terminal-regular-axes);
+}
+.xterm.tamio-terminal .xterm-rows span.xterm-bold:not(.xterm-italic),
+.xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(2) {
+  font-family: var(--terminal-bold-family);
+  font-weight: var(--terminal-bold-weight) !important;
+  font-style: var(--terminal-bold-style) !important;
+  font-synthesis: var(--terminal-bold-synthesis);
+  font-variation-settings: var(--terminal-bold-axes);
+}
+.xterm.tamio-terminal .xterm-rows span.xterm-italic:not(.xterm-bold),
+.xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(3) {
+  font-family: var(--terminal-italic-family);
+  font-weight: var(--terminal-italic-weight) !important;
+  font-style: var(--terminal-italic-style) !important;
+  font-synthesis: var(--terminal-italic-synthesis);
+  font-variation-settings: var(--terminal-italic-axes);
+}
+.xterm.tamio-terminal .xterm-rows span.xterm-bold.xterm-italic,
+.xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(4) {
+  font-family: var(--terminal-bold-italic-family);
+  font-weight: var(--terminal-bold-italic-weight) !important;
+  font-style: var(--terminal-bold-italic-style) !important;
+  font-synthesis: var(--terminal-bold-italic-synthesis);
+  font-variation-settings: var(--terminal-bold-italic-axes);
+}
+.tamio-terminal.terminal-bold-color
+  .xterm-rows
+  .xterm-bold:not([class*="xterm-fg-"], [style*="color:"], .xterm-cursor) {
+  color: var(--terminal-bold-color);
+}
+
+.tamio-terminal.adjust-underline .xterm-rows [class*="xterm-underline-"] {
+  text-decoration-thickness: var(--terminal-underline-thickness);
+  text-underline-offset: var(--terminal-underline-position);
+}
+.tamio-terminal.adjust-overline .xterm-rows .xterm-overline,
+.tamio-terminal.adjust-strikethrough .xterm-rows .xterm-strikethrough {
+  text-decoration-line: none;
+  background-image: var(--overline, none), var(--strike, none);
+  background-repeat: no-repeat;
+  background-position:
+    0 var(--terminal-overline-position),
+    0 calc(50% + var(--terminal-strikethrough-position));
+  background-size:
+    100% var(--terminal-overline-thickness),
+    100% var(--terminal-strikethrough-thickness);
+}
+.tamio-terminal.adjust-overline .xterm-rows .xterm-overline[class*="xterm-underline-"],
+.tamio-terminal.adjust-strikethrough .xterm-rows .xterm-strikethrough[class*="xterm-underline-"] {
+  text-decoration-line: underline;
+}
+.tamio-terminal .xterm-rows .xterm-overline {
+  --overline: linear-gradient(currentColor, currentColor);
+}
+.tamio-terminal .xterm-rows .xterm-strikethrough {
+  --strike: linear-gradient(currentColor, currentColor);
+}
+
+/* Keep the character in its original cell as the cursor shrinks or fades. */
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-rows .xterm-cursor {
+  animation: none !important;
+  box-shadow: none !important;
+  border: none !important;
+  outline: none !important;
+  height: 100% !important;
+  isolation: isolate;
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-rows .xterm-cursor.xterm-cursor-block {
+  background: transparent !important;
+  color: var(--terminal-foreground) !important;
+}
+.xterm.tamio-terminal.terminal-custom-cursor:not(.terminal-hollow)
+  .xterm-rows
+  .xterm-cursor.xterm-cursor-block {
+  color: color-mix(
+    in srgb,
+    var(--terminal-cursor-text) calc(100% * var(--terminal-cursor-opacity)),
+    var(--terminal-foreground)
+  ) !important;
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: var(--terminal-cursor-height);
+  opacity: var(--terminal-cursor-opacity);
+  background: var(--terminal-cursor);
+  box-sizing: border-box;
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor-bar::after {
+  width: var(--terminal-cursor-width);
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor-underline::after {
+  height: var(--terminal-cursor-width);
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor-outline::after,
+.xterm.tamio-terminal.terminal-hollow .xterm-cursor-block::after {
+  background: transparent;
+  border: var(--terminal-cursor-width) solid var(--terminal-cursor);
+}
+.xterm.tamio-terminal.terminal-custom-cursor .xterm-rows.xterm-focus .xterm-cursor-blink::after {
+  animation: terminal-caret 1s step-end infinite;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .termPreview[data-blink="true"]
+    .tamio-terminal.terminal-custom-cursor
+    .xterm-rows:not(.xterm-focus)
+    .xterm-cursor::after {
+    animation: terminal-caret 1s step-end infinite;
+  }
+}
+@keyframes terminal-caret {
+  50% {
+    opacity: 0;
+  }
+}

@@ -1,215 +1,417 @@
+//! Desktop and MCP requests share one set of listeners, independent of webview lifetimes.
+
+mod transport;
+
 use crate::{
-    session::{self, Event, Jobs},
-    snapshot, ssh, Reply,
+    snapshot, ssh,
+    store::{Auth, Catalog, Forward, Host, Identity, Vault},
+    Reply,
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use serde::Serialize;
 use std::{
-    io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    collections::BTreeMap,
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
-use tauri::{ipc::Channel, AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Starting,
+    Running,
+    Reconnecting,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Status {
+    pub id: String,
+    pub state: Stage,
+    pub port: Option<u16>,
+    pub error: Option<String>,
+}
+
+impl Status {
+    pub fn active(&self) -> bool {
+        !matches!(self.state, Stage::Stopped | Stage::Failed)
+    }
+}
+
+// Keep connection settings here, never the credential or a copy of the vault.
+struct Route {
+    rule: Forward,
+    host: Host,
+    identities: Vec<Identity>,
+    pin: String,
+}
+
+fn identities<'a>(catalog: &'a Catalog, host: &'a Host) -> impl Iterator<Item = &'a Identity> {
+    catalog.identities.iter().filter(|i| {
+        (host.auth == Auth::Identity && i.id == host.identity)
+            || (host.auth == Auth::Auto && i.automatic)
+    })
+}
+
+impl Route {
+    fn new(vault: &Vault, rule: Forward, login: &ssh::Login) -> Result<Self> {
+        ensure!(
+            rule.port != 0
+                && !rule.destination.is_empty()
+                && !rule
+                    .destination
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()),
+            "Check forwarding ports and destination"
+        );
+        let pin = login.pin.clone().context("Verify the host key first")?;
+        ensure!(
+            vault.catalog.forwards.contains(&rule) && rule.host == login.host.id,
+            "Port forwarding settings changed. Try again."
+        );
+        let host = vault.host(&rule.host)?.clone();
+        let identities = identities(&vault.catalog, &host).cloned().collect();
+        Ok(Self {
+            rule,
+            identities,
+            host,
+            pin,
+        })
+    }
+
+    fn current(&self, catalog: &Catalog) -> bool {
+        catalog.forwards.contains(&self.rule)
+            && catalog
+                .hosts
+                .iter()
+                .any(|h| ssh::same_connection(h, &self.host))
+            && identities(catalog, &self.host).eq(&self.identities)
+            && catalog.known.get(&self.host.endpoint()) == Some(&self.pin)
+    }
+
+    fn same_listener(&self, other: &Route) -> bool {
+        self.rule.remote == other.rule.remote
+            && (!self.rule.remote || self.host.endpoint() == other.host.endpoint())
+    }
+}
+
+struct Entry {
+    route: Arc<Route>,
+    status: Status,
+    // Dropping this sender permanently cancels the worker, even during a retry.
+    cancel: Option<Sender<()>>,
+    waiters: Vec<Sender<()>>,
+}
 
 #[derive(Default)]
-struct Pipe {
-    bytes: Vec<u8>,
-    offset: usize,
-    closed: bool,
-}
-impl Pipe {
-    fn pump(&mut self, src: &mut impl Read, dst: &mut impl Write) -> io::Result<bool> {
-        if self.closed {
-            return Ok(false);
-        }
-        if self.bytes.len() == self.offset {
-            self.bytes.resize(16384, 0);
-            self.offset = 0;
-            match src.read(&mut self.bytes) {
-                Ok(0) => {
-                    self.closed = true;
-                    return Ok(false);
-                }
-                Ok(n) => self.bytes.truncate(n),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.bytes.clear();
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        match dst.write(&self.bytes[self.offset..]) {
-            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                self.offset += n;
-                Ok(true)
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-}
-struct Bridge {
-    socket: TcpStream,
-    channel: ssh2::Channel,
-    up: Pipe,
-    down: Pipe,
-}
-impl Bridge {
-    fn step(&mut self) -> Result<bool> {
-        let mut progress = false;
-        if !self.up.closed {
-            progress |= self.up.pump(&mut self.socket, &mut self.channel)?;
-            if self.up.closed {
-                self.channel.send_eof()?;
-            }
-        }
-        if !self.down.closed {
-            progress |= self.down.pump(&mut self.channel, &mut self.socket)?;
-            if self.down.closed {
-                self.socket.shutdown(Shutdown::Write)?;
-            }
-        }
-        Ok(progress)
-    }
+struct Registry {
+    entries: BTreeMap<String, Entry>,
+    updates: Vec<Status>,
+    closing: bool,
 }
 
-#[tauri::command]
-pub fn forward(app: AppHandle, id: String, rule: String, events: Channel<Event>) -> Reply<()> {
-    app.state::<Jobs>()
-        .inner()
-        .clone()
-        .start(id, events, move |rx, events| {
-            let vault = snapshot(&app)?;
-            let f = vault
-                .catalog
-                .forwards
-                .iter()
-                .find(|v| v.id == rule)
-                .context("Missing port forward")?
-                .clone();
-            let session = vault.login(&f.host)?.connect()?;
-            drop(vault);
-            run(session, &f, rx, |_| {
-                events.send(Event::Ready)?;
-                Ok(())
-            })
-        })
-        .map_err(crate::message)
-}
-
-fn run(
-    session: ssh2::Session,
-    f: &crate::store::Forward,
-    rx: &std::sync::mpsc::Receiver<session::Input>,
-    ready: impl FnOnce(u16) -> Result<()>,
-) -> Result<()> {
-    let mut remote = None;
-    let mut local = None;
-    if f.remote {
-        let (listener, port) = session.channel_forward_listen(f.listen, Some("127.0.0.1"), None)?;
-        remote = Some(listener);
-        ready(port)?;
-    } else {
-        let listener = TcpListener::bind(("127.0.0.1", f.listen))?;
-        listener.set_nonblocking(true)?;
-        ready(listener.local_addr()?.port())?;
-        local = Some(listener);
-    }
-    session.set_blocking(false);
-    let mut pipes: Vec<Bridge> = Vec::new();
-    let mut keepalive = std::time::Instant::now();
-    while !session::stopped(rx) {
-        if keepalive.elapsed() >= Duration::from_secs(25) {
-            session.keepalive_send()?;
-            keepalive = std::time::Instant::now();
+impl Registry {
+    fn reserve(&mut self, route: Arc<Route>) -> Result<Receiver<()>> {
+        ensure!(!self.closing, "Application is closing.");
+        let rule = &route.rule;
+        for entry in self.entries.values().filter(|v| v.status.active()) {
+            ensure!(entry.status.id != rule.id, "Port forward already active");
+            ensure!(
+                rule.listen == 0
+                    || !route.same_listener(&entry.route)
+                    || (entry.route.rule.listen != rule.listen
+                        && entry.status.port != Some(rule.listen)),
+                "Forwarding port already in use"
+            );
         }
-        let mut active = false;
-        let pair = if let Some(listener) = local.as_ref() {
-            match listener.accept() {
-                Ok((socket, _)) => {
-                    session.set_blocking(true);
-                    let opened = session.channel_direct_tcpip(&f.destination, f.port, None);
-                    session.set_blocking(false);
-                    Some((socket, opened?))
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            match remote.as_mut().unwrap().accept() {
-                Ok(channel) => Some((ssh::tcp(&f.destination, f.port)?, channel)),
-                Err(e) if e.code() == ssh2::ErrorCode::Session(-37) => None,
-                Err(e) => return Err(e.into()),
-            }
+        let (cancel, receiver) = mpsc::channel();
+        let status = Status {
+            id: rule.id.clone(),
+            state: Stage::Starting,
+            port: None,
+            error: None,
         };
-        if let Some((socket, channel)) = pair {
-            socket.set_nonblocking(true)?;
-            pipes.push(Bridge {
-                socket,
-                channel,
-                up: Pipe::default(),
-                down: Pipe::default(),
-            });
+        self.updates.push(status.clone());
+        self.entries.insert(
+            rule.id.clone(),
+            Entry {
+                route,
+                status,
+                cancel: Some(cancel),
+                waiters: Vec::new(),
+            },
+        );
+        Ok(receiver)
+    }
+
+    fn update(
+        &mut self,
+        id: &str,
+        state: Stage,
+        port: Option<u16>,
+        error: Option<String>,
+    ) -> Result<Status> {
+        let entry = self.entries.get_mut(id).context("Port forward stopped")?;
+        ensure!(entry.cancel.is_some(), "Port forward stopped");
+        let status = Status {
+            id: id.to_owned(),
+            state,
+            port,
+            error,
+        };
+        if entry.status != status {
+            entry.status = status.clone();
+            self.updates.push(status.clone());
         }
-        pipes.retain_mut(|p| {
-            if let Ok(moved) = p.step() {
-                active |= moved;
-                !(p.up.closed && p.down.closed)
-            } else {
-                false
+        Ok(status)
+    }
+
+    fn finish(&mut self, id: &str, error: Option<String>) {
+        let Some(mut entry) = self.entries.remove(id) else {
+            return;
+        };
+        let failed = entry.cancel.take().is_some() && error.is_some();
+        entry.status.port = None;
+        entry.status.error = if failed { error } else { None };
+        entry.status.state = if failed {
+            Stage::Failed
+        } else {
+            Stage::Stopped
+        };
+        self.updates.push(entry.status.clone());
+        if failed {
+            self.entries.insert(id.to_owned(), entry);
+        }
+    }
+
+    fn cancel(&mut self, matches: impl Fn(&Route) -> bool) -> Receiver<()> {
+        let (done, wait) = mpsc::channel();
+        self.entries.retain(|_, entry| {
+            if !matches(&entry.route) {
+                return true;
+            }
+            if !entry.status.active() {
+                entry.status.state = Stage::Stopped;
+                entry.status.error = None;
+                self.updates.push(entry.status.clone());
+                return false;
+            }
+            entry.waiters.push(done.clone());
+            if entry.cancel.take().is_some() {
+                entry.status.state = Stage::Stopping;
+                entry.status.port = None;
+                entry.status.error = None;
+                self.updates.push(entry.status.clone());
+            }
+            true
+        });
+        // The channel disconnects when every selected worker has released its listener.
+        wait
+    }
+}
+
+#[derive(Default)]
+pub struct Forwards(Mutex<Registry>);
+
+impl Forwards {
+    pub fn close(&self) {
+        // App exit has no webview left to notify. Revoke all workers, including
+        // those sleeping between connection attempts, without waiting on SSH.
+        let mut registry = self.0.lock().unwrap();
+        registry.closing = true;
+        registry.entries.clear();
+    }
+}
+
+fn change<T>(app: &AppHandle, edit: impl FnOnce(&mut Registry) -> T) -> T {
+    let state = app.state::<Forwards>();
+    let mut registry = state.0.lock().unwrap();
+    let result = edit(&mut registry);
+    // Publish in the order of the edits so a late ready event cannot undo a stop.
+    for status in registry.updates.drain(..) {
+        let _ = app.emit("forward-status", status);
+    }
+    result
+}
+
+pub fn statuses(app: &AppHandle) -> Vec<Status> {
+    change(app, |registry| {
+        registry
+            .entries
+            .values()
+            .map(|e| e.status.clone())
+            .collect()
+    })
+}
+
+pub fn reconcile(app: &AppHandle, catalog: &Catalog) {
+    change(app, |registry| {
+        registry.cancel(|route| !route.current(catalog))
+    });
+}
+
+fn wait_for_stop(wait: Receiver<()>) -> Result<()> {
+    ensure!(
+        matches!(
+            wait.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ),
+        "Port forward is still stopping"
+    );
+    Ok(())
+}
+
+pub fn stop(app: &AppHandle, id: &str) -> Result<()> {
+    wait_for_stop(change(app, |registry| {
+        registry.cancel(|route| route.rule.id == id)
+    }))
+}
+
+pub fn start(app: &AppHandle, rule: Forward, login: ssh::Login) -> Result<Status> {
+    launch(app, Route::new(&snapshot(app)?, rule, &login)?, login)
+}
+
+fn launch(app: &AppHandle, route: Route, login: ssh::Login) -> Result<Status> {
+    let route = Arc::new(route);
+    let cancel = change(app, |registry| registry.reserve(route.clone()))?;
+    let (ready, wait) = mpsc::channel();
+    let handle = app.clone();
+    let id = route.rule.id.clone();
+    let worker = thread::Builder::new()
+        .name("port-forward".into())
+        .spawn(move || {
+            let mut ready = Some(ready);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serve(&handle, &route, login, &cancel, &mut ready)
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("Port forward ended unexpectedly")));
+            let error = result.err().map(|e| e.to_string());
+            change(&handle, |registry| {
+                registry.finish(&route.rule.id, error.clone())
+            });
+            if let Some(reply) = ready {
+                let _ = reply.send(Err(anyhow!(
+                    error.unwrap_or_else(|| "Port forward stopped".into())
+                )));
             }
         });
-        if !active {
-            thread::sleep(Duration::from_millis(8));
+    if let Err(error) = worker {
+        change(app, |registry| {
+            registry.finish(&id, Some(error.to_string()))
+        });
+        return Err(error.into());
+    }
+    wait.recv().context("Port forward ended unexpectedly")?
+}
+
+fn serve(
+    app: &AppHandle,
+    route: &Route,
+    login: ssh::Login,
+    cancel: &Receiver<()>,
+    ready: &mut Option<Sender<Result<Status>>>,
+) -> Result<()> {
+    let id = &route.rule.id;
+    let mut initial = Some(login);
+    while !transport::cancelled(cancel) {
+        // Check again after reservation, closing the race with edits and host-key removal.
+        let vault = snapshot(app)?;
+        ensure!(
+            route.current(&vault.catalog),
+            "Port forwarding settings changed. Try again."
+        );
+        let login = vault.login(&route.rule.host)?;
+        if let Some(approved) = initial.take() {
+            ensure!(
+                approved == login,
+                "Port forwarding settings changed. Try again."
+            );
+        }
+        drop(vault);
+        if transport::cancelled(cancel) {
+            return Ok(());
+        }
+        let session = login.connect();
+        drop(login);
+        let result = match session {
+            Ok(session) if !transport::cancelled(cancel) => {
+                let listener = transport::Listener::bind(&session, &route.rule)?;
+                let port = listener.port();
+                let status = change(app, |registry| {
+                    registry.update(id, Stage::Running, Some(port), None)
+                })?;
+                if let Some(reply) = ready.take() {
+                    reply
+                        .send(Ok(status))
+                        .map_err(|_| anyhow!("Port forward stopped"))?;
+                }
+                listener.run(&session, &route.rule, cancel, |error| {
+                    let _ = change(app, |registry| {
+                        registry.update(id, Stage::Running, Some(port), error)
+                    });
+                })
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if ready.is_some() || !ssh::retryable(&error) => return Err(error),
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else { return Ok(()) };
+        change(app, |registry| {
+            registry.update(id, Stage::Reconnecting, None, Some(error.to_string()))
+        })?;
+        if !matches!(
+            cancel.recv_timeout(Duration::from_secs(3)),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            break;
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-pub fn check_loopback(login: &ssh::Login) {
-    use std::sync::mpsc;
-    const WAIT: Duration = Duration::from_secs(6);
-    for remote in [false, true] {
-        let destination = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let rule = crate::store::Forward {
-            id: String::new(),
-            host: String::new(),
-            name: String::new(),
-            remote,
-            listen: 0,
-            destination: "127.0.0.1".into(),
-            port: destination.local_addr().unwrap().port(),
-        };
-        let session = login.connect().unwrap();
-        let (ready, port) = mpsc::channel();
-        let (stop, rx) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            run(session, &rule, &rx, |p| {
-                ready.send(p)?;
-                Ok(())
-            })
-        });
-        let (accepted, peer) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = accepted.send(destination.accept().unwrap().0);
-        });
-        let port = port.recv_timeout(WAIT).unwrap();
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.set_read_timeout(Some(WAIT)).unwrap();
-        let mut server = peer.recv_timeout(WAIT).unwrap();
-        server.set_read_timeout(Some(WAIT)).unwrap();
-        let data = vec![42; 32769];
-        client.write_all(&data).unwrap();
-        let mut received = vec![0; data.len()];
-        server.read_exact(&mut received).unwrap();
-        assert!(data == received);
-        server.write_all(b"ack").unwrap();
-        let mut reply = [0; 3];
-        client.read_exact(&mut reply).unwrap();
-        assert_eq!(&reply, b"ack");
-        stop.send(session::Input::Stop).unwrap();
-        worker.join().unwrap().unwrap();
-    }
+#[tauri::command]
+pub async fn start_forward(app: AppHandle, rule: String) -> Reply<Status> {
+    crate::blocking(move || {
+        let vault = snapshot(&app)?;
+        let rule = vault
+            .catalog
+            .forwards
+            .iter()
+            .find(|f| f.id == rule)
+            .context("Missing port forward")?
+            .clone();
+        let login = vault.login(&rule.host)?;
+        let route = Route::new(&vault, rule, &login)?;
+        drop(vault);
+        launch(&app, route, login)
+    })
+    .await
 }
+
+#[tauri::command]
+pub async fn stop_forward(app: AppHandle, rule: String) -> Reply<()> {
+    crate::blocking(move || stop(&app, &rule)).await
+}
+
+#[tauri::command]
+pub async fn stop_all_forwards(app: AppHandle) -> Reply<()> {
+    crate::blocking(move || wait_for_stop(change(&app, |registry| registry.cancel(|_| true)))).await
+}
+
+#[tauri::command]
+pub fn forward_status(app: AppHandle) -> Vec<Status> {
+    statuses(&app)
+}
+
+#[cfg(test)]
+pub use transport::check_loopback;
+
+#[cfg(test)]
+mod tests;

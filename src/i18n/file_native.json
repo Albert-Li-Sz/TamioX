@@ -1,0 +1,16 @@
+{
+  "The system clipboard is unavailable. Use the file picker instead.": "无法访问系统剪贴板。请改用文件选择器。",
+  "Could not copy the selected paths.": "无法复制所选路径。",
+  "Choose local files or folders with absolute paths.": "请选择具有绝对路径的本地文件或文件夹。",
+  "The selected file or folder is unavailable.": "所选文件或文件夹不可用。",
+  "Select up to 1,024 files or folders at a time.": "每次最多选择 1,024 个文件或文件夹。",
+  "Could not start dragging. Show the files in the file manager and copy them from there.": "无法开始拖动。请在文件管理器中显示这些文件，再从那里复制。",
+  "Could not prepare temporary storage. Choose a download folder instead.": "无法准备临时存储空间。请改为选择下载文件夹。",
+  "Only non-executable documents and media can be opened directly. Show this item in the file manager to inspect it.": "仅可直接打开不可执行的文档和媒体文件。请在文件管理器中查看此项。",
+  "Could not open this file with its default application.": "无法使用默认应用打开此文件。",
+  "Could not show this item in the file manager.": "无法在文件管理器中显示此项。",
+  "Upload complete": "上传完成",
+  "Download complete": "下载完成",
+  "File transfer complete": "文件传输完成",
+  "File transfer failed": "文件传输失败"
+}

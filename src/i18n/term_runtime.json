@@ -1,0 +1,7 @@
+{
+  "Could not write to the clipboard.": "无法写入剪贴板。",
+  "Could not paste from the clipboard.": "无法从剪贴板粘贴。",
+  "This text contains line breaks or control characters that could run commands immediately.": "这段文字含有换行符或控制字符，粘贴后可能立即执行命令。",
+  "Could not open the web link.": "无法打开网页链接。",
+  "Terminal image support is unavailable.": "当前无法显示终端图片。"
+}

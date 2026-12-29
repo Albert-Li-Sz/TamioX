@@ -1,0 +1,224 @@
+// A folder shown in the UI belongs to a particular verified SSH account.
+// Reusing a catalog ID must never redirect an old selection or queued job.
+use super::{Browsers, Location};
+use crate::{
+    ssh::{self, Login},
+    store::{Auth, Catalog, Host, Vault},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use ssh2::Sftp;
+use std::sync::Arc;
+
+const CHANGED: &str = "The server or its trusted key changed. Reconnect before continuing.";
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct Binding {
+    host: String,
+    endpoint: String,
+    username: String,
+    fingerprint: String,
+    session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+}
+
+impl Binding {
+    fn matches(&self, host: &Host, catalog: &Catalog) -> bool {
+        self.host == host.id
+            && self.endpoint == host.endpoint()
+            && self.username == host.username
+            && !self.fingerprint.is_empty()
+            && catalog.known.get(&self.endpoint) == Some(&self.fingerprint)
+    }
+}
+
+// Sessions retain only catalog metadata and the authenticated username, never
+// a password or key. They outlive the short-lived pooled SFTP transport.
+pub(super) struct Target {
+    configured: Host,
+    binding: Binding,
+}
+
+impl Target {
+    fn current(&self, catalog: &Catalog) -> bool {
+        catalog.hosts.iter().any(|host| {
+            ssh::same_connection(host, &self.configured)
+                && self.binding.matches(host, catalog)
+                && self
+                    .binding
+                    .account
+                    .as_deref()
+                    .is_some_and(|account| account_available(host, account, catalog))
+        })
+    }
+}
+
+fn account_available(host: &Host, account: &str, catalog: &Catalog) -> bool {
+    if account.trim().is_empty() {
+        return false;
+    }
+    if !host.username.trim().is_empty() {
+        return host.username == account;
+    }
+    catalog.identities.iter().any(|identity| {
+        identity.username == account
+            && match host.auth {
+                Auth::Identity => identity.id == host.identity,
+                Auth::Auto => identity.automatic,
+                _ => false,
+            }
+    })
+}
+
+pub(super) struct Remote {
+    pub(super) login: Login,
+    pub(super) account: Option<String>,
+}
+
+impl Remote {
+    pub(super) fn connect(&self) -> Result<(Arc<Sftp>, String)> {
+        let (session, account) = self.login.connect_as(self.account.as_deref())?;
+        Ok((Arc::new(session.sftp()?), account))
+    }
+}
+
+impl Browsers {
+    pub(crate) fn reconcile(&self, catalog: &Catalog) {
+        let mut pool = self.0.lock().unwrap();
+        let count = pool.targets.len();
+        pool.targets.retain(|_, target| target.current(catalog));
+        if pool.targets.len() == count {
+            return;
+        }
+        pool.generation = pool.generation.wrapping_add(1);
+        let super::Pool { idle, targets, .. } = &mut *pool;
+        let stale: Vec<_> = idle
+            .extract_if(.., |item| !targets.contains_key(&item.host))
+            .collect();
+        drop(pool);
+        if !stale.is_empty() {
+            std::thread::spawn(move || drop(stale));
+        }
+    }
+
+    pub(super) fn transfer_logins(
+        &self,
+        vault: Option<&Vault>,
+        from: &Location,
+        to: &Location,
+    ) -> Result<(Option<Remote>, Option<Remote>)> {
+        // Validate both sides against one snapshot before opening either,
+        // including two locations sharing one SSH transport.
+        if let Some(vault) = vault {
+            self.reconcile(&vault.catalog);
+        }
+        let source = self.authorize(vault, from, false)?;
+        let target = self.authorize(vault, to, false)?;
+        Ok((source, target))
+    }
+
+    pub(super) fn authorize(
+        &self,
+        vault: Option<&Vault>,
+        location: &Location,
+        initial_read: bool,
+    ) -> Result<Option<Remote>> {
+        let Some(id) = location.host.as_deref() else {
+            ensure!(location.binding.is_none(), CHANGED);
+            return Ok(None);
+        };
+        let vault = vault.context(CHANGED)?;
+        let binding = location.binding.as_ref().context(CHANGED)?;
+        let host = vault.host(id).map_err(|_| anyhow::anyhow!(CHANGED))?;
+        ensure!(binding.matches(host, &vault.catalog), CHANGED);
+        let account = if initial_read && binding.session.is_none() {
+            // A terminal may request its own account when opening Files.
+            // This can only narrow the candidates used by connect_as.
+            if let Some(required) = &binding.account {
+                ensure!(account_available(host, required, &vault.catalog), CHANGED);
+            }
+            binding.account.clone()
+        } else {
+            let pool = self.0.lock().unwrap();
+            let target = pool.targets.get(id).context(CHANGED)?;
+            ensure!(
+                binding == &target.binding && target.current(&vault.catalog),
+                CHANGED
+            );
+            target.binding.account.clone()
+        };
+        let login = vault.login(id)?;
+        ensure!(
+            login.host.id == id && login.pin.as_ref() == Some(&binding.fingerprint),
+            CHANGED
+        );
+        if let Some(user) = &account {
+            ensure!(
+                login.host.username.is_empty() || login.host.username == *user,
+                CHANGED
+            );
+        }
+        Ok(Some(Remote { login, account }))
+    }
+
+    // Check again after waiting for network I/O. A refresh or mutation cannot
+    // issue a replacement session for a stale listing.
+    pub(super) fn bind(
+        &self,
+        host: &Host,
+        catalog: &Catalog,
+        location: &Location,
+        account: &str,
+    ) -> Result<Binding> {
+        let mut binding = location.binding.clone().context(CHANGED)?;
+        ensure!(
+            location.host.as_deref() == Some(&host.id)
+                && binding.matches(host, catalog)
+                && binding
+                    .account
+                    .as_deref()
+                    .is_none_or(|user| user == account),
+            CHANGED
+        );
+        let mut pool = self.0.lock().unwrap();
+        if let Some(existing) = pool.targets.get(&host.id) {
+            if existing.current(catalog)
+                && existing.binding.account.as_deref() == Some(account)
+                && ssh::same_connection(&existing.configured, host)
+            {
+                ensure!(
+                    binding.session.is_none() || binding == existing.binding,
+                    CHANGED
+                );
+                return Ok(existing.binding.clone());
+            }
+        }
+        ensure!(binding.session.is_none(), CHANGED);
+        // Only the account returned by the authenticated transport is authoritative.
+        binding.account = Some(account.to_owned());
+        binding.session = Some(uuid::Uuid::new_v4().to_string());
+        let target = Target {
+            configured: host.clone(),
+            binding: binding.clone(),
+        };
+        ensure!(target.current(catalog), CHANGED);
+        pool.targets.insert(host.id.clone(), target);
+        Ok(binding)
+    }
+
+    pub(super) fn check(&self, location: &Location) -> Result<()> {
+        match (&location.host, &location.binding) {
+            (None, None) => Ok(()),
+            (Some(id), Some(binding)) => self.check_session(id, binding),
+            _ => anyhow::bail!(CHANGED),
+        }
+    }
+
+    pub(super) fn check_session(&self, id: &str, binding: &Binding) -> Result<()> {
+        let pool = self.0.lock().unwrap();
+        let target = pool.targets.get(id).context(CHANGED)?;
+        ensure!(binding == &target.binding, CHANGED);
+        Ok(())
+    }
+}

@@ -1,0 +1,19 @@
+Terminal settings and color themes in TamioX
+
+The 633 bundled color themes and selected terminal setting defaults are
+adapted from Tamio v0.3.3, Foundation/TamioTerminal, Configuration/Resources/
+catalog.json (https://github.com/missuo/tamio). See LICENSE-Tamio.
+
+The upstream registry, navigation, theme metadata and keybinding definitions
+originate from https://github.com/zerebos/ghostty-config
+Revision: fa7489fdb50015571d15375c2a3806f2ba1f6bf3
+Copyright the Ghostty Config contributors. Licensed under Apache-2.0.
+See GhosttyConfig-LICENSE.txt.
+
+Theme color metadata originates from the upstream generated themes.ts, which is
+synchronized from Ghostty's iTerm2-Color-Schemes collection. Theme names retain
+their original attribution. See Themes-LICENSE.txt for the MIT license.
+
+TamioX keeps the theme names and colors, stores the colors in compact arrays,
+and uses its own cross-platform controls, keyboard handling, and xterm.js
+renderer integration. No Ghostty icons, font binaries or Swift code are bundled.

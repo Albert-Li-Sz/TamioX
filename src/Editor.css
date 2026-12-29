@@ -1,0 +1,271 @@
+.editorSheet[open],
+.editorForm {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.editorSheet .sheetTitle small {
+  display: block;
+  margin-top: 2px;
+}
+.editorSheet > .sheetTitle:has(small) {
+  min-height: 68px;
+}
+.editorForm {
+  --editor-label: 110px;
+  --editor-indent: calc(var(--editor-label) + 12px);
+  container-type: inline-size;
+}
+.editorForm .sheetBody,
+.editorConfirm .sheetBody {
+  padding: 16px 20px;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.editorForm footer {
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+.editorForm.editorEmbedded {
+  height: 100%;
+  flex: 1;
+}
+.editorEmbedded .sheetBody {
+  flex: 1;
+  padding: 16px;
+}
+.editorEmbedded footer {
+  padding-inline: 16px;
+}
+.editorForm .editorFields,
+.editorForm .serverFields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  flex: none;
+}
+.editorForm .editorFields:has(.serverFields) {
+  gap: 20px;
+}
+.editorForm .serverFields {
+  gap: 12px;
+}
+.editorForm .editorFields label,
+.editorForm .editorControl,
+.editorForm .editorStack,
+.editorPublic {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+  align-items: center;
+}
+.editorForm .editorFields small {
+  display: block;
+  margin: 0;
+  line-height: 1.45;
+}
+.editorForm .editorControl > label {
+  min-height: 0;
+}
+.editorForm .editorFields .segments {
+  justify-self: start;
+  max-width: 100%;
+}
+.editorForm .editorFields .segments button {
+  padding-inline: 8px;
+}
+.editorForm .editorFields > small {
+  margin-top: -8px;
+}
+.editorForm .serverFields > label,
+.editorForm .serverFields > .editorControl {
+  grid-template-columns: var(--editor-label) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  color: var(--secondary);
+}
+.editorForm .serverFields > label > :is(input, select, span),
+.editorForm .serverFields > .editorControl > div {
+  color: var(--ink);
+}
+.editorForm .serverFields > small,
+.editorForm .serverFields > .editorIndent {
+  margin: -6px 0 0 var(--editor-indent);
+}
+.editorForm .serverFields input[name="port"] {
+  width: 90px;
+}
+.editorForm .serverFields input[type="checkbox"] {
+  justify-self: start;
+}
+.editorGroupMenu {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--secondary);
+}
+.editorGroupMenu:focus-within {
+  outline: 2px solid var(--accent);
+}
+.editorGroupMenu select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+}
+@media (forced-colors: none) {
+  .serverFields input[role="switch"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 36px;
+    height: 20px;
+    margin: 0;
+    padding: 2px;
+    background: color-mix(in srgb, var(--ink) 22%, transparent);
+    border-radius: 12px;
+  }
+  .serverFields input[role="switch"]::before {
+    content: "";
+    display: block;
+    width: 21px;
+    height: 16px;
+    border-radius: 10px;
+    background: white;
+    box-shadow: 0 1px 3px #0002;
+  }
+  .serverFields input[role="switch"]:checked {
+    background: var(--solid);
+  }
+  .serverFields input[role="switch"]:checked::before {
+    transform: translateX(11px);
+  }
+}
+.editorForm .serverFields input:is([name="username"], [name="port"], [name="proxy"], [name="folder"]),
+.editorForm input[type="number"] {
+  font: 12px var(--mono);
+}
+.editorForm .editorPair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  min-width: 0;
+  align-items: start;
+}
+.editorForm textarea.editorNote {
+  font: inherit;
+  color: var(--ink);
+}
+.editorLine,
+.editorUsage,
+.editorForm .editorFields label.editorCheck,
+.editorConfirm label.editorCheck {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+.editorForm .editorFields label.editorCheck,
+.editorConfirm label.editorCheck {
+  min-height: 20px;
+}
+.editorForm .editorCheck input,
+.editorConfirm .editorCheck input {
+  margin: 0;
+}
+.editorUsage {
+  color: var(--secondary);
+  font-size: 12px;
+}
+.editorUsage details[open] summary {
+  margin-bottom: 4px;
+}
+.editorLine.wrap {
+  flex-wrap: wrap;
+}
+.editorLine > button {
+  flex-shrink: 0;
+}
+.editorFields .sealedKey {
+  background: var(--sunken);
+  padding: 6px 10px;
+  border-radius: 9px;
+}
+.editorForm pre,
+.editorConfirm pre {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sunken);
+  color: var(--ink);
+  min-width: 0;
+  max-height: 132px;
+  overflow: auto;
+}
+.editorForm .editorFields textarea.editorCommand {
+  min-height: 160px;
+  color: #f1f2f5;
+  background: var(--terminal);
+  caret-color: white;
+  tab-size: 4;
+  padding: 8px 10px;
+  border-radius: 9px;
+}
+.editorForm .snippetSymbols {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 4px;
+  background: var(--sunken);
+  border-radius: 10px;
+  padding: 8px;
+}
+.editorForm .snippetSymbols button {
+  padding: 4px;
+}
+.editorPublic button {
+  justify-self: start;
+}
+.editorConfirm .sheetBody {
+  gap: 12px;
+  line-height: 1.45;
+  max-height: calc(100vh - 140px);
+}
+.editorSpinner {
+  animation: editorSpin 1s linear infinite;
+}
+@keyframes editorSpin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .editorSpinner {
+    animation: none;
+  }
+}
+@container (max-width: 470px) {
+  .editorForm .serverFields > label,
+  .editorForm .serverFields > .editorControl,
+  .editorForm .editorPair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .editorForm .serverFields > small,
+  .editorForm .serverFields > .editorIndent {
+    margin-left: 0;
+  }
+  .editorForm .snippetSymbols {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .editorForm .editorFields .segments {
+    border-radius: 10px;
+  }
+}

@@ -1,22 +1,36 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 mod agent;
+mod agent_setup;
+mod agent_tools;
 mod backup;
+mod batch;
+mod desktop;
+mod file_native;
 mod files;
 mod forward;
+mod keys;
+#[cfg(target_os = "macos")]
+mod menu;
+mod monitor;
+mod openssh;
 mod session;
 mod ssh;
 mod store;
+mod sync;
 mod tamio_commands;
 mod tamio_import;
 mod tamio_source;
 mod tamio_sync;
 mod tray;
+mod updates;
 
 use anyhow::Result;
 use session::{Event, Input, Jobs};
-use std::sync::OnceLock;
+use std::sync::{atomic::Ordering, Mutex, OnceLock};
 use store::{Catalog, Credential, Edit, Store, Vault};
 use tauri::{ipc::Channel, AppHandle, Manager};
+use tauri_plugin_window_state::StateFlags;
 
 type Reply<T> = Result<T, String>;
 fn message(e: anyhow::Error) -> String {
@@ -27,12 +41,33 @@ fn store(app: &AppHandle) -> Result<&Store> {
     if let Some(db) = slot.get() {
         return Ok(db);
     }
+    // All services share one master key, including during the first concurrent launch.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let _guard = OPEN.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(db) = slot.get() {
+        return Ok(db);
+    }
     let db = Store::open(&app.path().app_data_dir()?, &app.config().identifier)?;
     let _ = slot.set(db);
     Ok(slot.get().unwrap())
 }
 fn snapshot(app: &AppHandle) -> Result<Vault> {
     store(app)?.snapshot()
+}
+
+// Edits from the GUI, import, sync and MCP share the same live connections.
+// A delayed response must not tear down a route opened from a newer catalog.
+fn reconcile_connections(app: &AppHandle, catalog: &Catalog) {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(generation) = catalog.generation {
+        if generation <= *last {
+            return;
+        }
+        *last = generation;
+    }
+    forward::reconcile(app, catalog);
+    app.state::<files::Browsers>().reconcile(catalog);
 }
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(f)
@@ -42,10 +77,20 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 #[tauri::command]
 async fn catalog(app: AppHandle) -> Reply<Catalog> {
-    blocking(move || Ok(snapshot(&app)?.catalog)).await
+    blocking(move || {
+        let catalog = store(&app)?.catalog()?;
+        reconcile_connections(&app, &catalog);
+        Ok(catalog)
+    })
+    .await
 }
 #[tauri::command]
-async fn edit(app: AppHandle, edit: Edit, secret: Option<Credential>) -> Reply<Catalog> {
+async fn edit(
+    app: AppHandle,
+    edit: Edit,
+    secret: Option<Credential>,
+    trust_proxy: Option<bool>,
+) -> Reply<Catalog> {
     blocking(move || {
         let mut secret = secret;
         // A path typed in the private key field is resolved once, only on a manual edit.
@@ -65,7 +110,9 @@ async fn edit(app: AppHandle, edit: Edit, secret: Option<Credential>) -> Reply<C
                 credential.import_key(&app.path().home_dir()?)?;
             }
         }
-        store(&app)?.update(|v| v.edit(edit, secret))
+        let next = store(&app)?.edit_manual(edit, secret, trust_proxy.unwrap_or(false))?;
+        reconcile_connections(&app, &next);
+        Ok(next)
     })
     .await
 }
@@ -78,20 +125,36 @@ async fn inspect(app: AppHandle, host: String, view: String) -> Reply<String> {
     blocking(move || ssh::inspect(&snapshot(&app)?.login(&host)?.connect()?, &view)).await
 }
 #[tauri::command]
-fn watch(app: AppHandle, id: String, host: String, events: Channel<Event>) -> Reply<()> {
+fn watch(
+    app: AppHandle,
+    id: String,
+    host: String,
+    interval: Option<u64>,
+    events: Channel<Event>,
+) -> Reply<()> {
     app.state::<Jobs>()
         .inner()
         .clone()
         .start(id, events, move |rx, events| {
-            session::monitor(snapshot(&app)?.login(&host)?, rx, events)
+            session::monitor(
+                snapshot(&app)?.login(&host)?,
+                interval.unwrap_or(5),
+                rx,
+                events,
+                app.state::<monitor::LiveMetrics>().inner(),
+            )
         })
         .map_err(message)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn terminal(
     app: AppHandle,
     id: String,
     host: Option<String>,
+    expected: Option<ssh::Expected>,
+    directory: Option<String>,
+    skip_startup: Option<bool>,
     cols: u16,
     rows: u16,
     events: Channel<Event>,
@@ -100,16 +163,18 @@ fn terminal(
     jobs.start(id, events, move |rx, events| {
         if let Some(host) = host {
             let vault = snapshot(&app)?;
-            let login = vault.login(&host)?;
+            let login = expected
+                .ok_or_else(|| anyhow::anyhow!("Server changed."))?
+                .bind(vault.login(&host)?)?;
             let startup = vault
                 .catalog
                 .snippets
                 .iter()
-                .find(|s| s.id == login.host.startup)
+                .find(|s| !skip_startup.unwrap_or(false) && s.id == login.host.startup)
                 .map(|s| s.code.clone())
                 .unwrap_or_default();
             drop(vault);
-            session::remote(login, startup, cols, rows, rx, events)
+            session::remote_with_options(login, startup, directory, cols, rows, rx, events)
         } else {
             session::local(cols, rows, app.path().home_dir()?, rx, events)
         }
@@ -117,9 +182,17 @@ fn terminal(
     .map_err(message)
 }
 #[tauri::command]
-fn input(app: AppHandle, id: String, data: Option<String>, size: Option<(u16, u16)>) -> Reply<()> {
+fn input(
+    app: AppHandle,
+    id: String,
+    data: Option<String>,
+    binary: Option<Vec<u8>>,
+    size: Option<(u16, u16)>,
+) -> Reply<()> {
     let msg = if let Some(data) = data {
         Input::Data(data.into_bytes())
+    } else if let Some(data) = binary {
+        Input::Data(data)
     } else if let Some((cols, rows)) = size {
         Input::Size(cols, rows)
     } else {
@@ -129,23 +202,85 @@ fn input(app: AppHandle, id: String, data: Option<String>, size: Option<(u16, u1
 }
 
 fn main() {
-    tauri::Builder::default()
+    if let Some(code) = agent_setup::install_cli() {
+        std::process::exit(code);
+    }
+    let mut context = tauri::generate_context!();
+    if agent::stdio(&context.config().identifier) {
+        return;
+    }
+    let background = std::env::args_os().any(|v| v == "--mcp-host");
+    if background {
+        if let Some(window) = context.config_mut().app.windows.first_mut() {
+            window.visible = false;
+            window.focus = false;
+        }
+    }
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--mcp-host") {
+                desktop::show(app);
+            }
+        }))
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED)
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(file_native::init())
         .manage(OnceLock::<Store>::new())
         .manage(Jobs::default())
+        .manage(monitor::LiveMetrics::default())
         .manage(agent::Agent::default())
         .manage(tamio_commands::Imports::default())
-        .setup(|app| {
-            if std::env::args_os().any(|v| v == "--mcp") {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || agent::serve(handle));
-            } else if let Err(error) = tray::setup(app) {
+        .manage(desktop::Desktop::default())
+        .manage(forward::Forwards::default())
+        .manage(files::Browsers::default())
+        .manage(sync::SyncService::default())
+        .manage(updates::UpdateCenter::default())
+        .setup(move |app| {
+            agent::setup(app.handle().clone());
+            sync::start(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            menu::setup(app)?;
+            if let Err(error) = tray::setup(app) {
                 eprintln!("Tray is unavailable: {error}");
+                if background {
+                    desktop::show(app.handle());
+                }
             }
             Ok(())
         })
         .on_page_load(|window, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            if window.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                window
+                    .state::<desktop::Desktop>()
+                    .ready
+                    .store(false, Ordering::Release);
                 window.state::<Jobs>().close();
+                window.state::<monitor::LiveMetrics>().close();
+                window.state::<files::Browsers>().clear();
+            }
+        })
+        .on_window_event(|_window, _event| {
+            if _window.label() == "main" && matches!(_event, tauri::WindowEvent::Focused(true)) {
+                let _ = tauri::Emitter::emit(_window, "window-background", false);
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
+                let desktop = _window.state::<desktop::Desktop>();
+                if _window.label() == "main"
+                    && desktop.ready.load(Ordering::Acquire)
+                    && !desktop.closing.load(Ordering::Acquire)
+                {
+                    api.prevent_close();
+                    desktop::ask_quit(_window.app_handle());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -156,17 +291,84 @@ fn main() {
             watch,
             terminal,
             input,
+            desktop::desktop_ready,
+            desktop::quit_app,
+            desktop::preferences,
+            desktop::set_preferences,
+            desktop::clipboard_write,
+            desktop::clipboard_read,
+            desktop::set_glass,
+            store::local_permissions,
+            ssh::verify_host,
+            keys::generate_identity,
+            keys::inspect_private_key,
+            keys::load_public_key,
+            keys::list_agent_keys,
+            batch::batch_snippet,
+            monitor::monitor_stream,
+            monitor::monitor_action,
+            monitor::monitor_shell,
             files::browse,
             files::transfer,
-            forward::forward,
+            files::file_sources,
+            file_native::clipboard_files,
+            file_native::copy_file_paths,
+            file_native::drag_files,
+            file_native::local_file_action,
+            file_native::create_export_folder,
+            file_native::notify_transfer,
+            forward::start_forward,
+            forward::stop_forward,
+            forward::stop_all_forwards,
+            forward::forward_status,
             agent::agent_status,
             agent::decide,
+            agent::agent_set_enabled,
+            agent::agent_revoke,
+            agent::agent_clear_activity,
+            agent_setup::agent_install_skill,
             backup::backup,
+            sync::sync_status,
+            sync::sync_action,
+            sync::sync_generate,
+            sync::sync_reveal,
+            updates::check_for_updates,
+            updates::download_update,
+            updates::open_update,
+            updates::update_status,
+            updates::cancel_update,
+            tray::update_tray,
+            tray::hide_main_window,
             tamio_commands::tamio_local_available,
             tamio_commands::tamio_preview,
             tamio_commands::tamio_commit,
-            tamio_commands::tamio_cancel
+            tamio_commands::tamio_cancel,
+            tamio_commands::openssh_scan,
+            tamio_commands::openssh_resolve,
+            tamio_commands::openssh_public_key,
+            tamio_commands::openssh_preview,
         ])
-        .run(tauri::generate_context!())
+        .build(context)
         .expect("TamioX could not start");
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            let desktop = app.state::<desktop::Desktop>();
+            if desktop.ready.load(Ordering::Acquire) && !desktop.closing.load(Ordering::Acquire) {
+                api.prevent_exit();
+                desktop::ask_quit(app);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => desktop::show(app),
+        tauri::RunEvent::Exit => {
+            agent::shutdown(app);
+            app.state::<Jobs>().close();
+            app.state::<monitor::LiveMetrics>().close();
+            app.state::<forward::Forwards>().close();
+            app.state::<files::Browsers>().clear();
+            app.state::<tamio_commands::Imports>().close();
+            ssh::shutdown_proxies();
+        }
+        _ => {}
+    });
 }

@@ -1,0 +1,480 @@
+.monitorPage {
+  min-height: 0;
+  padding: 10px 24px 28px;
+}
+.monHeader,
+.monStatus,
+.monHeader label,
+.monRow,
+.monCommands,
+.monNotice,
+.monLegend,
+.monLegend span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.monHeader {
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.monHeader h1 {
+  margin: 0;
+  flex: 1 1 175px;
+}
+.monHeader .segments {
+  flex-wrap: wrap;
+}
+.monHeader label {
+  font-size: 12px;
+  color: var(--secondary);
+}
+.monHeader select {
+  color: var(--ink);
+  width: 76px;
+}
+.monitorPanel {
+  --mon-space: 16px;
+  container-type: inline-size;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.monitorPanel button {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.monStatus {
+  margin: 0 0 10px;
+  color: var(--secondary);
+}
+.monStatus small:first-child {
+  margin-right: auto;
+}
+.monitorPanel button.icon {
+  margin: 0;
+  width: 24px;
+  min-height: 24px;
+  height: 24px;
+}
+.monStatus .icon svg,
+.monDevice svg.lucide,
+.monProcessList th svg.lucide,
+.monCommands svg.lucide,
+.monCopy svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.monNotice {
+  padding: 12px 14px;
+  margin: 8px 0;
+  background: var(--surface);
+  border-radius: 12px;
+}
+.monNotice button {
+  margin-left: auto;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .monitorPanel .lucide-loader-circle {
+    animation: mon-spin 1s linear infinite;
+  }
+}
+@keyframes mon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.monColumns,
+.monStack,
+.monRates,
+.monCard,
+.monDisk,
+.monTcp,
+.monContainers,
+.monConfirm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--mon-space);
+}
+.monColumns,
+.monRates {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.monCard {
+  padding: var(--mon-space);
+  gap: 12px;
+  min-width: 0;
+}
+.monCard h2,
+.monFacts dt {
+  margin: 0;
+  font-size: 11px;
+  color: var(--secondary);
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+}
+.monCard h2,
+.monSystem dt {
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.monFacts {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(73px, 100%), 1fr));
+  gap: 10px 8px;
+}
+.monFacts dd {
+  margin: 3px 0 0;
+  font-size: 12px;
+  font-weight: 550;
+}
+.monSystem {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin-bottom: 18px;
+}
+.monSystem dd {
+  font-size: 13px;
+}
+.monSystem > div:last-child dd {
+  font-family: var(--mono);
+}
+.monRow {
+  justify-content: space-between;
+  gap: 6px;
+}
+.monRow > *,
+.monDevice > * {
+  min-width: 0;
+}
+.monNumber,
+.monSpeed {
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+}
+.monSpeed {
+  font-size: 20px;
+  letter-spacing: -0.03em;
+}
+.monLegend {
+  margin-top: 6px;
+  color: var(--secondary);
+  font-size: 11px;
+}
+.monLegend span {
+  gap: 4px;
+}
+.monLegend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.monLegend span:nth-child(2) i {
+  background: var(--good);
+}
+.monLegend span:nth-child(3) i {
+  background: var(--warning);
+}
+.monRings {
+  width: 68px;
+  color: var(--accent);
+}
+.monRings g:nth-child(2),
+.monDevice span:nth-child(2) svg,
+.monRates .monCard:first-child .monChart {
+  color: var(--good);
+}
+.monRings g:nth-child(3) {
+  color: var(--warning);
+}
+.monBar {
+  display: flex;
+  border-radius: 6px;
+  height: 6px;
+  background: var(--line);
+  overflow: hidden;
+}
+.monBar span {
+  background: var(--accent);
+}
+.monBar span + span {
+  background: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+.monCores {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.monCores > span {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  padding: 7px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--sunken);
+}
+.monCores .monBar {
+  height: 4px;
+}
+.monDisk {
+  gap: 6px;
+}
+.monDevice {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 1.1fr));
+  align-items: center;
+}
+.monDevice span {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--secondary);
+}
+.monDevice svg {
+  color: var(--accent);
+}
+.monTcp {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  gap: 12px;
+}
+.monChart {
+  display: flex;
+  gap: 8px;
+  height: 112px;
+  min-width: 0;
+  color: var(--accent);
+}
+.monRates .monChart {
+  height: 94px;
+}
+.monAxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+  max-width: 38%;
+}
+.monAxis small {
+  font-size: 10px;
+}
+.monPlot {
+  position: relative;
+  margin: 6px 4px 6px 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: crosshair;
+}
+.monPlot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.monPlot svg {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+}
+.monPlot i {
+  position: absolute;
+  background: currentColor;
+  height: 6px;
+  width: 6px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.monGuide {
+  position: absolute;
+  height: 100%;
+  border-left: 1px solid var(--secondary);
+}
+.monCaption {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: min(100%, 120px);
+  width: max-content;
+  max-width: 100%;
+  padding: 3px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  text-align: center;
+  background: var(--ink);
+  color: var(--surface);
+  pointer-events: none;
+}
+.monProcessList {
+  min-width: 0;
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 4px 8px;
+}
+.monProcessList th,
+.monProcessList td {
+  padding: 4px;
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+  height: 33px;
+}
+.monProcessList th:first-child,
+.monProcessList td:first-child {
+  text-align: left;
+  width: 50%;
+  white-space: normal;
+}
+.monProcessList th button {
+  padding: 2px 0;
+  font-weight: 550;
+  min-height: 24px;
+  gap: 2px;
+}
+.monProcessList th[aria-sort]:not([aria-sort="none"]) button {
+  color: var(--accent);
+}
+.monSelected {
+  background: var(--row);
+}
+.monCommands {
+  gap: 6px;
+}
+.monCommands button,
+.monCopy {
+  padding: 4px 8px;
+  min-height: 26px;
+  font-size: 12px;
+  gap: 4px;
+}
+.monCopy {
+  padding: 2px;
+  font: 11px var(--mono);
+}
+.monContainers {
+  grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr));
+  align-items: start;
+}
+.monConfirm {
+  padding: 18px 20px;
+  gap: 10px;
+}
+.monConfirm code {
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--sunken);
+}
+.monDialog .sheetTitle {
+  font-size: 16px;
+  padding: 12px 20px;
+}
+@container (max-width: 759px) {
+  .monColumns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .monSystem {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 460px) {
+  .monColumns,
+  .monContainers {
+    --mon-space: 10px;
+  }
+  .monCard {
+    border-radius: 12px;
+    gap: 10px;
+    padding: 12px;
+  }
+  .monRates .monCard {
+    padding: 10px;
+  }
+  .monFacts:not(.monSystem) {
+    grid-template-columns: repeat(auto-fit, minmax(min(60px, 100%), 1fr));
+  }
+  .monRings {
+    width: 55px;
+  }
+  .monNumber {
+    font-size: 26px;
+  }
+  .monSpeed {
+    font-size: 16px;
+  }
+  .monChart {
+    height: 78px;
+  }
+  .monRates .monChart {
+    height: 65px;
+  }
+  .monRates .monAxis {
+    display: none;
+  }
+  .monProcessList {
+    padding: 2px 4px;
+  }
+  .monProcessList :is(th, td, code, button) {
+    padding: 3px;
+    font-size: 11px;
+  }
+  .monProcessList th:first-child,
+  .monProcessList td:first-child {
+    width: 32%;
+  }
+  .monProcessList th button {
+    padding-inline: 0;
+  }
+  .monStatus {
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .monSystem {
+    margin-bottom: 12px;
+  }
+}
+@container (max-width: 280px) {
+  .monRates,
+  .monDevice {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .monDevice span {
+    justify-content: start;
+  }
+}
+
+.monFacts.monCpuParts:has(> :nth-child(4)) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.monContainers .monFacts:not(.monSystem) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container (min-width: 892px) or ((min-width: 450px) and (max-width: 759px)) {
+  .monCores:has(> :nth-child(5)) {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+@container (max-width: 350px) {
+  .monContainers .monCommands {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 250px) {
+  .monCores,
+  .monFacts.monCpuParts:has(> :nth-child(4)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

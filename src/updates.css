@@ -1,0 +1,80 @@
+nav button.updateNotice:not(.icon) {
+  margin-bottom: 6px;
+  padding-block: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  flex: none;
+  font-weight: 600;
+}
+nav button.updateNotice:not(.icon):hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+nav button.updateNotice:not(.icon) svg {
+  color: var(--accent);
+  opacity: 1;
+}
+nav button.updateNotice small {
+  display: block;
+  margin-top: 2px;
+  opacity: 1;
+}
+.updateNotes,
+.updatePackage,
+.updateGuidance,
+.updateProgress,
+.updateChecksum,
+.updateError {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.updateNotes,
+.updatePackage,
+.updateChecksum code {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.updateNotes {
+  max-height: 160px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  line-height: 20px;
+  background: var(--sunken);
+  white-space: pre-wrap;
+}
+.updatePackage,
+.updateProgress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.updatePackage span,
+.updateProgress progress {
+  flex: 1 1 132px;
+  min-width: 0;
+}
+.updateChecksum {
+  color: var(--secondary);
+  font-size: 11px;
+}
+.updateChecksum code {
+  display: block;
+  font-size: 11px;
+  margin-top: 5px;
+  text-wrap: balance;
+}
+.updateChecksum summary {
+  width: fit-content;
+}
+.updateChecksum summary svg {
+  width: 12px;
+  height: 12px;
+}
+.updateChecksum[open] summary {
+  margin-bottom: 6px;
+}
+.updateError {
+  padding-block: 6px;
+  color: var(--danger);
+}

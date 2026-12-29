@@ -1,397 +1,790 @@
-//! MCP clients launch the desktop binary with --mcp. Stdio stays attached to
-//! that client, and only this instance can answer its approval prompts.
+//! The desktop is the only authority for MCP permissions and activity.
+//! Never trust a client-supplied name to identify an approved application.
+#[path = "agent_activity.rs"]
+mod activity;
+#[path = "agent_protocol.rs"]
+mod protocol;
+#[path = "agent_transport.rs"]
+mod transport;
+
+pub use activity::Step;
+pub(crate) use activity::{retain_recent, scrub_activity};
+pub use transport::{setup, stdio};
+
 use crate::{
-    ssh,
-    store::{Host, Vault},
+    agent_tools,
+    store::{Store, Vault},
     Reply,
 };
-use anyhow::{bail, ensure, Context, Result};
+use activity::{Log, Secrets};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    io::{self, BufRead, Write},
+    collections::VecDeque,
     sync::{
-        mpsc::{self, Sender},
-        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{watch, Semaphore};
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Step {
-    id: String,
-    time: u64,
-    client: String,
-    task: String,
-    hosts: Vec<String>,
-    tool: String,
-    detail: String,
-    outcome: String,
+fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
-#[derive(Serialize, Clone)]
-pub struct Request {
+
+pub(crate) fn readable(s: &str) -> bool {
+    !s.chars().any(|c| (c.is_control() && !matches!(c,'\n'|'\t'))
+        || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+}
+
+fn label(s: &str) -> bool {
+    readable(s) && !s.contains(['\n', '\t', '\u{2028}', '\u{2029}'])
+}
+
+pub(crate) fn scrub(vault: &Vault, text: String) -> String {
+    Secrets::new(vault, &Value::Null).clean(text)
+}
+
+pub(crate) fn safe_field(vault: &Vault, args: &Value, text: &str) -> bool {
+    !Secrets::new(vault, args).sensitive(text)
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RunResult {
+    pub host: String,
+    pub exit_code: Option<i32>,
+    pub tail: String,
+}
+
+#[derive(Clone, Default)]
+struct Origin {
+    source: String,
+    fingerprint: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct Request {
     id: String,
     client: String,
+    source: String,
+    remember: bool,
     task: String,
     tool: String,
+    summary: String,
     targets: Vec<String>,
     detail: String,
 }
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Grant {
+    id: String,
+    client: String,
+    source: String,
+    fingerprint: String,
+    #[serde(skip)]
+    expires: Option<(Instant, u64)>,
+}
+impl Grant {
+    fn active(&self) -> bool {
+        self.expires
+            .is_none_or(|(deadline, epoch)| Instant::now() < deadline && millis() < epoch)
+    }
+    fn matches(&self, request: &Request, source: &Origin) -> bool {
+        request.remember
+            && self.client == request.client
+            && self.source == source.source
+            && Some(&self.fingerprint) == source.fingerprint.as_ref()
+            && self.active()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Settings {
+    enabled: bool,
+    grants: Vec<Grant>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            grants: Vec::new(),
+        }
+    }
+}
+impl Settings {
+    fn start(db: &Store) -> Result<Self> {
+        let vault = db.snapshot()?;
+        let settings = Self::read(&vault)?;
+        // The exclusive host lock has been acquired and no listener has
+        // started yet. Only an earlier process could have left these steps.
+        if vault
+            .catalog
+            .activity
+            .iter()
+            .any(|step| step.outcome == "Pending")
+        {
+            db.update(|v| {
+                for step in &mut v.catalog.activity {
+                    if step.outcome == "Pending" {
+                        step.outcome = "Interrupted".into();
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(settings)
+    }
+    fn read(vault: &Vault) -> Result<Self> {
+        match vault.local.get("mcp") {
+            None => Ok(Self::default()),
+            Some(value) => Ok(serde_json::from_value(value.clone())?),
+        }
+    }
+    fn save(&self, db: &Store) -> Result<()> {
+        let mut persisted = self.clone();
+        // Session grants must not turn into permanent grants on restart.
+        persisted.grants.retain(|grant| grant.expires.is_none());
+        db.update(|vault| {
+            vault
+                .local
+                .insert("mcp".into(), serde_json::to_value(&persisted)?);
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn remember(&mut self, pending: &Pending, decision: Decision) -> Result<Permit> {
+        let request = &pending.request;
+        ensure!(request.remember, "This request requires one-time approval");
+        let fingerprint = pending
+            .origin
+            .fingerprint
+            .clone()
+            .context("Unverified client")?;
+        let expires = match decision {
+            Decision::Hour => Some((
+                Instant::now() + Duration::from_secs(3600),
+                millis() + 3_600_000,
+            )),
+            Decision::Always => None,
+            _ => anyhow::bail!("Invalid decision"),
+        };
+        // Reapproving an updated client replaces its old binary's grant.
+        self.grants.retain(|g| {
+            g.active() && (g.client != request.client || g.source != pending.origin.source)
+        });
+        let id = Uuid::new_v4().to_string();
+        self.grants.push(Grant {
+            id: id.clone(),
+            client: request.client.clone(),
+            source: pending.origin.source.clone(),
+            fingerprint,
+            expires,
+        });
+        Ok(Permit::Grant(id))
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Deny,
+    Once,
+    Hour,
+    Always,
+}
+
+struct Call {
+    id: String,
+    generation: u64,
+    input_closed: AtomicBool,
+    cancelled: AtomicBool,
+}
+impl Call {
+    fn new(generation: u64) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            generation,
+            input_closed: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    fn cancel(&self, app: &AppHandle) {
+        self.cancelled.store(true, Ordering::Release);
+        let agent = app.state::<Agent>();
+        let mut live = agent.lock();
+        if live.remove(&self.id) {
+            drop(live);
+            changed(app);
+        }
+    }
+}
+
+struct Pending {
+    request: Request,
+    origin: Origin,
+    answer: mpsc::Sender<Option<Permit>>,
+    deadline: Instant,
+    call: Arc<Call>,
+}
+impl Pending {
+    fn expired(&self) -> bool {
+        self.call.cancelled() || Instant::now() >= self.deadline
+    }
+}
+
 #[derive(Default)]
+struct Live {
+    generation: u64,
+    terminating: bool,
+    settings: Option<Settings>,
+    running: bool,
+    error: Option<&'static str>,
+    pending: VecDeque<Pending>,
+}
+impl Live {
+    fn enabled(&self) -> bool {
+        !self.terminating && self.settings.as_ref().is_some_and(|s| s.enabled)
+    }
+    fn accepts(&self, call: &Call) -> bool {
+        self.serving(call.generation) && !call.cancelled()
+    }
+    fn serving(&self, generation: u64) -> bool {
+        self.enabled() && self.running && self.generation == generation
+    }
+    fn stop(&mut self) {
+        self.running = false;
+        self.pending.clear();
+    }
+    fn remove(&mut self, id: &str) -> bool {
+        let count = self.pending.len();
+        self.pending.retain(|p| p.request.id != id);
+        count != self.pending.len()
+    }
+    // Closing stdin still allows replies to previously authorized calls.
+    // Withdraw unanswered prompts, including calls still preparing a plan.
+    fn close_input(&mut self, call: &Call) -> bool {
+        call.input_closed.store(true, Ordering::Release);
+        self.remove(&call.id)
+    }
+    fn status(&self) -> Value {
+        let grants: Vec<_> = self
+            .settings
+            .iter()
+            .flat_map(|s| &s.grants)
+            .filter(|grant| grant.active())
+            .map(|grant| {
+                json!({
+                    "id":grant.id,"client":grant.client,"source":grant.source,
+                    "expiresAt":grant.expires.map(|(_, epoch)| epoch)
+                })
+            })
+            .collect();
+        json!({
+            "enabled":self.enabled(), "running":self.running, "error":self.error,
+            "request":self.pending.iter().find(|p| !p.expired()).map(|p| &p.request),
+            "grants":grants, "executable":transport::executable()
+        })
+    }
+    fn decide(&mut self, db: &Store, id: &str, decision: Decision) -> Result<()> {
+        self.pending.retain(|p| !p.expired());
+        let pending = self
+            .pending
+            .front()
+            .filter(|p| p.request.id == id && self.accepts(&p.call))
+            .context("Request expired")?;
+        let permit = match decision {
+            Decision::Deny => None,
+            Decision::Once => Some(Permit::Once),
+            Decision::Hour | Decision::Always => {
+                let mut settings = self.settings.clone().context("MCP disabled")?;
+                let permit = settings.remember(pending, decision)?;
+                settings.save(db)?;
+                self.settings = Some(settings);
+                // The first call must also stop if this grant is revoked.
+                Some(permit)
+            }
+        };
+        let pending = self.pending.pop_front().context("Request expired")?;
+        let _ = pending.answer.send(permit);
+        Ok(())
+    }
+    fn set_enabled(&mut self, db: &Store, enabled: bool) -> Result<()> {
+        let mut settings = match &self.settings {
+            Some(s) => s.clone(),
+            None => Settings::read(&db.snapshot()?)?,
+        };
+        settings.enabled = enabled;
+        if !enabled {
+            settings.grants.retain(|g| g.expires.is_none());
+        }
+        settings.save(db)?;
+        self.settings = Some(settings);
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.stop();
+        Ok(())
+    }
+    fn revoke(&mut self, db: &Store, id: &str) -> Result<()> {
+        let mut settings = self.settings.clone().context("MCP unavailable")?;
+        settings.grants.retain(|g| g.id != id && g.active());
+        settings.save(db)?;
+        self.settings = Some(settings);
+        Ok(())
+    }
+}
+
 pub struct Agent {
-    pending: Mutex<Option<(Request, Sender<bool>)>>,
+    live: Mutex<Live>,
+    changed: watch::Sender<u64>,
+    workers: Arc<Semaphore>,
+}
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            live: Mutex::default(),
+            changed: watch::channel(0).0,
+            workers: Arc::new(Semaphore::new(32)),
+        }
+    }
+}
+impl Agent {
+    fn lock(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn changed(app: &AppHandle) {
+    let _ = app.emit("agent-changed", ());
+}
+fn catalog_changed(app: &AppHandle) {
+    let _ = app.emit("catalog-changed", ());
+}
+
+pub fn shutdown(app: &AppHandle) {
+    let state = app.state::<Agent>();
+    let mut live = state.lock();
+    live.terminating = true;
+    live.stop();
+    live.generation = live.generation.wrapping_add(1);
+    state.changed.send_replace(live.generation);
 }
 
 #[tauri::command]
 pub fn agent_status(app: AppHandle) -> Value {
-    let state = app.state::<Agent>();
-    let pending = state.pending.lock().unwrap();
-    json!({"enabled":std::env::args_os().any(|v|v=="--mcp"),"executable":std::env::current_exe().ok(),"request":pending.as_ref().map(|(p,_)|p)})
+    app.state::<Agent>().lock().status()
 }
+
 #[tauri::command]
-pub fn decide(app: AppHandle, id: String, allow: bool) -> Reply<()> {
-    let state = app.state::<Agent>();
-    let mut pending = state.pending.lock().unwrap();
-    if pending.as_ref().is_some_and(|(p, _)| p.id == id) {
-        let (_, tx) = pending.take().unwrap();
-        let _ = tx.send(allow);
-        Ok(())
-    } else {
-        Err("Request expired".into())
-    }
-}
-fn approve(app: &AppHandle, request: Request) -> bool {
-    let state = app.state::<Agent>();
-    let (tx, rx) = mpsc::channel();
-    *state.pending.lock().unwrap() = Some((request, tx));
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
-    let accepted = rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false);
-    state.pending.lock().unwrap().take();
-    accepted
-}
-fn tools() -> Value {
-    let strings = json!({"type":"array","items":{"type":"string"},"minItems":1});
-    let targets = json!({"type":"object","properties":{"hosts":strings},"required":["hosts"]});
-    let mut list = vec![];
-    for (name, description, props, required) in [
-        (
-            "list_hosts",
-            "List servers without credentials.",
-            json!({}),
-            vec![],
-        ),
-        (
-            "get_metrics",
-            "Read live server metrics by ID.",
-            json!({"hosts":strings}),
-            vec!["hosts"],
-        ),
-        (
-            "list_snippets",
-            "List saved snippet names and IDs.",
-            json!({}),
-            vec![],
-        ),
-        (
-            "run_command",
-            "Execute a command after approval.",
-            json!({"targets":targets,"command":{"type":"string"}}),
-            vec!["targets", "command"],
-        ),
-        (
-            "run_snippet",
-            "Run a snippet by ID after approval.",
-            json!({"targets":targets,"snippet":{"type":"string"}}),
-            vec!["targets", "snippet"],
-        ),
-        (
-            "get_activity",
-            "Read recent agent activity for a server ID.",
-            json!({"host":{"type":"string"}}),
-            vec!["host"],
-        ),
-    ] {
-        let mut schema = props;
-        schema["task"] =
-            json!({"type":"string","description":"Goal used to group these actions in Activity."});
-        list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":schema,"required":required}}));
-    }
-    json!({"tools":list})
-}
-
-fn selected<'a>(vault: &'a Vault, tool: &str, args: &Value) -> Result<Vec<&'a Host>> {
-    let raw = match tool {
-        "list_hosts" => return Ok(vault.catalog.hosts.iter().collect()),
-        "list_snippets" => return Ok(vec![]),
-        "get_activity" => {
-            return Ok(vec![
-                vault.host(args["host"].as_str().context("Missing host")?)?
-            ])
-        }
-        "get_metrics" => &args["hosts"],
-        "run_command" | "run_snippet" => &args["targets"]["hosts"],
-        _ => bail!("Unknown tool"),
-    };
-    let ids = raw.as_array().context("Specify host IDs")?;
-    ensure!(
-        !ids.is_empty() && ids.len() <= 32,
-        "Choose between 1 and 32 servers"
-    );
-    let mut hosts: Vec<&Host> = Vec::new();
-    for id in ids {
-        let host = vault.host(id.as_str().context("Invalid ID")?)?;
-        ensure!(!hosts.iter().any(|h| h.id == host.id), "Duplicate host");
-        hosts.push(host)
-    }
-    Ok(hosts)
-}
-
-fn scrub(vault: &Vault, mut text: String) -> String {
-    if text.contains("PRIVATE KEY-----") {
-        return "[redacted]".into();
-    }
-    for credential in vault.credentials.values() {
-        for secret in [&credential.value, &credential.passphrase] {
-            if !secret.is_empty() && text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), "[redacted]")
-            }
-        }
-    }
-    text
-}
-fn metadata(vault: &Vault, hosts: &[&Host], tool: &str) -> Value {
-    let clean = |field: &str| scrub(vault, field.into());
-    match tool {
-        "list_hosts" => Value::Array(
-            hosts
-                .iter()
-                .map(|h| {
-                    json!({
-                        "id": h.id, "name": clean(&h.name), "address": clean(&h.address),
-                        "username": clean(&h.username), "port": h.port, "group": clean(&h.group),
-                        "tags": clean(&h.tags)
-                    })
-                })
-                .collect(),
-        ),
-        "list_snippets" => Value::Array(
-            vault
-                .catalog
-                .snippets
-                .iter()
-                .map(|s| json!({"id": s.id, "name": clean(&s.name), "group": clean(&s.group)}))
-                .collect(),
-        ),
-        _ => json!(vault
-            .catalog
-            .activity
-            .iter()
-            .rev()
-            .filter(|s| s.hosts.contains(&hosts[0].id))
-            .take(50)
-            .collect::<Vec<_>>()),
-    }
-}
-
-// Keep the command visible in approval prompts exactly as it will run.
-fn readable(s: &str) -> bool {
-    !s.chars().any(|c| (c.is_control() && !matches!(c,'\n'|'\t'))
-        || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-}
-
-fn execute(app: &AppHandle, client: &str, tool: &str, args: &Value) -> Result<Value> {
-    let db = crate::store(app)?;
-    let vault = db.snapshot()?;
-    let hosts = selected(&vault, tool, args)?;
-    let command = match tool {
-        "run_snippet" => Some(
-            vault
-                .catalog
-                .snippets
-                .iter()
-                .find(|s| Some(s.id.as_str()) == args["snippet"].as_str())
-                .context("Snippet not found")?
-                .code
-                .as_str(),
-        ),
-        "run_command" => Some(args["command"].as_str().context("Missing command")?),
-        _ => None,
-    };
-    if let Some(cmd) = command {
-        ensure!(
-            !cmd.trim().is_empty() && cmd.len() <= 16384 && readable(cmd),
-            "Invalid command"
-        );
-    }
-    let task = args["task"]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or(tool)
-        .chars()
-        .take(256)
-        .collect::<String>();
-    ensure!(
-        readable(&task) && readable(client),
-        "Invalid task or client name"
-    );
-    let detail = command.unwrap_or(tool).to_string();
-    let prompt = Request {
-        id: Uuid::new_v4().to_string(),
-        client: client.into(),
-        task: task.clone(),
-        tool: tool.into(),
-        targets: hosts
-            .iter()
-            .map(|h| format!("{} · {}@{}:{}", h.name, h.username, h.address, h.port))
-            .collect(),
-        detail: detail.clone(),
-    };
-    let mut step = Step {
-        id: prompt.id.clone(),
-        time: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
-        client: scrub(&vault, client.into()),
-        task: scrub(&vault, task),
-        tool: tool.into(),
-        hosts: hosts.iter().map(|h| h.id.clone()).collect(),
-        detail: scrub(&vault, detail),
-        outcome: "Pending".into(),
-    };
-    db.update(|v| {
-        if v.catalog.activity.len() >= 1000 {
-            v.catalog.activity.remove(0);
-        }
-        v.catalog.activity.push(step.clone());
-        Ok(())
-    })?;
-    let allowed = approve(app, prompt);
-    let result = (|| -> Result<Value> {
-        ensure!(allowed, "Declined");
-        if command.is_none() && tool != "get_metrics" {
-            return Ok(metadata(&vault, &hosts, tool));
-        }
-        let mut results = vec![];
-        for host in &hosts {
-            let login = vault.login(&host.id)?;
-            let response = login
-                .connect()
-                .and_then(|s| ssh::exec(&s, command.unwrap_or(ssh::METRICS)));
-            let ok = response.is_ok();
-            let text = response.unwrap_or_else(|e| e.to_string());
-            let output = scrub(&vault, text).chars().take(65536).collect::<String>();
-            results.push(json!({"host":host.id,"ok":ok,"output":output}));
-        }
-        Ok(Value::Array(results))
-    })();
-    step.outcome = if !allowed {
-        "Declined".into()
-    } else if command.is_some() || tool == "get_metrics" {
+pub async fn decide(app: AppHandle, id: String, decision: Decision) -> Reply<()> {
+    crate::blocking(move || {
+        let result = app
+            .state::<Agent>()
+            .lock()
+            .decide(crate::store(&app)?, &id, decision);
+        changed(&app);
         result
-            .as_ref()
-            .map(|v| v.to_string().chars().take(2048).collect())
-            .unwrap_or_else(|_| "Failed".into())
-    } else {
-        "Allowed".into()
-    };
-    db.update(|v| {
-        if let Some(item) = v
-            .catalog
-            .activity
-            .iter_mut()
-            .rev()
-            .find(|s| s.id == step.id)
-        {
-            *item = step;
-        }
-        Ok(())
-    })?;
-    result
+    })
+    .await
 }
 
-fn dispatch(app: &AppHandle, client: &mut String, msg: &Value) -> Value {
-    let id = &msg["id"];
-    let result = match msg["method"].as_str().unwrap_or_default() {
-        "initialize" => {
-            *client = msg["params"]["clientInfo"]["name"]
-                .as_str()
-                .unwrap_or("MCP")
-                .chars()
-                .take(128)
-                .collect();
-            json!({"protocolVersion":"2025-06-18","serverInfo":{"name":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
-        }
-        "ping" => json!({}),
-        "tools/list" => tools(),
-        "tools/call" => {
-            let params = &msg["params"];
-            let response = execute(
-                app,
-                client,
-                params["name"].as_str().unwrap_or_default(),
-                &params["arguments"],
-            );
-            let failed = response.is_err();
-            let text = match response {
-                Ok(v) => v.to_string(),
-                Err(e) => e.to_string(),
-            };
-            json!({"isError":failed,"content":[{"type":"text","text":text}]})
-        }
-        _ => {
-            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
-        }
-    };
-    json!({"jsonrpc":"2.0","id":id,"result":result})
+#[tauri::command]
+pub async fn agent_set_enabled(app: AppHandle, enabled: bool) -> Reply<()> {
+    crate::blocking(move || {
+        let state = app.state::<Agent>();
+        let mut live = state.lock();
+        live.set_enabled(crate::store(&app)?, enabled)?;
+        state.changed.send_replace(live.generation);
+        drop(live);
+        changed(&app);
+        Ok(())
+    })
+    .await
 }
-pub fn serve(app: AppHandle) {
-    let mut client = "MCP".to_string();
-    for line in io::stdin().lock().lines().map_while(|line| line.ok()) {
-        if line.len() > 1024 * 1024 {
-            break;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if !msg.is_object() || msg.get("id").is_none() {
-            continue;
-        }
-        let response = dispatch(&app, &mut client, &msg);
-        if writeln!(io::stdout().lock(), "{response}").is_err() {
-            break;
-        }
+
+#[tauri::command]
+pub async fn agent_revoke(app: AppHandle, id: String) -> Reply<()> {
+    crate::blocking(move || {
+        app.state::<Agent>()
+            .lock()
+            .revoke(crate::store(&app)?, &id)?;
+        changed(&app);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_clear_activity(app: AppHandle) -> Reply<()> {
+    crate::blocking(move || {
+        crate::store(&app)?.update(|vault| {
+            vault.catalog.activity.clear();
+            vault
+                .local
+                .insert("activityClearedAt".into(), json!(millis()));
+            Ok(())
+        })?;
+        catalog_changed(&app);
+        Ok(())
+    })
+    .await
+}
+
+enum Permit {
+    Once,
+    Grant(String),
+}
+impl Permit {
+    fn valid(&self, live: &Live, call: &Call) -> bool {
+        live.accepts(call)
+            && match self {
+                Self::Once => true,
+                Self::Grant(id) => live
+                    .settings
+                    .iter()
+                    .flat_map(|s| &s.grants)
+                    .any(|g| g.id == *id && g.active()),
+            }
     }
-    app.exit(0);
+}
+
+fn approve(app: &AppHandle, call: &Arc<Call>, origin: &Origin, request: Request) -> Option<Permit> {
+    let state = app.state::<Agent>();
+    let (answer, receive) = mpsc::channel();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let first = {
+        let mut live = state.lock();
+        if !live.accepts(call) {
+            return None;
+        }
+        if let Some(grant) = live
+            .settings
+            .iter()
+            .flat_map(|s| &s.grants)
+            .find(|g| g.matches(&request, origin))
+        {
+            return Some(Permit::Grant(grant.id.clone()));
+        }
+        if call.input_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let first = live.pending.is_empty();
+        live.pending.push_back(Pending {
+            request,
+            answer,
+            deadline,
+            origin: origin.clone(),
+            call: call.clone(),
+        });
+        first
+    };
+    changed(app);
+    // The first prompt can still be pending when the user hides the window
+    // in the tray. Show the queue again without interrupting a visible review.
+    if first
+        || app.get_webview_window("main").is_some_and(|window| {
+            !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
+        })
+    {
+        crate::desktop::show(app);
+    }
+    let permit = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(None);
+    if state.lock().remove(&call.id) {
+        changed(app);
+    }
+    permit
+}
+
+fn execute(
+    app: &AppHandle,
+    call: Arc<Call>,
+    client: &str,
+    origin: &Origin,
+    tool: &str,
+    args: &Value,
+) -> Result<Value> {
+    let state = app.state::<Agent>();
+    ensure!(state.lock().accepts(&call), "MCP unavailable");
+    let db = crate::store(app).map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
+    let vault = db
+        .snapshot()
+        .map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
+    let secrets = Secrets::new(&vault, args);
+    let task = match args.get("task") {
+        Some(task) => task.as_str().context("Invalid task")?.trim(),
+        None => "",
+    };
+    ensure!(task.chars().count() <= 256 && label(task), "Invalid task");
+    let plan = agent_tools::prepare(&vault, tool, args).map_err(|e| secrets.error(e))?;
+    ensure!(
+        readable(&plan.detail) && label(&plan.summary) && plan.targets.iter().all(|s| label(s)),
+        "Invalid request"
+    );
+    let client_name = secrets.log(client);
+    let source = secrets.clean(origin.source.clone());
+    let request = Request {
+        id: call.id.clone(),
+        remember: !plan.require_once
+            && origin.fingerprint.is_some()
+            && source == origin.source
+            && client_name == client,
+        client: client_name,
+        source,
+        task: secrets.log(task),
+        tool: tool.to_owned(),
+        summary: secrets.log(&plan.summary),
+        targets: plan
+            .targets
+            .iter()
+            .map(|s| secrets.clean(s.clone()))
+            .collect(),
+        detail: secrets.clean(plan.detail.clone()),
+    };
+    // An action with obscured text cannot be reviewed reliably.
+    ensure!(
+        request.detail == plan.detail
+            && request.summary == plan.summary
+            && request.targets == plan.targets,
+        "Cannot display this request safely"
+    );
+    let log = Log::start(db, &request, &plan, &secrets).context("Could not record activity")?;
+    catalog_changed(app);
+    let permit = approve(app, &call, origin, request);
+    let active = || {
+        permit
+            .as_ref()
+            .is_some_and(|p| p.valid(&state.lock(), &call))
+    };
+    let approved = active();
+    let result = if approved {
+        plan.execute(app, &vault, &call.id, &active)
+            .map(|mut result| {
+                secrets.filter(&mut result);
+                result
+            })
+            .map_err(|e| secrets.error(e))
+    } else {
+        Err(anyhow::anyhow!("Declined or expired"))
+    };
+    log.finish(db, &result, approved, &secrets, args)
+        .context("Could not update activity")?;
+    catalog_changed(app);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn requires_explicit_targets_and_masks_credentials() {
-        let mut vault = Vault::default();
-        let value = Uuid::new_v4().to_string();
-        assert!(!readable("ls\u{202e}"));
-        assert!(readable("echo ok\npwd"));
-        vault.credentials.insert(
-            "test".into(),
-            crate::store::Credential {
-                value: value.clone(),
-                passphrase: String::new(),
-            },
-        );
-        assert!(selected(&vault, "run_command", &json!({"targets":{"all":true}})).is_err());
-        assert!(!scrub(&vault, value.clone()).contains(&value));
-        let host = Host {
-            name: value.clone(),
-            ..Host::default()
+
+    fn running() -> Live {
+        Live {
+            settings: Some(Settings::default()),
+            running: true,
+            ..Live::default()
+        }
+    }
+
+    fn pending(id: &str) -> (Pending, mpsc::Receiver<Option<Permit>>) {
+        let (answer, receiver) = mpsc::channel();
+        let origin = Origin {
+            source: "/apps/client".into(),
+            fingerprint: Some("test-image".into()),
         };
-        assert!(!metadata(&vault, &[&host], "list_hosts")
-            .to_string()
-            .contains(&value));
+        let request = Request {
+            id: id.into(),
+            client: "editor".into(),
+            source: origin.source.clone(),
+            remember: true,
+            task: String::new(),
+            tool: "list_hosts".into(),
+            summary: "List".into(),
+            targets: Vec::new(),
+            detail: String::new(),
+        };
+        let mut call = Call::new(0);
+        call.id = id.into();
+        let pending = Pending {
+            request,
+            origin,
+            answer,
+            deadline: Instant::now() + Duration::from_secs(120),
+            call: Arc::new(call),
+        };
+        (pending, receiver)
+    }
+
+    #[test]
+    fn same_client_name_does_not_identify_the_calling_program() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, rx) = pending("first");
+        let mut request = entry.request.clone();
+        let caller = entry.origin.clone();
+        live.pending.push_back(entry);
+        live.decide(&db, "first", Decision::Always)?;
+        assert!(matches!(rx.recv()?, Some(Permit::Grant(_))));
+        let restored = Settings::read(&db.snapshot()?)?;
+        let grant = &restored.grants[0];
+        assert!(grant.matches(&request, &caller));
+        assert!(!grant.matches(&request, &Origin::default()));
+        assert!(!grant.matches(
+            &request,
+            &Origin {
+                source: "/other/path".into(),
+                ..caller.clone()
+            }
+        ));
+        assert!(!grant.matches(
+            &request,
+            &Origin {
+                fingerprint: Some("other-image".into()),
+                ..caller.clone()
+            }
+        ));
+        request.remember = false;
+        assert!(!grant.matches(&request, &caller));
+        assert!(!live.status().to_string().contains("test-image"));
+        live.revoke(&db, &grant.id)?;
+        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn approval_queue_preserves_unrelated_calls_and_rejects_expired_entries() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (first, rx1) = pending("first");
+        let (mut second, rx2) = pending("second");
+        second.request.remember = false;
+        live.pending.extend([first, second]);
+        assert!(live.decide(&db, "second", Decision::Once).is_err());
+        live.decide(&db, "first", Decision::Deny)?;
+        assert!(rx1.recv()?.is_none());
+        assert!(live.decide(&db, "second", Decision::Always).is_err());
+        live.decide(&db, "second", Decision::Once)?;
+        assert!(matches!(rx2.recv()?, Some(Permit::Once)));
+        assert!(live.settings.as_ref().unwrap().grants.is_empty());
+        let (mut timed_out, rx3) = pending("expired");
+        timed_out.deadline = Instant::now();
+        live.pending.push_back(timed_out);
+        assert!(live.decide(&db, "expired", Decision::Hour).is_err());
+        assert!(rx3.recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hourly_permissions_expire_and_never_survive_restart() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, rx) = pending("temp");
+        live.pending.push_back(entry);
+        live.decide(&db, "temp", Decision::Hour)?;
+        let permit = rx.recv()?.context("Missing hourly permit")?;
+        let call = Call::new(live.generation);
+        assert!(permit.valid(&live, &call));
+        let status = live.status();
+        assert!(status["grants"][0]["expiresAt"].as_u64().unwrap() > millis() + 3_500_000);
+        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        live.settings.as_mut().unwrap().grants[0].expires = Some((Instant::now(), u64::MAX));
+        assert_eq!(live.status()["grants"], json!([]));
+        assert!(!permit.valid(&live, &call));
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_service_cancels_prompts_and_rejects_previous_connections() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, rx) = pending("old");
+        let call = entry.call.clone();
+        live.pending.push_back(entry);
+        assert!(live.accepts(&call));
+        live.set_enabled(&db, false)?;
+        assert!(!Settings::read(&db.snapshot()?)?.enabled);
+        assert!(!live.accepts(&call));
+        assert!(rx.recv().is_err());
+        assert!(live.decide(&db, "old", Decision::Always).is_err());
+        live.set_enabled(&db, true)?;
+        live.running = true;
+        assert!(!live.accepts(&call));
+        assert!(live.accepts(&Call::new(live.generation)));
+        Ok(())
+    }
+
+    #[test]
+    fn revoking_one_grant_stops_its_queued_work_only() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let mut permits = Vec::new();
+        for id in ["first", "second"] {
+            let (mut entry, rx) = pending(id);
+            entry.origin.source = format!("/apps/{id}");
+            entry.request.source.clone_from(&entry.origin.source);
+            live.pending.push_back(entry);
+            live.decide(&db, id, Decision::Always)?;
+            permits.push(rx.recv()?.context("Missing permission")?);
+        }
+        let call = Call::new(live.generation);
+        let grants = Settings::read(&db.snapshot()?)?.grants;
+        let first = &permits[0];
+        let second = &permits[1];
+        assert!(first.valid(&live, &call) && second.valid(&live, &call));
+        live.revoke(&db, &grants[0].id)?;
+        assert!(!first.valid(&live, &call) && second.valid(&live, &call));
+        assert_eq!(Settings::read(&db.snapshot()?)?.grants.len(), 1);
+        call.cancelled.store(true, Ordering::Release);
+        assert!(!second.valid(&live, &call));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_one_client_withdraws_its_unanswered_request() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (first, rx1) = pending("first");
+        let (second, rx2) = pending("second");
+        let first_call = first.call.clone();
+        let second_call = second.call.clone();
+        live.pending.extend([first, second]);
+        assert!(live.close_input(&first_call));
+        assert!(rx1.recv().is_err());
+        assert!(live.decide(&db, "first", Decision::Always).is_err());
+        assert!(live.settings.as_ref().unwrap().grants.is_empty());
+        live.decide(&db, "second", Decision::Once)?;
+        assert!(!live.close_input(&second_call));
+        let permit = rx2.recv()?.context("Missing one-time permit")?;
+        assert!(permit.valid(&live, &second_call));
+        Ok(())
+    }
+
+    #[test]
+    fn restart_does_not_leave_unanswerable_pending_history() -> Result<()> {
+        let db = Store::memory_store()?;
+        db.update(|v| {
+            for outcome in ["Pending", "Allowed"] {
+                v.catalog.activity.push(Step {
+                    outcome: outcome.into(),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })?;
+        Settings::start(&db)?;
+        let steps = db.snapshot()?.catalog.activity;
+        assert_eq!(steps[0].outcome, "Interrupted");
+        assert_eq!(steps[1].outcome, "Allowed");
+        Ok(())
     }
 }

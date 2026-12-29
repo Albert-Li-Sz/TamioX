@@ -1,0 +1,459 @@
+.termHeading.settingsHeading h1 {
+  flex: 1 1 max-content;
+}
+
+.termSettingsGroup .settingsCard {
+  container: terminal-controls / inline-size;
+}
+
+.termSetting.settingsRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 22px auto;
+  column-gap: 6px;
+}
+
+.termSetting .settingsCopy {
+  min-width: 0;
+}
+
+.termSetting > .settingsActions {
+  grid-column: 3;
+  gap: 6px;
+  max-width: min(210px, 100%);
+  min-width: 0;
+}
+
+.termSetting > .settingsActions:has(input[type="checkbox"].settingsSwitch) {
+  min-width: 44px;
+}
+
+@container terminal-controls (min-width: 460px) {
+  .termSetting > .settingsActions:has(.termHex) {
+    max-width: min(300px, 100%);
+  }
+}
+
+.termSetting .termReset {
+  grid-column: 2;
+  width: 22px;
+}
+
+.termSetting button.icon svg,
+.termShortcutRow button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.termSetting.termWide {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.termSetting.termWide > .settingsActions {
+  grid-column: 1/-1;
+  width: 100%;
+  max-width: 100%;
+}
+
+.termSetting input:not([type="checkbox"]),
+.termSetting select,
+.termSetting textarea,
+.termShortcutBody select,
+.termShortcutBody input {
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.termSetting input[aria-invalid="true"],
+.termSetting textarea[aria-invalid="true"],
+.termShortcutBody input[aria-invalid="true"] {
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
+
+.termValue {
+  width: 178px;
+}
+
+.termValue input,
+.termValue-ranges,
+.termValue-ranges textarea {
+  width: 100%;
+}
+
+.termSetting input[type="range"] {
+  width: 110px;
+  background: transparent;
+  padding: 0;
+  box-shadow: none;
+}
+
+.termSetting input:disabled {
+  opacity: 0.52;
+}
+
+.termNumber,
+.termValue-offset {
+  width: 76px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.termPair {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.termSynthesis,
+.termPaletteControls,
+.termCheckbox,
+.termRecord {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.termSynthesis {
+  justify-content: flex-end;
+  gap: 6px 10px;
+}
+
+.termCheckbox {
+  gap: 4px;
+  font-size: 12px;
+}
+
+.termCheckbox input {
+  margin: 0;
+}
+
+.termHex {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.termSetting .termHex input[type="color"] {
+  flex: none;
+  width: 29px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.termHex input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.termHex input::-webkit-color-swatch {
+  border: 0;
+}
+.termHexInput {
+  width: 84px;
+  font-family: var(--mono);
+}
+
+.termPalette,
+.termShortcuts,
+.termTheme {
+  width: 100%;
+}
+
+.termPaletteControls {
+  justify-content: space-between;
+  padding: 4px 0 12px;
+}
+
+.termSlot,
+.termThemePages {
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.termPaletteGrid {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+  padding: 0 2px 5px;
+}
+
+.termPaletteGrid button {
+  position: relative;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px #8080804d;
+}
+
+.termPaletteGrid button[aria-pressed="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.termPaletteGrid button:hover {
+  filter: brightness(1.15);
+}
+
+.termChangedColor::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  border-radius: 50%;
+  width: 4px;
+  height: 4px;
+  background: white;
+  box-shadow: 0 0 2px black;
+}
+
+.termTheme,
+.termThemeList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.termThemePicker {
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--sunken);
+  padding: 3px;
+}
+
+.termThemeTrigger,
+.termSwatches button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 12px;
+  gap: 8px;
+  text-align: left;
+}
+
+.termThemeTrigger > span:first-child {
+  margin-right: auto;
+  color: var(--secondary);
+}
+
+.termThemeTrigger > strong {
+  font-weight: 500;
+}
+
+.termThemeTrigger > svg,
+.termSwatches svg,
+.termThemeSearch svg {
+  color: var(--secondary);
+  width: 13px;
+  height: 13px;
+}
+
+.termThemeTrigger[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+.termThemeList {
+  padding: 6px;
+}
+
+.termThemeSearch {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding-inline: 8px;
+  border-radius: 7px;
+  background: var(--surface);
+}
+
+.termThemeSearch:focus-within {
+  outline: 2px solid var(--accent);
+}
+
+.termSetting .termThemeSearch input[type="search"] {
+  flex: 1;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  padding: 0;
+}
+
+.termSwatch {
+  flex: none;
+  display: flex;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px #8080804d;
+}
+
+.termSwatch > span {
+  border-radius: 2px;
+  width: 6px;
+  height: 12px;
+}
+
+.termSwatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 3px;
+}
+
+.termSwatches button[aria-pressed="true"] {
+  background: var(--row);
+}
+.termSwatches button svg {
+  margin-left: auto;
+  color: var(--accent);
+}
+.termThemePages {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.termShortcutRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+
+.termShortcutRow + .termShortcutRow {
+  border-top: 1px solid var(--line);
+}
+
+.termShortcutKey kbd {
+  font: 12px/1.45 var(--mono);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.termShortcutKey svg {
+  color: var(--secondary);
+}
+.termShortcutDialog {
+  width: min(420px, calc(100vw - 32px));
+}
+
+.termShortcutBody,
+.termResetText {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+}
+
+.termShortcutBody label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.termShortcutBody .termCheckbox {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.termShortcutText {
+  width: min(540px, calc(100vw - 32px));
+}
+
+.termShortcutText textarea {
+  font-family: var(--mono);
+  line-height: 1.55;
+  width: 100%;
+  margin-top: 5px;
+  resize: vertical;
+}
+
+.termShortcutText small {
+  line-height: 1.5;
+}
+
+.termRecord .border {
+  flex: 1;
+  min-height: 42px;
+}
+
+.termRecord button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.termSettingsGroup [role="alert"] {
+  color: var(--danger);
+}
+.termResetText strong {
+  font-size: 16px;
+}
+.termResetText p {
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+.termPreview {
+  height: 100%;
+  width: 100%;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .termPreview[data-blink="true"] .xterm-rows:not(.xterm-focus) .xterm-cursor {
+    animation: term-preview-caret 1s step-end infinite;
+  }
+}
+
+@keyframes term-preview-caret {
+  50% {
+    visibility: hidden;
+  }
+}
+
+@container terminal-controls (max-width:350px) {
+  .termSetting:has(.termPair, .termHex, .termValue, .termSynthesis, input[type="range"]) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .termSetting:has(.termPair, .termHex, .termValue, .termSynthesis, input[type="range"]) > .settingsActions {
+    grid-column: 1/-1;
+    width: 100%;
+    max-width: 100%;
+  }
+  .termSetting input[type="range"] {
+    flex: 1;
+  }
+  .termValue:not(.termValue-offset) {
+    width: 100%;
+  }
+  .termPair {
+    flex: 1;
+  }
+  .termPair input {
+    width: 100%;
+  }
+  .termPaletteGrid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+
+@container terminal-controls (max-width:260px) {
+  .termSetting:not(:has(.settingsSwitch)) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .termSetting:not(:has(.settingsSwitch)) > .settingsActions {
+    grid-column: 1/-1;
+    width: 100%;
+    max-width: 100%;
+  }
+  .termThemeTrigger {
+    flex-wrap: wrap;
+  }
+}

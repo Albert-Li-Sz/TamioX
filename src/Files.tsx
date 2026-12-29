@@ -1,365 +1,556 @@
-import { useEffect, useRef, useState } from "react"
 import {
-  ArrowUp,
-  ArrowLeft,
-  ArrowRight,
-  RefreshCw,
-  FolderPlus,
-  Folder,
-  File,
-  Trash2,
-  Pencil,
-  Eye,
-  EyeOff,
-  X,
-  RotateCw,
-} from "lucide-react"
-import { call, stream, stop, t } from "./api"
-import { bytes, type Host } from "./model"
-import { Modal } from "./Editor"
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react"
+import { AlertTriangle, Copy, Folder, LoaderCircle, Move, X } from "lucide-react"
+import { call, choosePath, choosePaths, t } from "./api"
+import { endpoint, type Host } from "./model"
+import { Modal } from "./EditorFrame"
+import { clipboardFiles, createExportFolder, listenFileDrop } from "./fileNative"
+import { FilePane, type PaneView, type FilesProps, type TransferIntent } from "./FilePane"
+import {
+  fileError,
+  folderTitle,
+  rejectedSessions,
+  revokeSession,
+  type Rejected,
+  TransferBar,
+  transfers,
+} from "./FileTransfers"
+import { activeTransfer } from "./fileQueue"
+import {
+  child,
+  fileTargets,
+  listedFolder,
+  serverChanged,
+  sessionRejected,
+  validLocation,
+  validTransfer,
+  planTransfers,
+  sameFolder,
+  transferRequests,
+  type Collision,
+  type FileLocation,
+  type FileSource,
+  type Listing,
+} from "./fileOperations"
+import "./files.css"
 
-type Location = { host: string | null; path: string }
-type Entry = { name: string; dir: boolean; link: boolean; size: number; modified: number }
-type Listing = { path: string; parent: string | null; entries: Entry[] }
-type Task = {
-  id: string
-  from: Location
-  to: Location
-  name: string
-  size: number
-  sent: number
-  end?: string
-  start?: number
+export { hasActiveTransfers, cancelTransfers, stopTransfersForQuit } from "./FileTransfers"
+
+// The global queue may still hold retry history after the last tab closes.
+export function reconcileFileTransfers(hosts: Host[], known: Record<string, string>) {
+  if (!transfers.snapshot().length) return
+  const targets = fileTargets(hosts, known, endpoint)
+  transfers.invalidate((job) => !validTransfer(job, targets))
 }
-type Props = {
-  drag: (e: Entry | null) => void
-  drop: () => void
-  index: number
-  hosts: Host[]
-  initial: string | null
-  enable: (host: Host, act: () => void) => void
-  location: (l: Location | null) => void
-  refresh: number
-  send: (e: Entry) => void
-  canSend: boolean
+
+type Prompt = ReturnType<typeof planTransfers> & {
+  target: FileLocation
+  move: boolean
+  retry?: string
+  exported?: boolean
 }
-function Pane({ index, hosts, initial, enable, location, refresh, send, canSend, drag, drop }: Props) {
-  const [host, setHost] = useState(initial),
-    [listing, setListing] = useState<Listing>()
-  const [path, setPath] = useState(""),
-    [show, setShow] = useState(false),
-    [error, setError] = useState(""),
-    [busy, setBusy] = useState(false)
-  const [selected, setSelected] = useState<Entry>(),
-    [action, setAction] = useState(""),
-    [name, setName] = useState("")
-  const seq = useRef(0)
-  async function browse(dir: string, which = host, op = "") {
-    const n = ++seq.current
-    setBusy(true)
-    setError("")
-    location(null)
-    setSelected(undefined)
-    if (which !== host) {
-      setListing(undefined)
-      setHost(which)
-    }
-    try {
-      const data = await call<Listing>("browse", {
-        location: { host: which, path: dir },
-        action: op || null,
-        name: op === "mkdir" ? name : selected?.name,
-        newName: name,
-      })
-      if (seq.current !== n) return
-      setListing(data)
-      setPath(data.path)
-      location({ host: which, path: data.path })
-    } catch (e) {
-      if (seq.current === n) {
-        setError(String(e))
-        if (which === host && listing) {
-          setPath(listing.path)
-          location({ host, path: listing.path })
-        }
-      }
-    } finally {
-      if (seq.current === n) setBusy(false)
-    }
-  }
-  useEffect(() => {
-    if (!action && !busy) void browse(listing?.path ?? "")
-  }, [refresh])
-  const choose = (id: string) => {
-    const target = hosts.find((s) => s.id === id)
-    if (target) enable(target, () => void browse("", id))
-    else void browse("", null)
-  }
-  const start = (op: string) => {
-    setName(op === "mkdir" ? "" : (selected?.name ?? ""))
-    setAction(op)
-  }
-  const actLabel = action === "mkdir" ? "New Folder" : action === "rename" ? "Rename" : "Delete"
-  const child = (entry: Entry) => {
-    const base = listing!.path,
-      sep = !host && base.includes("\\") ? "\\" : "/"
-    return base + (base.endsWith(sep) ? "" : sep) + entry.name
-  }
+
+function TransferPrompt({
+  prompt,
+  title,
+  submit,
+  close,
+}: {
+  prompt: Prompt
+  title: string
+  submit: (choices: Collision[]) => void
+  close: () => void
+}) {
+  const { plan, conflicts, move, target, replace, merge } = prompt
+  const [individual, setIndividual] = useState(false)
+  const [choices, setChoices] = useState<Collision[]>(() =>
+    plan.map((row) => (row.conflict ? "keepBoth" : "fail")),
+  )
+  const settle = (choice: Collision) => submit(plan.map(() => choice))
+  const verb = move ? "Move" : target.host === null ? "Copy" : "Upload"
   return (
-    <div
-      className="pane card"
-      onDragOver={(e) => {
-        if (canSend) e.preventDefault()
-      }}
-      onDrop={(e) => {
-        e.preventDefault()
-        if (canSend) drop()
-      }}
-    >
-      <div className="paneHead">
-        <select aria-label={t("Server")} value={host ?? ""} onChange={(e) => choose(e.target.value)}>
-          <option value="">{t("Local")}</option>
-          {hosts.map((h) => (
-            <option key={h.id} value={h.id}>
-              {h.name}
-            </option>
-          ))}
-        </select>
-        <span className="grow" />
-        <button className="icon" title={t("Show hidden files")} onClick={() => setShow((v) => !v)}>
-          {show ? <EyeOff /> : <Eye />}
-        </button>
-        <button
-          className="icon"
-          title={t("New Folder")}
-          disabled={!listing || busy}
-          onClick={() => start("mkdir")}
-        >
-          <FolderPlus />
-        </button>
-        <button className="icon" title={t("Refresh")} onClick={() => void browse(listing?.path ?? "")}>
-          <RefreshCw className={busy ? "spin" : ""} />
-        </button>
+    <Modal title={t(conflicts.length ? "Items already exist" : "Confirm transfer")} close={close} wide>
+      <div className="sheetBody fb-question">
+        <div className="fb-target">
+          <Folder />{" "}
+          <bdi>
+            {title} · {target.path}
+          </bdi>
+        </div>
+        <p>
+          {conflicts.length
+            ? t("Choose how to handle existing items in this folder.")
+            : t("Copy these items to this folder?")}
+        </p>
+        <div className="fb-review">
+          {plan.map(({ source, conflict, mergeable, replaceable }, i) => {
+            const path = child(source.from, source.entry.name)
+            return (
+              <div key={i}>
+                {conflict && <AlertTriangle className="fb-warning" />}
+                <bdi title={path}>{path}</bdi>
+                {individual && conflict && (
+                  <select
+                    aria-label={source.entry.name}
+                    value={choices[i]}
+                    onChange={(e) =>
+                      setChoices((old) =>
+                        old.map((choice, index) => (index === i ? (e.target.value as Collision) : choice)),
+                      )
+                    }
+                  >
+                    <option value="keepBoth">{t("Keep Both")}</option>
+                    <option value="skip">{t("Skip")}</option>
+                    {mergeable && <option value="merge">{t("Merge")}</option>}
+                    {replaceable && <option value="replace">{t("Replace")}</option>}
+                  </select>
+                )}
+              </div>
+            )
+          })}
+        </div>
+        {conflicts.length > 0 && (
+          <>
+            <p>{t("Keep Both gives incoming items new names. Skip leaves existing items unchanged.")}</p>
+            {conflicts.some((row) => row.replaceable) && (
+              <p className="danger">
+                {t("Replace removes the existing item, including everything inside a replaced folder.")}
+              </p>
+            )}
+            {conflicts.some((row) => row.mergeable) && (
+              <p>{t("Merge keeps other files in the folder and replaces files with the same name.")}</p>
+            )}
+            {conflicts.length > 1 && (
+              <label className="inline">
+                <input
+                  type="checkbox"
+                  checked={individual}
+                  onChange={(e) => setIndividual(e.target.checked)}
+                />
+                {t("Choose for each item")}
+              </label>
+            )}
+          </>
+        )}
       </div>
-      <form
-        className="path"
-        onSubmit={(e) => {
-          e.preventDefault()
-          void browse(path)
-        }}
-      >
-        <button
-          type="button"
-          className="icon"
-          disabled={!listing?.parent || busy}
-          title={t("Up")}
-          onClick={() => void browse(listing!.parent!)}
-        >
-          <ArrowUp />
-        </button>
-        <input
-          value={path}
-          onChange={(e) => setPath(e.target.value)}
-          aria-label={t("Path")}
-          spellCheck={false}
-        />
-      </form>
-      {error && <p className="error">{error}</p>}
-      <div className="fileRow columns">
-        <span>{t("Name")}</span>
-        <span>{t("Size")}</span>
-        <span>{t("Modified")}</span>
-      </div>
-      <div className="fileList" aria-busy={busy}>
-        {listing?.entries
-          .filter((e) => show || !e.name.startsWith("."))
-          .map((e) => (
-            <button
-              key={e.name}
-              draggable={!e.link && !busy}
-              onDragStart={(event) => {
-                drag(e)
-                event.dataTransfer.effectAllowed = "copy"
-                event.dataTransfer.setData("text/plain", e.name)
-              }}
-              onDragEnd={() => drag(null)}
-              className={"fileRow " + (e.name === selected?.name ? "selected" : "")}
-              disabled={busy}
-              onClick={() => setSelected(e)}
-              onDoubleClick={() => {
-                if (e.dir) void browse(child(e))
-              }}
-              onKeyDown={(k) => {
-                if (k.key === "Enter" && e.dir) void browse(child(e))
-              }}
-            >
-              <span>
-                {e.dir ? <Folder className="accent" /> : <File />}
-                {e.name}
-                {e.link ? " ↗" : ""}
-              </span>
-              <small>{e.dir ? "—" : bytes(e.size)}</small>
-              <small>{e.modified ? new Date(e.modified * 1000).toLocaleDateString() : "—"}</small>
+      <footer className="fb-buttons">
+        <button onClick={close}>{t("Cancel")}</button>
+        {conflicts.length === 0 ? (
+          <button className="primary" onClick={() => settle("fail")}>
+            {t(verb)}
+          </button>
+        ) : individual ? (
+          <button className="primary" onClick={() => submit(choices)}>
+            {t("Apply choices")}
+          </button>
+        ) : (
+          <>
+            <button className="border" onClick={() => settle("skip")}>
+              {t("Skip")}
             </button>
-          ))}
-        {!busy && listing?.entries.length === 0 && <p className="muted">{t("Empty folder")}</p>}
-      </div>
-      <footer>
-        <button className="icon" disabled={!selected} title={t("Rename")} onClick={() => start("rename")}>
-          <Pencil />
-        </button>
-        <button
-          className="icon danger"
-          disabled={!selected}
-          title={t("Delete")}
-          onClick={() => start("remove")}
-        >
-          <Trash2 />
-        </button>
-        <span className="grow" />
-        <button
-          className="primary"
-          disabled={!selected || selected.link || !canSend}
-          onClick={() => send(selected!)}
-        >
-          {index === 1 && <ArrowLeft />}
-          {t("Transfer")}
-          {index === 0 && <ArrowRight />}
-        </button>
-      </footer>
-      {action && (
-        <Modal title={t(actLabel)} close={() => setAction("")}>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void browse(listing!.path, host, action)
-              setAction("")
-            }}
-          >
-            <div className="sheetBody">
-              {action === "remove" ? (
-                <p>
-                  {t("Permanently delete this item?")} <strong>{name}</strong>
-                </p>
-              ) : (
-                <input required value={name} onChange={(e) => setName(e.target.value)} />
-              )}
-            </div>
-            <footer>
-              <button type="button" onClick={() => setAction("")}>
-                {t("Cancel")}
+            {replace && (
+              <button className="danger border" onClick={() => settle("replace")}>
+                {t("Replace")}
               </button>
-              <button className="primary">{t(actLabel)}</button>
-            </footer>
-          </form>
-        </Modal>
-      )}
-    </div>
+            )}
+            {merge && (
+              <button className="border" onClick={() => settle("merge")}>
+                {t("Merge")}
+              </button>
+            )}
+            <button className="primary" onClick={() => settle("keepBoth")}>
+              {t("Keep Both")}
+            </button>
+          </>
+        )}
+      </footer>
+    </Modal>
   )
 }
-export function Files({ host, hosts, enable }: { host: string; hosts: Host[]; enable: Props["enable"] }) {
-  const [locations, setLocations] = useState<(Location | null)[]>([null, null]),
-    [refresh, setRefresh] = useState(0)
-  const [queue, setQueue] = useState<Task[]>([])
-  const dragged = useRef<{ index: number; entry: Entry } | null>(null)
-  function enqueue(i: number, e: Entry) {
-    if (!locations[i] || !locations[1 - i]) return
-    setQueue((old) => [
-      ...old,
-      {
-        id: crypto.randomUUID(),
-        from: locations[i]!,
-        to: locations[1 - i]!,
-        name: e.name,
-        size: e.dir ? 0 : e.size,
-        sent: 0,
-      },
-    ])
-  }
-  const current = queue.find((q) => q.end === undefined)
+
+type Drop = { index: number; folder: FileLocation }
+type PointerDrag = { id: number; x: number; y: number; sources: FileSource[]; moving?: boolean }
+type DragLabel = { x: number; y: number; move: boolean; count: number }
+
+function isMove(sources: FileSource[], target: Drop | undefined, copy: boolean) {
+  return !copy && !!target?.folder.host && sources[0].from.host === target.folder.host
+}
+
+export function Files(props: FilesProps) {
+  const { host, hosts, known, active, directories } = props
+  const targets = useMemo(() => fileTargets(hosts, known, endpoint), [hosts, known])
+  const latest = useRef(targets)
+  const [views, setViews] = useState<PaneView[]>([{ host: null }, { host }])
+  const [prompt, ask] = useState<Prompt>()
+  const [error, setError] = useState("")
+  const [checking, setChecking] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [split, setSplit] = useState(50)
+  const [drop, setDrop] = useState<Drop>()
+  const [label, setLabel] = useState<DragLabel>()
+  const panes = useRef<HTMLDivElement>(null)
+  const drag = useRef<PointerDrag | undefined>(undefined)
+  const request = useRef(0)
+  const pending = useRef<FileLocation[] | undefined>(undefined)
+  const report = useCallback((e: unknown) => setError(String(e)), [])
+  const viewChanged = useCallback((index: number, view: PaneView) => {
+    setViews((prev) => prev.map((value, i) => (index === i ? view : value)))
+  }, [])
+  const stopDrag = useCallback(() => {
+    drag.current = undefined
+    setLabel(undefined)
+    setDrop(undefined)
+  }, [])
+  const abortTransfer = useCallback(() => {
+    request.current++
+    pending.current = undefined
+    ask(undefined)
+    setChecking(false)
+    stopDrag()
+  }, [stopDrag])
+
+  const canConfirm =
+    !!prompt &&
+    validLocation(prompt.target, targets) &&
+    prompt.plan.every((row) => validLocation(row.source.from, targets))
+  useLayoutEffect(() => {
+    latest.current = targets
+    transfers.invalidate((job) => !validTransfer(job, targets))
+    if (
+      (prompt && !canConfirm) ||
+      pending.current?.some((loc) => !validLocation(loc, targets)) ||
+      drag.current?.sources.some((item) => !validLocation(item.from, targets))
+    ) {
+      abortTransfer()
+      if (!views.some((view) => view.folder && !validLocation(view.folder, targets))) report(serverChanged)
+    }
+  }, [targets, canConfirm, prompt, abortTransfer, report, views])
+  useLayoutEffect(() => {
+    const stop = (matches: Rejected) => {
+      if (
+        pending.current?.some(matches) ||
+        drag.current?.sources.some((item) => matches(item.from)) ||
+        (prompt && (matches(prompt.target) || prompt.plan.some((row) => matches(row.source.from))))
+      )
+        abortTransfer()
+    }
+    rejectedSessions.add(stop)
+    return () => {
+      rejectedSessions.delete(stop)
+    }
+  }, [prompt, abortTransfer])
+  useLayoutEffect(
+    () => () => {
+      request.current++
+    },
+    [],
+  )
+
   useEffect(() => {
-    if (!current) return
-    const { id, from, to, name } = current
-    const update = (patch: Partial<Task>) =>
-      setQueue((list) => list.map((q) => (q.id === id ? { ...q, ...patch } : q)))
-    update({ start: Date.now() })
-    return stream("transfer", id, { from, to, name }, (e) => {
-      if (e.type === "progress") update({ sent: e.value })
-      if (e.type === "end") {
-        update({ end: e.value })
-        setRefresh((n) => n + 1)
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") stopDrag()
+    }
+    window.addEventListener("blur", stopDrag)
+    window.addEventListener("keydown", escape)
+    return () => {
+      window.removeEventListener("blur", stopDrag)
+      window.removeEventListener("keydown", escape)
+    }
+  }, [stopDrag])
+
+  const enqueue = useCallback(
+    (transfer: Prompt, choices: Collision[]) => {
+      const { plan, target, move, exported, retry } = transfer
+      const jobs = transferRequests(plan, target, host, move, choices, exported)
+      if (jobs.some((job) => !validTransfer(job, latest.current))) {
+        abortTransfer()
+        report(serverChanged)
+        return
       }
+      transfers.enqueue(jobs, retry)
+      if (exported || retry || jobs.length > 1) setExpanded(true)
+      ask(undefined)
+    },
+    [host, abortTransfer, report],
+  )
+
+  const prepare = useCallback(
+    async (intent: TransferIntent) => {
+      if (pending.current || !active || prompt) return
+      const locations = "sources" in intent ? intent.sources.map((item) => item.from) : []
+      if (typeof intent.to !== "string") locations.push(intent.to)
+      if (locations.some((location) => !validLocation(location, latest.current))) {
+        report(serverChanged)
+        return
+      }
+      pending.current = locations
+      const seq = ++request.current
+      setChecking(true)
+      setError("")
+      try {
+        let sources: FileSource[]
+        if ("paths" in intent) {
+          const paths =
+            intent.paths === "paste"
+              ? await clipboardFiles()
+              : Array.isArray(intent.paths)
+                ? intent.paths
+                : await choosePaths(intent.paths, {
+                    title: t(intent.paths === "file" ? "Upload files…" : "Upload folders…"),
+                  })
+          if (seq !== request.current) return
+          if (!paths.length) {
+            if (intent.paths === "paste") report(t("No files on the clipboard."))
+            return
+          }
+          sources = await call<FileSource[]>("file_sources", { paths })
+        } else sources = intent.sources
+        if (seq !== request.current || !sources.length) return
+        if (sources.some((s) => s.entry.link)) throw t("Symbolic links cannot be transferred")
+        let to: FileLocation
+        if (intent.to === "download") {
+          const path = await choosePath("folder", { title: t("Download to…") })
+          if (!path) return
+          to = { host: null, path }
+        } else if (intent.to === "export") {
+          to = { host: null, path: await createExportFolder() }
+        } else to = intent.to
+        if (seq !== request.current) return
+        const listing = await call<Listing>("browse", { location: to })
+        if (seq !== request.current) return
+        const target = listedFolder(to, listing)
+        const move = "move" in intent && !!intent.move
+        if (move) sources = sources.filter((s) => !sameFolder(s.from, target))
+        if (!sources.length) return
+        const transfer: Prompt = {
+          ...planTransfers(
+            sources,
+            target,
+            listing.entries,
+            transfers.snapshot().filter((job) => activeTransfer(job) && !job.invalidated),
+            move,
+          ),
+          target,
+          move,
+          exported: intent.to === "export" || ("exported" in intent && intent.exported),
+          retry: "retry" in intent ? intent.retry : undefined,
+        }
+        // A paste or drop can contain local files outside either pane. Always
+        // show the resolved paths and destination before sending them.
+        if (transfer.conflicts.length || "paths" in intent) ask(transfer)
+        else
+          enqueue(
+            transfer,
+            transfer.plan.map(() => "fail"),
+          )
+      } catch (e) {
+        if (seq === request.current && sessionRejected(e) && typeof intent.to !== "string")
+          revokeSession(intent.to)
+        if (seq === request.current) report(e)
+      } finally {
+        if (seq === request.current) {
+          pending.current = undefined
+          setChecking(false)
+        }
+      }
+    },
+    [active, enqueue, prompt, report],
+  )
+
+  const destination = useCallback(
+    (target: Element | null): Drop | undefined => {
+      if (!target || !panes.current?.contains(target) || document.querySelector("dialog[open]")) return
+      const pane = target.closest<HTMLElement>("[data-fb-pane]")
+      if (!pane) return
+      const index = Number(pane.dataset.fbPane)
+      const folder = views[index]?.folder
+      if (!folder || !validLocation(folder, latest.current)) return
+      const path = target.closest<HTMLElement>("[data-fb-folder]")?.dataset.fbFolder
+      return { index, folder: path ? { ...folder, path } : folder }
+    },
+    [views],
+  )
+  useEffect(() => {
+    if (!active) {
+      stopDrag()
+      return
+    }
+    return listenFileDrop(
+      (paths, target) => {
+        stopDrag()
+        const to = destination(target)
+        if (to && paths.length) void prepare({ paths, to: to.folder })
+      },
+      (target) => {
+        if (!drag.current) setDrop(destination(target))
+      },
+    )
+  }, [active, prepare, destination, stopDrag])
+
+  const begin = (event: ReactPointerEvent, sources: FileSource[]) => {
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, sources }
+  }
+  function dragOver(event: ReactPointerEvent<HTMLDivElement>) {
+    const d = drag.current
+    if (!d || d.id !== event.pointerId || !(event.buttons & 1)) return
+    const { clientX: x, clientY: y } = event
+    if (!d.moving && Math.hypot(x - d.x, y - d.y) < 5) return
+    if (!d.moving) event.currentTarget.setPointerCapture(d.id)
+    d.moving = true
+    const element = document.elementFromPoint(x, y)
+    const target = destination(element)
+    const scroll = element?.closest<HTMLElement>(".fb-scroll")
+    if (scroll) {
+      const { top, bottom } = scroll.getBoundingClientRect()
+      if (y > bottom - 24) scroll.scrollTop += 12
+      else if (y < top + 40) scroll.scrollTop -= 12
+    }
+    setDrop(target)
+    setLabel({
+      x,
+      y,
+      move: isMove(d.sources, target, event.altKey || event.ctrlKey),
+      count: d.sources.length,
     })
-  }, [current?.id])
+  }
+  function release(event: ReactPointerEvent<HTMLDivElement>) {
+    const d = drag.current
+    stopDrag()
+    if (!d?.moving || d.id !== event.pointerId) return
+    const target = destination(document.elementFromPoint(event.clientX, event.clientY))
+    if (!target) return
+    const sources = d.sources.filter((source) => !sameFolder(source.from, target.folder))
+    if (sources.length)
+      void prepare({
+        sources,
+        to: target.folder,
+        move: isMove(sources, target, event.altKey || event.ctrlKey),
+      })
+  }
+  function resize(value: number) {
+    const width = panes.current?.clientWidth || 1
+    const min = Math.min(50, Math.max(20, 26000 / width))
+    setSplit(Math.max(min, Math.min(100 - min, value)))
+  }
+  const peers = views.map((view) =>
+    view.folder && validLocation(view.folder, targets) ? view.folder : undefined,
+  )
   return (
-    <section className="files">
-      <div className="panes">
-        {[0, 1].map((i) => (
-          <Pane
-            key={i}
-            index={i}
-            hosts={hosts}
-            initial={i ? host : null}
-            enable={enable}
-            refresh={refresh}
-            location={(loc) => setLocations((old) => old.map((v, k) => (k === i ? loc : v)))}
-            canSend={locations.every(Boolean)}
-            send={(e) => enqueue(i, e)}
-            drag={(entry) => {
-              dragged.current = entry ? { entry, index: i } : null
-            }}
-            drop={() => {
-              const d = dragged.current
-              if (d && d.index !== i) enqueue(d.index, d.entry)
-              dragged.current = null
-            }}
+    <section className="fb-files" aria-label={t("Files")}>
+      <div
+        className="fb-panes"
+        ref={panes}
+        style={{ gridTemplateColumns: `minmax(0,${split}fr) 1px minmax(0,${100 - split}fr)` }}
+        onPointerMove={dragOver}
+        onPointerUp={release}
+        onPointerCancel={stopDrag}
+        onPointerLeave={() => {
+          if (!drag.current?.moving) stopDrag()
+        }}
+      >
+        {[0, 1].map((index) => (
+          <FilePane
+            key={index}
+            {...props}
+            targets={targets}
+            abortTransfer={abortTransfer}
+            index={index}
+            peer={peers[1 - index]}
+            follow={active && (index === 1 || views[1].host !== host) ? directories?.[host] : undefined}
+            viewChanged={viewChanged}
+            prepare={prepare}
+            begin={begin}
+            highlight={drop?.index === index ? drop.folder.path : undefined}
           />
         ))}
+        <div
+          role="separator"
+          className="fb-divider"
+          aria-orientation="vertical"
+          tabIndex={0}
+          title={t("Resize panes")}
+          aria-label={t("Resize panes")}
+          aria-valuenow={Math.round(split)}
+          onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+          onPointerMove={(e) => {
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
+            const rect = panes.current!.getBoundingClientRect()
+            resize(((e.clientX - rect.left) * 100) / rect.width)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft" || e.key === "ArrowRight")
+              resize(split + (e.key === "ArrowLeft" ? -3 : 3))
+            if (e.key === "Home") resize(50)
+          }}
+          onDoubleClick={() => resize(50)}
+        />
       </div>
-      {queue.length > 0 && (
-        <div className="queue card">
-          {queue.map((q) => (
-            <div key={q.id} className="inline">
-              <strong>{q.name}</strong>
-              <span>
-                {bytes(q.sent)} {q.size > 0 ? " / " + bytes(q.size) : ""}
-              </span>
-              {q.id === current?.id && q.size > 0 && <progress value={q.sent} max={q.size} />}
-              {q.start && q.end == null && (
-                <small>{bytes((q.sent * 1000) / Math.max(1, Date.now() - q.start))}/s</small>
-              )}
-              <span className="grow" />
-              <small className={q.end ? "danger" : ""}>
-                {q.end ?? (q.id === current?.id ? t("Transferring") : t("Queued"))}
-                {q.end === "" && t("Complete")}
-              </small>
-              {q.end && (
-                <button
-                  title={t("Retry")}
-                  className="icon"
-                  onClick={() =>
-                    setQueue((l) =>
-                      l.map((v) =>
-                        v === q ? { ...q, id: crypto.randomUUID(), end: undefined, sent: 0 } : v,
-                      ),
-                    )
-                  }
-                >
-                  <RotateCw />
-                </button>
-              )}
-              <button
-                title={t("Close")}
-                className="icon"
-                onClick={() =>
-                  q.id === current?.id ? void stop(q.id) : setQueue((l) => l.filter((v) => v.id !== q.id))
-                }
-              >
-                <X />
-              </button>
-            </div>
-          ))}
+      {label && (
+        <div className="fb-drag-label" style={{ left: label.x + 10, top: label.y + 10 }}>
+          {label.move ? <Move /> : <Copy />}
+          {t(label.move ? "Move" : "Copy")} ({label.count})
         </div>
+      )}
+      {(error || checking) && (
+        <div className="fb-banner" role="status">
+          {checking ? (
+            <>
+              <LoaderCircle className="spin" />
+              {t("Checking destination…")}
+            </>
+          ) : (
+            <>
+              <AlertTriangle className="fb-warning" />
+              <span className="grow">{fileError(error)}</span>
+            </>
+          )}
+          <button
+            className="icon"
+            title={t("Close")}
+            aria-label={t("Close")}
+            onClick={() => {
+              setError("")
+              request.current++
+              pending.current = undefined
+              setChecking(false)
+            }}
+          >
+            <X />
+          </button>
+        </div>
+      )}
+      {active && (
+        <TransferBar
+          hosts={hosts}
+          targets={targets}
+          expanded={expanded}
+          toggle={() => setExpanded((open) => !open)}
+          report={report}
+          retry={(job) =>
+            void prepare({
+              sources: [job],
+              to: job.to,
+              move: job.moveItem,
+              retry: job.id,
+              exported: job.exported,
+            })
+          }
+        />
+      )}
+      {active && prompt && canConfirm && (
+        <TransferPrompt
+          prompt={prompt}
+          title={folderTitle(hosts, prompt.target.host)}
+          close={() => ask(undefined)}
+          submit={(choices) => enqueue(prompt, choices)}
+        />
       )}
     </section>
   )

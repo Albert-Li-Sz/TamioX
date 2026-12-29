@@ -1,4 +1,4 @@
-export type Auth = "agent" | "password" | "key" | "identity" | "none" | "pending"
+export type Auth = "agent" | "auto" | "password" | "key" | "identity" | "none" | "pending"
 export interface Host {
   id: string
   name: string
@@ -12,18 +12,33 @@ export interface Host {
   folder: string
   comment: string
   startup: string
+  proxy?: string
+  integration?: boolean
+  lastUsed?: number
+  pinned?: boolean
+  banner?: string
+  agentSocket?: string
+  agentKey?: string
 }
 export interface Identity {
   id: string
   name: string
   group: string
   auth: Auth
+  username?: string
+  comment?: string
+  publicKey?: string
+  agentSocket?: string
+  agentKey?: string
+  automatic?: boolean
 }
 export interface Snippet {
   id: string
   name: string
   group: string
   code: string
+  comment?: string
+  symbol?: string
 }
 export interface Forward {
   id: string
@@ -37,6 +52,7 @@ export interface Forward {
 export type Item = Host | Identity | Snippet | Forward
 export type Kind = "host" | "identity" | "snippet" | "forward"
 export interface Catalog {
+  generation?: number
   activity?: {
     id: string
     task: string
@@ -46,6 +62,10 @@ export interface Catalog {
     hosts: string[]
     time: number
     outcome: string
+    device?: string
+    summary?: string
+    hostNames?: string[]
+    results?: { host: string; exitCode: number | null; tail: string }[]
   }[]
   hosts: Host[]
   identities: Identity[]
@@ -77,6 +97,8 @@ export interface Metric {
   cache?: number
   disk?: number
   load?: number
+  load5?: number
+  load15?: number
   uptime?: number
   cores?: number
   ram?: number
@@ -95,9 +117,21 @@ export function metric(text: string, previous?: Metric, time = Date.now()): Metr
       v = line.slice(i + 1)
     if (k === "os") m.os = v
     if (
-      ["cpu", "memory", "cache", "disk", "load", "uptime", "cores", "ram", "capacity", "rx", "tx"].includes(
-        k,
-      ) &&
+      [
+        "cpu",
+        "memory",
+        "cache",
+        "disk",
+        "load",
+        "load5",
+        "load15",
+        "uptime",
+        "cores",
+        "ram",
+        "capacity",
+        "rx",
+        "tx",
+      ].includes(k) &&
       Number.isFinite(+v)
     )
       Object.assign(m, { [k]: +v })

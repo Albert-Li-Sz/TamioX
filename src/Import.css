@@ -1,0 +1,108 @@
+.importForm .importBody {
+  overflow-wrap: anywhere;
+}
+.importForm .importBody > * {
+  flex: none;
+}
+.importForm .sshSourceActions {
+  flex-wrap: wrap;
+}
+.importForm .sshSourcePath {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.importForm .importCheck,
+.importForm .sshAlias,
+.importForm .sshField {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
+  margin: 0;
+  min-height: 0;
+  line-height: 1.45;
+}
+.importForm .importCheck input,
+.importForm .sshAlias input {
+  margin: 3px 0 0;
+}
+.importForm .sshField {
+  grid-template-columns: minmax(76px, 28%) minmax(0, 1fr);
+  align-items: center;
+}
+.importForm .sshCandidate small {
+  display: block;
+  margin: 0;
+  line-height: 1.45;
+}
+.importForm .sshAlias strong + small {
+  display: inline;
+}
+.importForm .importOptions,
+.importForm .importList,
+.importForm .sshCandidate {
+  border: 1px solid var(--line);
+  padding: 12px 14px;
+  border-radius: 12px;
+}
+.importForm .importOptions > * + * {
+  margin-top: 10px;
+}
+.importForm .importOptions > small {
+  display: block;
+}
+.importForm .importOptions > :is(select, code) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+.importForm .importOptions[open] summary svg {
+  transform: rotate(90deg);
+}
+.importForm .sshCandidates,
+.importForm .sshCandidate:not([hidden]),
+.importForm .sshExisting,
+.importForm .importList {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.importForm .sshCandidate:not(:disabled):has(.sshAlias input:checked) {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+}
+.importForm .sshCandidate:disabled {
+  color: var(--secondary);
+}
+.importForm .sshAlias code {
+  display: block;
+  margin: 3px 0;
+}
+.importForm .sshExisting,
+.importForm .importPath,
+.importForm .sshProxy {
+  background: var(--sunken);
+  border-radius: 8px;
+  padding: 9px 10px;
+}
+.importForm .sshWarning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--danger);
+}
+.importForm .sshCandidate code,
+.importForm .importPath,
+.importForm .importList code {
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+.importForm .sshFind {
+  position: sticky;
+  top: -20px;
+  z-index: 1;
+  background: var(--surface);
+  padding: 8px 0;
+}

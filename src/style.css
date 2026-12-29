@@ -290,7 +290,7 @@ footer {
 .layout.collapsed {
   grid-template-columns: 1fr;
 }
-nav {
+nav.appSidebar {
   margin: 8px;
   width: 216px;
   border-radius: 18px;
@@ -306,8 +306,22 @@ nav {
   display: flex;
   height: 46px;
   flex: none;
+  align-items: flex-start;
+  padding-top: 4px;
+  padding-left: 78px;
+  gap: 6px;
+}
+:root:not([data-platform="mac"]) .navTop {
+  padding-left: 0;
+  justify-content: space-between;
   align-items: center;
-  justify-content: flex-end;
+}
+:root[data-platform="mac"] .navTop .newLocal {
+  margin-left: auto;
+  opacity: 0;
+}
+:root[data-platform="mac"] .navTop:is(:hover, :focus-within) .newLocal {
+  opacity: 1;
 }
 .navTop svg.lucide,
 .reveal svg.lucide {
@@ -320,63 +334,105 @@ nav {
   margin-bottom: 8px;
   scrollbar-width: thin;
 }
-nav button:not(.icon) {
+.appSidebar button:not(.icon) {
   justify-content: flex-start;
-  gap: 9px;
-  padding: 5px 10.75px;
+  gap: 12px;
+  padding: 5px 13px;
   min-height: 32px;
   border-radius: 8px;
   text-align: left;
   width: 100%;
 }
-nav button:not(.icon) svg {
-  opacity: 0.6;
-  width: 17px;
-  height: 17px;
+.appSidebar button:not(.icon) svg.lucide {
+  opacity: 0.88;
+  width: 14px;
+  height: 14px;
+  stroke-width: 2;
 }
-nav button small {
+.appSidebar button small {
   margin-left: auto;
-  opacity: 0.65;
+  opacity: 0.52;
+  color: var(--ink);
+  font-size: 12px;
   font-weight: 400;
 }
-nav .chosen,
-nav button.chosen:hover:not(:disabled) {
+.appSidebar .chosen,
+.appSidebar button.chosen:hover:not(:disabled) {
   background: var(--selected);
   font-weight: 600;
   border-radius: 8px;
 }
-nav .chosen svg {
-  opacity: 0.9 !important;
+.appSidebar .chosen svg.lucide {
+  opacity: 1;
 }
-nav h3 {
-  height: 32px;
+.appSidebar h3 {
+  min-height: 32px;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   padding: 0 2px 4px 4px;
   font-size: 11px;
   font-weight: 600;
-  color: color-mix(in srgb, var(--ink) 40%, transparent);
+  color: color-mix(in srgb, var(--ink) 32%, transparent);
 }
-nav h3 .icon {
+.appSidebar h3 .icon {
   height: 20px;
   min-height: 20px;
   width: 24px;
   margin-bottom: -2px;
-}
-nav .session {
-  display: flex;
-  align-items: center;
-}
-nav .session button:first-child {
-  flex: 1;
-}
-nav .session .icon {
   opacity: 0;
 }
-nav .session:hover .icon,
-nav .session:focus-within .icon {
+.appSidebar h3:is(:hover, :focus-within) .icon {
   opacity: 1;
+}
+.appSidebar .session {
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.appSidebar .session button:first-child {
+  padding-right: 10px;
+  gap: 6px;
+  flex: 1;
+}
+.appSidebar .session bdi {
+  min-width: 0;
+}
+.appSidebar .session .tools {
+  min-width: 14px;
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+  opacity: 0.65;
+}
+.appSidebar .session .tools svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.appSidebar .session.child button:first-child {
+  padding-left: 26px;
+}
+.appSidebar .session.ended bdi {
+  opacity: 0.6;
+}
+.appSidebar .session .closeSession {
+  position: absolute;
+  right: 2px;
+  opacity: 0;
+  pointer-events: none;
+}
+.appSidebar .session.child button:first-child {
+  padding-right: 30px;
+}
+.appSidebar .session:is(:hover, :focus-within) .closeSession {
+  opacity: 1;
+  pointer-events: auto;
+}
+.appSidebar .session:is(:hover, :focus-within) .tools {
+  opacity: 0;
+}
+.appSidebar .updateNotice {
+  flex: none;
 }
 .main {
   display: flex;
@@ -398,7 +454,7 @@ header .grow {
 header > strong {
   max-width: 35%;
 }
-.reveal {
+:root[data-platform="mac"] .reveal {
   margin-left: 72px;
 }
 .search {
@@ -721,31 +777,6 @@ tbody tr:hover {
   color: var(--secondary);
   margin-top: 2px;
 }
-.settings {
-  width: 100%;
-  max-width: 820px;
-  margin: 0 auto;
-}
-.preferences {
-  padding: 12px 16px;
-}
-.preferences label,
-.preferences .inline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 56px;
-  gap: 8px;
-}
-.preferences label + label,
-.preferences .inline + .inline {
-  border-top: 1px solid var(--line);
-}
-.preferences p {
-  color: var(--secondary);
-  margin: 4px 0;
-}
 dialog {
   background: var(--surface);
   color: var(--ink);
@@ -788,6 +819,18 @@ footer {
 footer {
   min-height: 56px;
   border-top: 1px solid var(--line);
+}
+/* A language change must not move confirmation onto the Cancel button. */
+.questionActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding-block: 10px;
+}
+.questionActions button:first-child {
+  justify-self: start;
+}
+.questionActions button:last-child {
+  justify-self: end;
 }
 .sheetBody {
   padding: 20px;
@@ -944,88 +987,6 @@ details[open] svg {
 .termStatus select {
   max-width: 40%;
 }
-.files {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  gap: 12px;
-}
-.panes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  min-height: 0;
-  flex: 1;
-}
-.pane {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.paneHead,
-.path {
-  display: flex;
-  align-items: center;
-  padding: 12px 12px 0;
-  gap: 4px;
-}
-.paneHead select {
-  max-width: 55%;
-}
-.path {
-  padding: 8px 12px;
-}
-.path input {
-  flex: 1;
-  font: 12px var(--mono);
-}
-.fileList {
-  overflow: auto;
-  flex: 1;
-  min-height: 0;
-  padding: 0 6px;
-}
-.fileRow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 70px 86px;
-  min-height: 32px;
-  width: 100%;
-  text-align: left;
-  padding: 4px 8px;
-}
-.fileRow span:first-child {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.fileRow.selected {
-  background: var(--row);
-}
-.fileRow.columns {
-  padding: 4px 14px;
-  min-height: 28px;
-  gap: 6px;
-  align-items: center;
-  font-size: 11px;
-  color: var(--secondary);
-  border-bottom: 1px solid var(--line);
-}
-.pane footer {
-  padding: 0 12px;
-  min-height: 48px;
-}
-.queue {
-  max-height: 25%;
-  overflow: auto;
-  padding: 8px 12px;
-}
-.queue .inline {
-  min-height: 32px;
-  flex-wrap: wrap;
-}
-.queue progress {
-  flex: 1;
-}
 .muted {
   text-align: center;
   padding: 16px;
@@ -1038,36 +999,61 @@ details[open] svg {
     transform: rotate(360deg);
   }
 }
-.agentPage {
-  height: 100vh;
+
+:root[data-glass="true"] {
+  --window: #efefef;
+  --secondary: #454851;
+  --selected: #d1d1d1;
+  --panel: color-mix(in srgb, var(--surface) 55%, transparent);
+  --line: #e3e3e3;
+}
+:root[data-glass="true"][data-theme="dark"] {
+  --window:#1d1d1f;--secondary:#b0b3bb;--selected:#444446;--line:#404044;
+}
+@media (prefers-color-scheme:dark){
+  :root[data-glass="true"]:not([data-theme="light"]){
+    --window:#1d1d1f;--secondary:#b0b3bb;--selected:#444446;--line:#404044;
+  }
+}
+:root[data-glass="true"] body {
+  background: color-mix(in srgb, var(--window) 93%, transparent);
+}
+:root[data-glass="true"] .appSidebar {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, white 32%, transparent);
+}
+:root[data-glass="true"] .workspaceToolbar .search {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  box-shadow: none;
+  border-radius: 7px;
+  height: 28px;
+}
+.workspaceToolbar {
+  max-height: 30vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.workspaceToolbar .groups {
+  max-width: calc(100% - 394px);
+}
+.workspaceToolbar .groups button {
+  max-width: none;
+}
+.workspaceToolbar > strong {
   overflow: auto;
+  max-height: 26vh;
+  min-width: 0;
+  flex-shrink: 1;
 }
-.agentPage section {
-  max-width: 640px;
-  margin: 20px auto;
-  padding: 20px;
-  display: grid;
-  gap: 10px;
+.workspaceToolbar .segments:not(.groups) {
+  flex: none;
 }
-.agentPage pre,
-.preferences pre,
-.step pre {
-  border-radius: 10px;
-  background: var(--sunken);
-  padding: 10px;
+.workspaceToolbar .search > input:not([type="checkbox"]) {
+  font-size: 13px;
 }
-.agentPage .inline svg {
-  color: var(--accent);
-}
-.activity details {
-  border-top: 1px solid var(--line);
-  padding: 10px 0;
-}
-.activity .step {
-  padding: 8px;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.activity pre {
-  margin: 8px 0;
+.monitorRoute {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
 }

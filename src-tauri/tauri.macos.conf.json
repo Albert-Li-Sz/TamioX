@@ -11,10 +11,12 @@
         "height": 800,
         "minWidth": 960,
         "minHeight": 640,
-        "dragDropEnabled": false,
+        "dragDropEnabled": true,
         "center": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "transparent": true,
+        "backgroundThrottling": "disabled",
         "trafficLightPosition": { "x": 19, "y": 19 }
       }
     ]

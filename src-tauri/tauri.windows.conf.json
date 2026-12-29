@@ -1,5 +1,20 @@
 {
   "bundle": {
     "targets": ["msi"]
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "TamioX",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "dragDropEnabled": true,
+        "transparent": true,
+        "center": true
+      }
+    ]
   }
 }

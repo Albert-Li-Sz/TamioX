@@ -1,0 +1,19 @@
+{
+  "Check forwarding ports and destination": "请检查转发的监听端口、目标地址和目标端口。",
+  "Could not connect to the forwarding destination": "无法连接到转发目标。",
+  "Could not open the local forwarding port": "无法在本机打开转发监听端口。",
+  "Could not open the remote forwarding port": "无法在服务器上打开转发监听端口。",
+  "Forwarded connection interrupted": "转发的连接已中断。",
+  "Forwarding destination timed out": "连接转发目标超时。",
+  "Forwarding port already in use": "转发监听端口已被占用。",
+  "Missing port forward": "找不到该端口转发规则。",
+  "Permission denied for the local forwarding port": "没有权限在本机监听该端口。",
+  "Port forward already active": "该端口转发已启动。",
+  "Port forward ended unexpectedly": "端口转发意外结束。",
+  "Port forward is still stopping": "端口转发仍在停止中，请稍后再试。",
+  "Port forward stopped": "端口转发已停止。",
+  "Port forwarding settings changed. Try again.": "端口转发设置已更改，请重试。",
+  "SSH connection interrupted": "SSH 连接已中断。",
+  "The server did not assign a forwarding port": "服务器未分配转发监听端口。",
+  "Timed out closing a forwarded connection": "关闭转发连接超时。"
+}

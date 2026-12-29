@@ -1,12 +1,29 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core"
+import { open, save } from "@tauri-apps/plugin-dialog"
+import { openUrl as launch } from "@tauri-apps/plugin-opener"
 import { empty, type Catalog } from "./model"
 import zh from "./zh.json"
 export const desktop = isTauri()
-export const language =
-  localStorage.getItem("language") ?? (navigator.language.startsWith("zh") ? "zh" : "en")
-export const t = (s: string) => (language === "zh" ? ((zh as Record<string, string>)[s] ?? s) : s)
+const dictionaries = import.meta.glob<Record<string, string>>("./i18n/*.json", {
+  eager: true,
+  import: "default",
+})
+const translations: Record<string, string> = Object.assign(
+  Object.create(null),
+  zh,
+  ...Object.values(dictionaries),
+)
+export let language: "zh" | "en"
+export function applyLanguage(pref: string | null) {
+  language = pref === "en" || pref === "zh" ? pref : navigator.language.startsWith("zh") ? "zh" : "en"
+  document.documentElement.lang = language === "zh" ? "zh-CN" : "en"
+}
+applyLanguage(localStorage.getItem("language"))
+export const t = (s: string) => (language === "zh" ? (translations[s] ?? s) : s)
 export type JobEvent =
-  { type: "data" | "status" | "end"; value: string } | { type: "ready" } | { type: "progress"; value: number }
+  | { type: "data" | "banner" | "account" | "status" | "end"; value: string }
+  | { type: "ready" }
+  | { type: "progress"; value: number }
 export function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!desktop) return Promise.reject(t("Open the desktop app to use this feature."))
   return invoke<T>(cmd, args)
@@ -17,6 +34,15 @@ export function stream(
   args: Record<string, unknown>,
   on: (event: JobEvent) => void,
 ) {
+  if (!desktop) {
+    let live = true
+    queueMicrotask(() => {
+      if (live) on({ type: "end", value: t("Open the desktop app to use this feature.") })
+    })
+    return () => {
+      live = false
+    }
+  }
   const events = new Channel<JobEvent>(on)
   const started = call<void>(cmd, { id, events, ...args })
   started.catch((e) => on({ type: "end", value: String(e) }))
@@ -25,6 +51,34 @@ export function stream(
   }
 }
 export const load = () => (desktop ? call<Catalog>("catalog") : Promise.resolve(empty))
-export const edit = (kind: string, data: unknown, secret?: { value: string; passphrase: string }) =>
-  call<Catalog>("edit", { edit: { kind, data }, secret })
+export const edit = (
+  kind: string,
+  data: unknown,
+  secret?: { value: string; passphrase: string },
+  trustProxy = false,
+) => call<Catalog>("edit", { edit: { kind, data }, secret, trustProxy })
 export const stop = (id: string) => call("input", { id }).catch(() => {})
+
+type PickerOptions = { title?: string; defaultPath?: string }
+export async function choosePath(kind: "file" | "folder" | "save", options: PickerOptions = {}) {
+  if (!desktop) return null
+  if (kind === "save") return save(options)
+  return open({ ...options, directory: kind === "folder", multiple: false })
+}
+export async function choosePaths(kind: "file" | "folder", options: PickerOptions = {}): Promise<string[]> {
+  if (!desktop) return []
+  return (await open({ ...options, directory: kind === "folder", multiple: true })) ?? []
+}
+export async function openUrl(url: string) {
+  const dest = new URL(url)
+  if (!["https:", "http:"].includes(dest.protocol) || dest.username || dest.password)
+    throw new Error(t("Only HTTP and HTTPS links are supported."))
+  if (desktop) return launch(dest.href)
+  window.open(dest.href, "_blank", "noopener,noreferrer")
+}
+export function writeClipboard(text: string): Promise<void> {
+  return desktop ? call("clipboard_write", { text }) : navigator.clipboard.writeText(text)
+}
+export function readClipboard(): Promise<string> {
+  return desktop ? call("clipboard_read") : navigator.clipboard.readText()
+}
