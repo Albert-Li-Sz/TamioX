@@ -1,9 +1,11 @@
 # TamioX changelog
 
 TamioX is a desktop port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3).
-The version number identifies the port's starting point.
+TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-29
 
 ### Added
 

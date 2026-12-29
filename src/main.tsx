@@ -556,11 +556,11 @@ function App() {
                 <summary>{t("Acknowledgements")}</summary>
                 <strong>{t("Contributors")}</strong>
                 <p>
-                  @mizorewww · @missuo · @Lakr233 · @sarkrui · @delete-cloud · @SukkaW · @thedavidweng ·
+                  @Albert-Li-Sz · @mizorewww · @missuo · @Lakr233 · @sarkrui · @delete-cloud · @SukkaW · @thedavidweng ·
                   @FahimFBA · @pengpercy · @NyaMisty · @FaiChou
                 </p>
                 <strong>{t("Based on")}</strong>
-                <p>mizorewww/catussh · Lakr233/Rayon</p>
+                <p>missuo/tamio · mizorewww/catussh · Lakr233/Rayon</p>
                 <p>libssh2 · portable-pty · SQLite · Lucide · Simple Icons</p>
               </details>
             </div>

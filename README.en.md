@@ -11,7 +11,7 @@
 <p align="center">
   <a href="README.md">简体中文</a> · English ·
   <a href="docs/desktop.md">Desktop guide</a> ·
-  <a href="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml">Builds</a> ·
+  <a href="https://github.com/Albert-Li-Sz/TamioX/releases/latest">Download</a> ·
   <a href="LICENSE">MITNC-1.1</a>
 </p>
 
@@ -27,17 +27,18 @@ all three platforms.
 
 *Home with sample hosts and simulated readings.*
 
-## Try the preview
+## Download and install
 
-Open a successful [Desktop build](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
-and choose a file under **Artifacts**. Preview packages are unsigned.
+Choose your package under **Assets** on [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest).
+The first release, **TamioX 0.1.0**, ships unsigned packages. The macOS build
+is unnotarized. Check your download against the included `SHA256SUMS` file.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
-| Windows | `.msi` | Open the installer and follow the prompts. |
-| macOS | `.dmg` | Open the disk image and drag TamioX to Applications. |
-| Linux | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
-| Debian / Ubuntu | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
+| Windows x64 | `.msi` | Open the installer and follow the prompts. |
+| macOS 14+ (Apple Silicon) | `.dmg` | Open the disk image and drag TamioX to Applications. |
+| Linux x64 | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
+| Debian / Ubuntu x64 | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
 
 ## Build from source
 

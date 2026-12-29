@@ -1,6 +1,6 @@
 # TamioX desktop guide
 
-TamioX 0.3.3 uses the same React interface and Rust backend on macOS,
+TamioX 0.1.0 uses the same React interface and Rust backend on macOS,
 Windows and Linux. Its layout follows Tamio 0.3.3. The system badges in
 `public/os` are CC0 Simple Icons from the Tamio asset catalog.
 
@@ -47,7 +47,7 @@ to check the PTY, monitoring and SFTP on that server.
 
 ## Package the desktop app
 
-Run `npm run package` on the target OS to build unsigned preview packages.
+Run `npm run package` on the target OS to build unsigned packages.
 Tauri reads the platform configuration in `src-tauri` and writes the files
 under `src-tauri/target/release/bundle/`. The Desktop workflow runs the
 same command and uploads each file separately.

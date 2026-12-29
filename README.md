@@ -9,7 +9,7 @@
 <p align="center">
   简体中文 · <a href="README.en.md">English</a> ·
   <a href="docs/desktop.md">桌面版指南</a> ·
-  <a href="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml">构建下载</a> ·
+  <a href="https://github.com/Albert-Li-Sz/TamioX/releases/latest">下载最新版</a> ·
   <a href="LICENSE">MITNC-1.1</a>
 </p>
 
@@ -22,16 +22,16 @@
 
 *截图中的主机和监控读数均为演示数据。*
 
-## 试用预览版
+## 下载与安装
 
-在 [GitHub Actions](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 中打开构建成功的记录，从 **Artifacts** 按需下载。预览包未经发布签名。
+在 [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest) 的 **Assets** 中下载对应平台的安装包。首个版本为 **TamioX 0.1.0**，安装包未经发布签名，macOS 版未经公证。可用同一页面的 `SHA256SUMS` 核对文件。
 
 | 平台 | 下载格式 | 安装方式 |
 | --- | --- | --- |
-| Windows | `.msi` | 双击安装包，按向导完成安装。 |
-| macOS | `.dmg` | 打开磁盘映像，将 TamioX 拖入「应用程序」。 |
-| Linux | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
-| Debian / Ubuntu | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
+| Windows x64 | `.msi` | 双击安装包，按向导完成安装。 |
+| macOS 14+（Apple Silicon） | `.dmg` | 打开磁盘映像，将 TamioX 拖入「应用程序」。 |
+| Linux x64 | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
+| Debian / Ubuntu x64 | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
 
 ## 从源码构建
 
