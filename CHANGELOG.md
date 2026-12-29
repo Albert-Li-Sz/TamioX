@@ -5,6 +5,8 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Added
 
 - **Import from Tamio 0.3.3.** On macOS, preview local servers, identities, snippets and port forwards before adding them to TamioX. All three platforms also accept an existing encrypted Tamio sync document with its passphrase. Existing entries stay unchanged.

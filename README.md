@@ -33,7 +33,7 @@
 | Linux x64 | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
 | Debian / Ubuntu x64 | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
 
-**macOS 首次打开**　应用未经 Apple 公证。v0.1.0 的 DMG 可能显示「已损坏」，请勿绕过此警告。签名修复已进入开发分支，计划随下一版发布。
+**macOS 首次打开**　v0.2.0 修复了旧版应用签名未覆盖资源文件的问题。如果 v0.1.0 提示「已损坏」，请下载新 DMG，把 TamioX 拖到「应用程序」并替换旧副本。新版使用临时签名，未经 Apple 公证。若系统提示无法验证开发者，请先核对文件和来源，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。如果新版仍提示「已损坏」，请停止使用该副本。
 
 ## 从源码构建
 
@@ -64,7 +64,7 @@ npm run desktop
 
 ## 从 Tamio 迁移
 
-TamioX 基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 独立开发，使用单独的凭据库。以下导入功能已加入开发分支，计划随下一版发布。
+TamioX 基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 独立开发，使用单独的凭据库。从 **v0.2.0** 开始，可以在同一台 Mac 上直接导入原版 Tamio 的数据。
 
 1. 在原版 Tamio 中保存更改，切换到同一台 Mac 上的 TamioX。打开 **设置 → 从 Tamio 导入**。
 2. 选择 **本机 Tamio → 预览**。若 macOS 请求访问 Tamio 的钥匙串条目，确认操作由你发起后再授权。

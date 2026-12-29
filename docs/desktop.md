@@ -1,6 +1,6 @@
 # TamioX desktop guide
 
-TamioX 0.1.0 uses the same React interface and Rust backend on macOS,
+TamioX 0.2.0 uses the same React interface and Rust backend on macOS,
 Windows and Linux. Its layout follows Tamio 0.3.3. The system badges in
 `public/os` are CC0 Simple Icons from the Tamio asset catalog.
 
@@ -98,7 +98,7 @@ unchanged. Only restore files you trust. Review startup snippets before use.
 
 ## Import from Tamio 0.3.3
 
-In the development build, open **Settings → Import from Tamio** or use the
+Open **Settings → Import from Tamio** or use the
 import button in **Servers**. On macOS, **Tamio on this Mac** reads the release
 app's saved preferences and requests the matching Keychain item only after you
 choose **Preview**. Switch away from Tamio after saving to let it finish writing.
@@ -122,6 +122,9 @@ connecting. The default SSH agent is used only when explicitly configured.
 Servers with proxy commands and forwarding rules without a matching server
 are skipped. Imported snippets never run automatically. Host trust, app
 preferences, connection history and MCP activity stay on the original device.
+
+Use TamioX 0.2.0 or later on the destination computer when moving an imported
+vault. Older versions cannot read servers marked **Set up login**.
 
 ## MCP
 

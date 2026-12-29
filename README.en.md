@@ -39,9 +39,13 @@ Check your download against the included `SHA256SUMS` file.
 | Linux x64 | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
 | Debian / Ubuntu x64 | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
 
-**First launch on macOS.** The app has not been notarized by Apple. If macOS
-reports that the v0.1.0 app is damaged, stop there. A signature fix on the
-development branch is scheduled for the next release.
+**First launch on macOS.** Version 0.2.0 fixes the incomplete signature in
+v0.1.0. If you saw a damaged-app warning on v0.1.0, download the new DMG
+and replace the older copy in Applications. The app has an ad hoc signature
+and has not been notarized by Apple. If macOS cannot verify the developer,
+check the file and its source before using **Open Anyway** in **System
+Settings → Privacy & Security**. See [Apple's guidance](https://support.apple.com/en-us/102445).
+Stop if the new copy is reported as damaged.
 
 ## Build from source
 
@@ -74,8 +78,7 @@ For a local shell, press **Cmd+T** on macOS or **Ctrl+T** on Windows and Linux.
 ## Moving from Tamio
 
 TamioX is an independent desktop port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3).
-It uses a separate vault. The following import options are on the development
-branch for the next release.
+It uses a separate vault. Version 0.2.0 adds direct import on the same Mac.
 
 1. Save your changes in Tamio and switch to TamioX on the same Mac.
    Open **Settings → Import from Tamio**.
