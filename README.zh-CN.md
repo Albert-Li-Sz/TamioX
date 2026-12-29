@@ -24,7 +24,16 @@
 
 ## 试用预览版
 
-在 [GitHub Actions](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 中打开构建成功的记录，可从 **Artifacts** 下载 macOS 应用、Windows 安装程序或 Debian 安装包。预览包未经发布签名，也可以按下面的步骤自行构建。
+在 [GitHub Actions](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml) 中打开构建成功的记录，从 **Artifacts** 按需下载。预览包未经发布签名。
+
+| 平台 | 下载格式 | 安装方式 |
+| --- | --- | --- |
+| Windows | `.msi` | 双击安装包，按向导完成安装。 |
+| macOS | `.dmg` | 打开磁盘映像，将 TamioX 拖入「应用程序」。 |
+| Linux | `.AppImage` | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
+| Debian / Ubuntu | `.deb` | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
+
+## 从源码构建
 
 三个平台都需要 Node.js 24 和稳定版 Rust。其余依赖如下。
 

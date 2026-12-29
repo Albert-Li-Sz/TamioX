@@ -29,9 +29,17 @@ all three platforms.
 
 ## Try the preview
 
-The [Desktop workflow](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
-builds a macOS app, a Windows installer and a Debian package. Select a
-successful run to download its unsigned artifacts. You can also build locally.
+Open a successful [Desktop build](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
+and choose a file under **Artifacts**. Preview packages are unsigned.
+
+| Platform | Download | Installation |
+| --- | --- | --- |
+| Windows | `.msi` | Open the installer and follow the prompts. |
+| macOS | `.dmg` | Open the disk image and drag TamioX to Applications. |
+| Linux | `.AppImage` | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
+| Debian / Ubuntu | `.deb` | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
+
+## Build from source
 
 | Platform | Build requirements in addition to Node.js 24 and stable Rust |
 | --- | --- |

@@ -10,13 +10,14 @@ Use Node.js 24, npm, stable Rust and the tools for your platform.
 
 - **macOS 14+** requires the Xcode command line tools.
 - **Windows x64** uses the MSVC Rust toolchain, Visual Studio C++ Build Tools
-  with the Windows SDK, WebView2, Perl and NASM on PATH.
+  with the Windows SDK, WebView2, Perl and NASM on PATH. Enable the Windows
+  VBScript feature for WiX-based MSI builds.
 - **Ubuntu 24.04** needs a desktop session, a working D-Bus Secret Service
   such as GNOME Keyring and the following build dependencies.
 
 ```sh
 sudo apt-get install build-essential pkg-config perl libssl-dev libxdo-dev \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev patchelf
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev patchelf libfuse2t64
 ```
 
 Run these commands at the repository root.
@@ -44,15 +45,22 @@ A separate read-only test uses a running SSH agent and environment variables
 `cargo test --manifest-path src-tauri/Cargo.toml verified_remote -- --ignored`
 to check the PTY, monitoring and SFTP on that server.
 
-| Native build host | Package command |
-| --- | --- |
-| macOS | `npm run tauri -- build --bundles app --no-sign` |
-| Windows | `npm run tauri -- build --bundles nsis --no-sign` |
-| Linux | `npm run tauri -- build --bundles deb --no-sign` |
+## Package the desktop app
 
-Tauri writes packages under `src-tauri/target/release/bundle`. On macOS the
-app is `macos/TamioX.app` inside that directory. The executables are named
-`tamiox` on macOS and Linux and `tamiox.exe` on Windows.
+Run `npm run package` on the target OS to build unsigned preview packages.
+Tauri reads the platform configuration in `src-tauri` and writes the files
+under `src-tauri/target/release/bundle/`. The Desktop workflow runs the
+same command and uploads each file separately.
+
+| Build host | Tauri configuration | Output |
+| --- | --- | --- |
+| Windows | `tauri.windows.conf.json` | `msi/*.msi` |
+| macOS | `tauri.macos.conf.json` | `dmg/*.dmg` |
+| Linux | `tauri.linux.conf.json` | `appimage/*.AppImage` and `deb/*.deb` |
+
+On Linux, choose one format. The AppImage runs in place after you grant
+execute permission. On Ubuntu 24.04, install `libfuse2t64` if FUSE is
+missing. The DEB installs TamioX through the system package manager.
 
 ## First connection
 
