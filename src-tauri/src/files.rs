@@ -41,6 +41,21 @@ pub struct Location {
     binding: Option<Binding>,
 }
 
+// A local file's identity must survive a rename, including when it takes
+// the place of another file. SFTP v3 only supplies owner and group IDs.
+#[derive(PartialEq, Clone)]
+enum EntryId {
+    #[cfg(unix)]
+    Unix(u128),
+    #[cfg(windows)]
+    Windows(u64, [u8; 16]),
+    #[cfg(windows)]
+    LegacyWindows(u32, u64),
+    #[cfg(windows)]
+    DisplayOnly,
+    RemoteOwner(u32),
+}
+
 #[derive(Serialize, PartialEq, Clone)]
 struct Entry {
     name: String,
@@ -52,7 +67,7 @@ struct Entry {
     hidden: bool,
     // Subsecond timestamps and file identity catch replacements during a copy.
     #[serde(skip)]
-    stamp: (u128, u64),
+    stamp: (EntryId, u64),
 }
 
 #[derive(Serialize)]
@@ -159,7 +174,7 @@ fn remote_entry(name: &str, m: &FileStat) -> Option<Entry> {
         permissions: permissions(m.perm.unwrap_or_default(), dir, link),
         hidden: name.starts_with('.'),
         stamp: (
-            u128::from(m.uid.unwrap_or_default()),
+            EntryId::RemoteOwner(m.uid.unwrap_or_default()),
             u64::from(m.gid.unwrap_or_default()),
         ),
     })

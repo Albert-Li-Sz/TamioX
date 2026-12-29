@@ -26,6 +26,8 @@ TamioX follows its own version sequence, starting at 0.1.0.
 ### Fixed
 
 - **Keep operations on the reviewed account.** A changed host, login, session or fingerprint invalidates stale reconnects and file operations. Delayed responses can no longer overwrite newer catalog changes.
+- **Reopen Files after retiring an automatic login.** TamioX clears the old account's directory, listing and pending transfers. Other accounts on the same server keep their own folders.
+- **Cancel a folder merge on Windows.** Rollback recognizes a transferred file even when Windows changes its creation time. A different file written by another app stays in place and the original is kept for recovery.
 - **Preserve the scope of an approval.** The topmost dialog handles close actions. A language change keeps cancellation and each approval scope in separate button columns. Disconnected MCP clients cannot leave unanswered requests behind.
 
 ## [0.2.0] - 2026-12-29

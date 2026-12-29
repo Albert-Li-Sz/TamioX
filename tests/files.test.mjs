@@ -7,6 +7,7 @@ import {
   fileKind,
   fileTargets,
   listedFolder,
+  loginAccounts,
   replacedSession,
   serverChanged,
   sessionRejected,
@@ -289,8 +290,8 @@ test("file quit guard waits for worker cleanup and retains stalled jobs after ti
   assert.equal(queue.hasActive(), false)
 })
 
-function verified(hosts = [primary], pins = known) {
-  return fileTargets(hosts, pins, (h) => "[" + h.address.toLowerCase() + "]:" + h.port)
+function verified(hosts = [primary], pins = known, identities = []) {
+  return fileTargets(hosts, pins, (h) => "[" + h.address.toLowerCase() + "]:" + h.port, identities)
 }
 test("file views reject a removed, replaced, untrusted or pending host on either side", () => {
   assert.equal(validLocation(remote, verified()), true)
@@ -347,9 +348,45 @@ test("file navigation establishes a backend session only on first read and never
   }
 })
 
+const automatic = [
+  { id: "one", username: "alice", automatic: true },
+  { id: "two", username: "bob", automatic: true },
+]
+
+test("retiring one automatic login clears its folders and transfers without redirecting other users", () => {
+  const host = { ...primary, username: "", auth: "auto" }
+  const initial = { host: "a", path: "", binding: verified([host], known, automatic).get("a") }
+  const dir = { path: "/home/alice", serial: 1, account: "alice" }
+  const first = terminalFolder(initial, dir)
+  const alice = listedFolder(first, { path: dir.path, binding: { ...first.binding, session: "first" } })
+  const bob = listedFolder(initial, {
+    path: "/home/bob",
+    binding: { ...initial.binding, session: "second", account: "bob" },
+  })
+  const [one, two] = automatic
+  for (const identities of [[two], [{ ...one, automatic: false }, two], [{ ...one, username: "new" }, two]]) {
+    const targets = verified([host], known, identities)
+    const fresh = { ...initial, binding: targets.get("a") }
+    assert.equal(terminalFolder(fresh, dir), undefined)
+    assert.equal(validLocation(first, targets, true), false)
+    assert.equal(validLocation(alice, targets), false)
+    assert.equal(validTransfer(request("upload", { to: alice }), targets), false)
+    assert.equal(validTransfer(request("download", { from: alice, to: local }), targets), false)
+    assert.equal(validLocation(fresh, targets, true), true)
+    assert.equal(validLocation(bob, targets), true)
+    assert.equal(terminalFolder(fresh, { ...dir, account: "bob", path: "/home/bob" }).path, "/home/bob")
+    assert.throws(() => listedFolder(fresh, { path: dir.path, binding: alice.binding }))
+  }
+  assert.equal(validLocation(alice, verified([host], known, [two, { ...one, id: "new" }])), true)
+  assert.equal(verified([host]).has(host.id), false)
+  assert.deepEqual([...loginAccounts({ ...host, username: "shared" }, automatic)], ["shared"])
+  assert.deepEqual([...loginAccounts({ ...host, auth: "identity", identity: "two" }, automatic)], ["bob"])
+  assert.equal(JSON.stringify(initial.binding).includes("alice"), false)
+})
+
 test("terminal directories constrain the first read and never cross SSH accounts", () => {
   const auto = { ...primary, username: "", auth: "auto" }
-  const targets = verified([auto])
+  const targets = verified([auto], known, automatic)
   const initial = { host: "a", path: "", binding: targets.get("a") }
   const dir = { path: "/srv/shared", serial: 1, account: "alice" }
   const first = terminalFolder(initial, dir)
@@ -383,7 +420,7 @@ test("terminal directories constrain the first read and never cross SSH accounts
 
 test("switching automatic accounts retires both sides of old transfers and blocks stale relays", () => {
   const auto = { ...primary, username: "", auth: "auto" }
-  const targets = verified([auto])
+  const targets = verified([auto], known, automatic)
   const first = { host: "a", path: "", binding: targets.get("a") }
   const bound = (account, session) =>
     listedFolder(first, { path: "/same", binding: { ...first.binding, account, session } })

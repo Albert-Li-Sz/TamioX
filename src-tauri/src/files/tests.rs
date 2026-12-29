@@ -287,6 +287,88 @@ fn cancellation_halfway_through_a_merge_restores_every_old_item() -> Result<()> 
     fx.assert_clean()
 }
 
+#[cfg(windows)]
+#[test]
+fn rollback_accepts_a_tunneled_creation_time() -> Result<()> {
+    use std::os::windows::fs::FileTimesExt;
+    let fx = Fixture::new()?;
+    let dst = fx.to.path.join("item");
+    fs::write(&dst, "original")?;
+    fs::write(fx.from.path.join("item"), "incoming")?;
+    let result = transfer::run(
+        &fx.from,
+        &fx.to,
+        "item",
+        Collision::Replace,
+        false,
+        &|_| panic!(),
+        &mut |_| {
+            if dst.exists() && fs::read(&dst)? == b"incoming" {
+                // Force the timestamp change even if the volume's tunnel cache is disabled.
+                let file = fs::OpenOptions::new().write(true).open(&dst)?;
+                file.set_times(fs::FileTimes::new().set_created(std::time::UNIX_EPOCH))?;
+                bail!("Cancelled");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    assert_eq!(fs::read(&dst)?, b"original");
+    fx.assert_clean()
+}
+
+#[test]
+fn rollback_preserves_a_replacement_with_matching_size_and_timestamps() -> Result<()> {
+    let fx = Fixture::new()?;
+    let dst = fx.to.path.join("item");
+    let previous = fx.to.path.join("moved");
+    fs::write(&dst, "original")?;
+    fs::write(fx.from.path.join("item"), "incoming")?;
+    let result = transfer::run(
+        &fx.from,
+        &fx.to,
+        "item",
+        Collision::Replace,
+        false,
+        &|_| panic!(),
+        &mut |_| {
+            if dst.exists() && fs::read(&dst)? == b"incoming" {
+                let metadata = fs::metadata(&dst)?;
+                let times = fs::FileTimes::new().set_modified(metadata.modified()?);
+                #[cfg(windows)]
+                let times = {
+                    use std::os::windows::fs::FileTimesExt;
+                    times.set_created(metadata.created()?)
+                };
+                fs::rename(&dst, &previous)?;
+                fs::write(&dst, "external")?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dst)?
+                    .set_times(times)?;
+                bail!("Cancelled");
+            }
+            Ok(())
+        },
+    );
+    let stage = fx
+        .to
+        .listing()?
+        .entries
+        .into_iter()
+        .find(|entry| entry.name.starts_with(".tamiox-transfer-"))
+        .context("Missing recovery folder")?
+        .name;
+    assert!(result.unwrap_err().to_string().contains(&stage));
+    assert_eq!(fs::read(&dst)?, b"external");
+    assert_eq!(fs::read(&previous)?, b"incoming");
+    assert_eq!(
+        fs::read(fx.to.path.join(stage).join("old-0/item"))?,
+        b"original"
+    );
+    Ok(())
+}
+
 #[test]
 fn changed_target_aborts_replace_without_trashing_the_new_file() -> Result<()> {
     let fx = Fixture::new()?;

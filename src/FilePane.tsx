@@ -41,7 +41,7 @@ import {
   X,
 } from "lucide-react"
 import { call, t } from "./api"
-import { countryFlag, endpoint, type Host } from "./model"
+import { countryFlag, endpoint, type Host, type Identity } from "./model"
 import { displayName, setPreference, usePreferences } from "./preferences"
 import { copyFilePaths, openLocal, revealLocal } from "./fileNative"
 import {
@@ -82,6 +82,7 @@ import {
 export type FilesProps = {
   host: string
   hosts: Host[]
+  identities: Identity[]
   known: Record<string, string>
   enable: (host: Host, action: () => void) => void
   active: boolean
@@ -224,6 +225,7 @@ export function FilePane(props: Props) {
 function FileBrowser({
   host,
   hosts,
+  targets,
   active,
   connection,
   connect,
@@ -338,6 +340,9 @@ function FileBrowser({
   }, [])
   useLayoutEffect(() => {
     if (!folder?.binding?.session) return
+    // The initial connection can still be valid for another automatic login.
+    // Retire its old listing before painting or accepting a late reply.
+    if (!validLocation(folder, targets)) return reject(accountChanged)
     acceptSession(folder)
     const stop = (matches: Rejected, replacement?: FileLocation) => {
       if (!matches(folder)) return
@@ -351,7 +356,7 @@ function FileBrowser({
     return () => {
       rejectedSessions.delete(stop)
     }
-  }, [folder?.binding?.session, reject])
+  }, [folder?.binding?.session, targets, reject])
   useLayoutEffect(() => {
     viewChanged(index, { host: source, folder: busy ? undefined : folder })
   }, [viewChanged, index, source, folder, busy])

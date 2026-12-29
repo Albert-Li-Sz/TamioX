@@ -1,4 +1,4 @@
-use super::{name_of, parent, permissions, safe_name, Entry};
+use super::{name_of, parent, permissions, safe_name, Entry, EntryId};
 use anyhow::{ensure, Context, Result};
 use rustix::{
     fd::OwnedFd,
@@ -54,7 +54,7 @@ fn entry(name: &str, stat: Stat) -> Option<Entry> {
         hidden,
         permissions: permissions(mode, dir, link),
         stamp: (
-            ((stat.st_dev as u128) << 64) | u128::from(stat.st_ino),
+            EntryId::Unix(((stat.st_dev as u128) << 64) | u128::from(stat.st_ino)),
             u64::from(stat.st_mtime_nsec as u32),
         ),
     })

@@ -9,7 +9,7 @@ import {
 } from "react"
 import { AlertTriangle, Copy, Folder, LoaderCircle, Move, X } from "lucide-react"
 import { call, choosePath, choosePaths, t } from "./api"
-import { endpoint, type Host } from "./model"
+import { endpoint, type Catalog } from "./model"
 import { Modal } from "./EditorFrame"
 import { clipboardFiles, createExportFolder, listenFileDrop } from "./fileNative"
 import { FilePane, type PaneView, type FilesProps, type TransferIntent } from "./FilePane"
@@ -44,9 +44,9 @@ import "./files.css"
 export { hasActiveTransfers, cancelTransfers, stopTransfersForQuit } from "./FileTransfers"
 
 // The global queue may still hold retry history after the last tab closes.
-export function reconcileFileTransfers(hosts: Host[], known: Record<string, string>) {
+export function reconcileFileTransfers({ hosts, known, identities }: Catalog) {
   if (!transfers.snapshot().length) return
-  const targets = fileTargets(hosts, known, endpoint)
+  const targets = fileTargets(hosts, known, endpoint, identities)
   transfers.invalidate((job) => !validTransfer(job, targets))
 }
 
@@ -184,8 +184,8 @@ function isMove(sources: FileSource[], target: Drop | undefined, copy: boolean) 
 }
 
 export function Files(props: FilesProps) {
-  const { host, hosts, known, active, directories } = props
-  const targets = useMemo(() => fileTargets(hosts, known, endpoint), [hosts, known])
+  const { host, hosts, known, identities, active, directories } = props
+  const targets = useMemo(() => fileTargets(hosts, known, endpoint, identities), [hosts, known, identities])
   const latest = useRef(targets)
   const [views, setViews] = useState<PaneView[]>([{ host: null }, { host }])
   const [prompt, ask] = useState<Prompt>()

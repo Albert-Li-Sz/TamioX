@@ -1,4 +1,4 @@
-use super::{name_of, parent, permissions, safe_name, Entry};
+use super::{name_of, parent, permissions, safe_name, Entry, EntryId};
 use anyhow::{ensure, Result};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -6,11 +6,14 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
     path::Path,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    MoveFileExW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
 };
 
 // Check pasted paths before even asking for metadata. UNC and device paths can
@@ -41,7 +44,47 @@ fn check_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn entry(name: &str, m: &Metadata) -> Entry {
+fn file_id(file: &File) -> io::Result<EntryId> {
+    // NTFS can give a newly published file the creation time of the file
+    // just moved to backup. ReFS can also require all 128 bits of the ID.
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the handle stays open and the output buffer has the requested layout and size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        return Ok(EntryId::Windows(
+            info.VolumeSerialNumber,
+            info.FileId.Identifier,
+        ));
+    }
+    // Some volumes implement only the older file index query.
+    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle and its matching output buffer remain live for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut legacy) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+    Ok(EntryId::LegacyWindows(legacy.dwVolumeSerialNumber, index))
+}
+
+fn attributes(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+fn checked_entry(name: &str, file: &File) -> io::Result<Entry> {
+    Ok(entry(name, &file.metadata()?, file_id(file)?))
+}
+
+fn entry(name: &str, m: &Metadata, id: EntryId) -> Entry {
     let link = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     let dir = m.is_dir() && !link;
     let access = if m.permissions().readonly() {
@@ -57,14 +100,14 @@ fn entry(name: &str, m: &Metadata) -> Entry {
         modified: m.last_write_time().saturating_sub(116444736000000000) / 10000000,
         hidden: name.starts_with('.') || m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
         permissions: permissions(if dir { access | 0o111 } else { access }, dir, link),
-        stamp: (u128::from(m.creation_time()), m.last_write_time()),
+        stamp: (id, m.last_write_time()),
     }
 }
 
 pub(super) fn lookup(path: &Path) -> Result<Option<Entry>> {
     check_dir(parent(path)?)?;
-    match path.symlink_metadata() {
-        Ok(m) => Ok(Some(entry(name_of(path)?, &m))),
+    match attributes(path) {
+        Ok(file) => Ok(Some(checked_entry(name_of(path)?, &file)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -84,9 +127,15 @@ pub(super) fn contents(path: &Path, strict: bool) -> Result<Vec<Entry>> {
             ensure!(!strict, "Invalid filename");
             continue;
         }
+        // Avoid opening every file in a large folder just to paint a listing.
+        // Transfers and recursive operations always request a strict scan.
+        if strict {
+            items.push(checked_entry(name, &attributes(&file)?)?);
+            continue;
+        }
         match item.metadata() {
-            Ok(m) => items.push(entry(name, &m)),
-            Err(e) if !strict && e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(m) => items.push(entry(name, &m, EntryId::DisplayOnly)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         }
     }
@@ -135,7 +184,7 @@ pub(super) fn reader(path: &Path, expected: &Entry) -> Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     ensure!(
-        &entry(&expected.name, &file.metadata()?) == expected,
+        &checked_entry(&expected.name, &file)? == expected,
         "Source changed"
     );
     Ok(file)

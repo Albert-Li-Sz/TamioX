@@ -1,4 +1,4 @@
-import type { Host } from "./model"
+import type { Host, Identity } from "./model"
 
 export const serverChanged = "The server or its trusted key changed. Reconnect before continuing."
 export const accountChanged = "The SSH account changed. Reopen the connection."
@@ -8,12 +8,31 @@ export function sessionRejected(error: unknown) {
 // Compare the same login options as ssh::same_connection locally. A symbol
 // keeps these client-only details out of serialized Tauri command arguments.
 const connectionOptions = Symbol("connectionOptions")
+const eligibleAccounts = Symbol("eligibleAccounts")
 export function loginOptions(host: Host) {
   return JSON.stringify([host.address, host.auth, host.identity, host.proxy, host.agentSocket, host.agentKey])
 }
 
+// A server username overrides the identity's default. Otherwise each enabled
+// identity may lead to a different home directory on the same server.
+export function loginAccounts(host: Host, identities: Identity[]) {
+  const accounts = new Set<string>()
+  if (host.auth === "pending") return accounts
+  const explicit = host.username.trim() ? host.username : undefined
+  if (host.auth === "auto" || host.auth === "identity") {
+    for (const identity of identities) {
+      if (host.auth === "auto" ? !identity.automatic : host.identity !== identity.id) continue
+      const user = explicit ?? identity.username
+      if (user?.trim()) accounts.add(user)
+      if (explicit) break
+    }
+  } else if (explicit) accounts.add(explicit)
+  return accounts
+}
+
 export type Binding = {
   [connectionOptions]?: string
+  [eligibleAccounts]?: ReadonlySet<string>
   host: string
   endpoint: string
   username: string
@@ -35,19 +54,23 @@ export function fileTargets(
   hosts: Host[],
   known: Record<string, string>,
   endpoint: (host: Host) => string,
+  identities: Identity[],
 ): VerifiedTargets {
   const targets = new Map<string, Binding>()
   for (const host of hosts) {
     const key = endpoint(host)
     const fingerprint = known[key]
-    if (host.auth !== "pending" && fingerprint)
-      targets.set(host.id, {
-        host: host.id,
-        endpoint: key,
-        username: host.username,
-        fingerprint,
-        [connectionOptions]: loginOptions(host),
-      })
+    if (!fingerprint) continue
+    const accounts = loginAccounts(host, identities)
+    if (!accounts.size) continue
+    targets.set(host.id, {
+      host: host.id,
+      endpoint: key,
+      username: host.username,
+      fingerprint,
+      [connectionOptions]: loginOptions(host),
+      [eligibleAccounts]: accounts,
+    })
   }
   return targets
 }
@@ -67,6 +90,7 @@ function matchesAccount(binding: Binding, account?: string): account is string {
   return (
     !!account?.trim() &&
     (!binding.username.trim() || binding.username === account) &&
+    (!binding[eligibleAccounts] || binding[eligibleAccounts].has(account)) &&
     (binding.account === undefined || binding.account === account)
   )
 }
@@ -100,8 +124,10 @@ export function validLocation(location: FileLocation, targets: VerifiedTargets, 
   const target = targets.get(location.host)
   const binding = location.binding
   return (
+    !!target &&
     sameServer(binding, target) &&
-    binding[connectionOptions] === target?.[connectionOptions] &&
+    binding[connectionOptions] === target[connectionOptions] &&
+    (binding.account === undefined || matchesAccount(target, binding.account)) &&
     (binding.session
       ? matchesAccount(binding, binding.account)
       : initial && (binding.account === undefined || matchesAccount(binding, binding.account)))

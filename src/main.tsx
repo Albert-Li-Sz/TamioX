@@ -16,7 +16,7 @@ import {
   stopTransfersForQuit,
 } from "./Files"
 import { transfers as transferQueue } from "./FileTransfers"
-import { loginOptions } from "./fileOperations"
+import { loginAccounts, loginOptions } from "./fileOperations"
 import { activeTransfer } from "./fileQueue"
 import { Home, Manage, useMetrics } from "./Home"
 import { Import } from "./Import"
@@ -138,7 +138,7 @@ function App() {
 
   function setCatalog(data: Catalog) {
     if ((data.generation ?? 0) < (current.current.generation ?? 0)) return
-    reconcileFileTransfers(data.hosts, data.known)
+    reconcileFileTransfers(data)
     const dirty = new Set<string>()
     const next = new Map(data.hosts.map((h) => [h.id, h]))
     for (const h of current.current.hosts) {
@@ -152,7 +152,14 @@ function App() {
       )
         dirty.add(h.id)
     }
-    if (dirty.size) setDirectories((old) => without(old, dirty))
+    setDirectories((old) => {
+      const retired = new Set(dirty)
+      for (const [id, { account }] of Object.entries(old)) {
+        const host = next.get(id)
+        if (!host || !account || !loginAccounts(host, data.identities).has(account)) retired.add(id)
+      }
+      return retired.size ? without(old, retired) : old
+    })
     current.current = data
     renderCatalog(data)
   }
@@ -402,11 +409,7 @@ function App() {
       s.loginOptions === loginOptions(host) &&
       host.auth !== "pending" &&
       host.username === prior.username &&
-      (!prior.account ||
-        host.username === prior.account ||
-        (host.auth === "auto" &&
-          !host.username &&
-          current.current.identities.some((i) => i.automatic && i.username === prior.account))) &&
+      (!prior.account || loginAccounts(host, current.current.identities).has(prior.account)) &&
       endpoint(host) === prior.endpoint &&
       current.current.known[prior.endpoint] === prior.pin
     )
@@ -432,6 +435,8 @@ function App() {
     void editBackground("touch", { id: h.id, endpoint: endpoint(h), banner }).catch(report)
   }
   function directoryChanged(h: string, path: string, account?: string) {
+    const host = current.current.hosts.find((item) => item.id === h)
+    if (!host || !account || !loginAccounts(host, current.current.identities).has(account)) return
     setDirectories((old) =>
       old[h]?.path === path && old[h].account === account
         ? old
@@ -876,6 +881,7 @@ function App() {
             <Files
               host={id}
               hosts={hosts}
+              identities={catalog.identities}
               known={catalog.known}
               enable={enable}
               active={page === fileRoute(id)}
