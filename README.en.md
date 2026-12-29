@@ -21,7 +21,7 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en-dark.png">
-  <img src="docs/images/en-light.png" alt="Ten example servers on the TamioX dashboard, with CPU, memory, disk and network readings for the selected Ubuntu host">
+  <img src="docs/images/en-light.png" alt="Ten example servers on the TamioX dashboard, with system information, load and a CPU usage chart for the selected host">
 </picture>
 
 *Home with sample hosts and simulated readings. The layout may vary by version.*
@@ -56,7 +56,7 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 | Sessions and snippets | Switch between terminals, files and monitoring by server. Open multiple terminals, duplicate a session, or close a group. SSH can retry after network interruptions. Search and insert snippets, review a batch run, then check output and exit codes by server. |
 | Terminal settings | Search seven categories, preview themes, edit colors and shortcuts, and control multiline paste and clipboard writes. TamioX uses xterm.js, so some text rendering and keyboard behavior differ from Tamio’s Ghostty terminal. |
 | Dual-pane SFTP | Point either pane at a local or remote folder. Copy between servers, follow the terminal directory, handle conflicts, and track, cancel or retry transfers. Choose **Prepare for drag out** before dragging a remote file to the desktop. Local deletions go to the Trash. Remote deletions are permanent. |
-| Monitoring and tray | Read CPU, memory, disk, load and network usage on Linux and macOS hosts over SSH. Confirm process termination or Docker actions, follow logs, open a container shell, or pin a server to the menu bar or system tray. |
+| Monitoring and tray | Read CPU, memory, disk, load and network usage on Linux and macOS hosts over SSH. Confirm process termination or Docker actions, follow logs, open a container shell, or pin a server to the menu bar or system tray. Pinned servers and open monitors keep sampling when you turn off live status. |
 | Port forwarding | Start local or remote TCP forwards on loopback. Request a free port, reconnect after network loss or stop all forwards. Tunnels can stay open after you close a terminal. |
 | Updates | Check GitHub releases under **Settings → About**. Opt into daily checks and background downloads. You install the package after SHA-256 verification. TamioX does not use Tamio’s Sparkle installer for macOS. |
 
@@ -71,6 +71,13 @@ Choose a folder your cloud provider syncs, including iCloud Drive on macOS. Ente
 Copy the Claude Code command, Codex configuration or generic stdio settings from **Settings → MCP**. The optional [TamioX skill](skills/tamiox/SKILL.md) lists all 23 tools. Check the client, targets and full action before declining or allowing once. **Allow for 1 Hour** and **Always Allow** cover all servers for that client. Revoke access on the same settings page. Some sensitive actions always require a separate approval.
 
 Tools keep saved passwords and private keys out of responses. Clients can read snippet code and command output, so keep secrets out of both. Reuse a `task` name across related steps to review activity by server and task. Permissions stay on the device that granted them.
+
+<details>
+<summary>View the MCP server status and client permissions with sample data</summary>
+
+![MCP settings showing the server switch, status and a revoke button for each approved client](docs/images/mcp-en.png)
+
+</details>
 
 See the [Chinese user guide](docs/guide.zh-CN.md) and the [desktop comparison with Tamio 0.3.3](docs/parity.md).
 

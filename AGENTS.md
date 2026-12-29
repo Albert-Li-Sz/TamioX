@@ -10,7 +10,8 @@ and the optional SSH tests. Run commands from the repository root.
   defines the Tauri IPC calls. `src/model.ts` holds parsing and display logic.
 - `src-tauri/src/` contains the Rust backend. `store.rs` and `backup.rs` manage
   the encrypted vault. `ssh.rs`, `session.rs`, `files.rs` and `forward.rs`
-  handle connections. `agent.rs` handles MCP approval and activity.
+  handle connections. `agent.rs` and `agent_tools/` handle MCP approval,
+  requests and activity. `sync.rs` and `sync_merge.rs` manage shared data.
 - `src-tauri/tauri.conf.json` configures all platforms. Keep native overrides
   in the matching platform config file.
 - `tests/` holds frontend tests. Rust unit and integration tests live beside
@@ -21,11 +22,18 @@ and the optional SSH tests. Run commands from the repository root.
 ```sh
 npm ci
 npm test
+node scripts/check-i18n.mjs
+node scripts/third-party-notices.mjs --check
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
+
+For SSH and SFTP changes, run `python3 scripts/test-loopback.py` on a
+Mac or Linux host with OpenSSH server installed. It uses temporary keys and
+an isolated SSH server. See the [desktop guide](docs/desktop.md) for the
+optional read-only test against a trusted server.
 
 After changing the desktop application, build the native package for the
 host platform. The Desktop workflow builds all three targets. Use
