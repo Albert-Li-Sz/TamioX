@@ -5,6 +5,8 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Added
 
 - **Review the license on first launch.** The welcome screen shows the TamioX MITNC-1.1 terms and records acceptance on this device.
@@ -12,7 +14,7 @@ TamioX follows its own version sequence, starting at 0.1.0.
 - **Recover an inaccessible vault.** Start with a temporary in-memory vault or restore an encrypted backup into a separate vault. Review changes, host fingerprints and optional data before restoring.
 - **Control migration from Tamio.** Select individual records, review updates and deletions, and approve matching startup commands separately. Recheck shared-folder changes and conflicts before syncing.
 - **Display terminal graphics.** Use directly transmitted Kitty images, indexed colors, animation, Unicode placeholders and relative placement alongside SIXEL and iTerm images. Configure separate main and alternate screen budgets.
-- **Review updates in a dedicated dialog.** Distribution builds verify a signed checksum manifest. Eligible signed Mac installations can install a verified update on quit with one-time consent.
+- **Review updates in a dedicated dialog.** These installers use SHA-256 verification and manual installation. The optional signed distribution workflow adds a signed manifest and supports installing a verified Mac update on quit.
 
 ### Changed
 

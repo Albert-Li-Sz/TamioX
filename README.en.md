@@ -17,9 +17,9 @@
 
 TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3). Click a Home card to inspect processes and containers, double-click to open an SSH terminal, or choose **Files** to transfer a directory over SFTP. All three platforms share the same Tauri 2, Rust and React code.
 
-> **[Download TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)** for 23 MCP tools, continuous encrypted sync, SSH jump hosts and in-app update checks. Before upgrading from v0.2.0, export a backup under **Settings → Encrypted backups** in the old app.
+> **[Download TamioX v0.4.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.4.0)** to compare SSH configuration changes, recover a vault, display Kitty graphics and keep transfers running when you close Files.
 
-The rest of this page covers development builds. For v0.3.0, see the [release documentation](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/README.en.md). **Review your startup snippets before switching builds. In the development version, each successful SSH reconnect runs the server’s startup snippet again, including after automatic retries.**
+**Export an encrypted backup and review startup snippets before upgrading.** In v0.4.0 every successful SSH reconnect runs the enabled snippet again, including automatic retries. Unlink any command that should only run once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en-dark.png">
@@ -40,7 +40,7 @@ The rest of this page covers development builds. For v0.3.0, see the [release do
 | Linux x64 | AppImage | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
 | Debian / Ubuntu x64 | DEB | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
 
-**First launch on macOS.** Version 0.2.0 fixes the incomplete signature in v0.1.0. If v0.1.0 was reported as damaged, replace the old copy in Applications with one from the new DMG. Version 0.3.0 has an ad hoc signature and has not been notarized by Apple. If macOS cannot verify the developer, check the file and its source before using **Open Anyway** in **System Settings → Privacy & Security**. See [Apple’s guidance](https://support.apple.com/en-us/102445). Stop if macOS reports the new copy as damaged.
+**First launch on macOS.** Version 0.2.0 fixes the incomplete signature in v0.1.0. If v0.1.0 was reported as damaged, replace the old copy in Applications with one from the new DMG. Version 0.4.0 has an ad hoc signature and has not been notarized by Apple. If macOS cannot verify the developer, check the file and its source before using **Open Anyway** in **System Settings → Privacy & Security**. See [Apple’s guidance](https://support.apple.com/en-us/102445). Stop if macOS reports the new copy as damaged.
 
 ## Connect or migrate
 

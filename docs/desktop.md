@@ -2,7 +2,7 @@
 
 The `main` branch targets macOS, Windows and Linux. The desktop interface uses
 React and TypeScript in Tauri 2. Rust owns SSH, local PTYs, file operations,
-the encrypted vault and MCP. This guide follows the development branch after v0.3.0.
+the encrypted vault and MCP. This guide covers TamioX v0.4.0.
 See the [user guide](guide.zh-CN.md) and [Tamio 0.3.3 comparison](parity.md)
 for the feature inventory and differences from the original Mac client.
 

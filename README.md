@@ -17,9 +17,9 @@
 
 TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的独立桌面移植版。单击「概览」卡片查看进程和容器，双击打开 SSH 终端，切到「文件」即可通过 SFTP 传输目录。三个平台共用 Tauri 2、Rust 和 React 代码。
 
-> **[下载 TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)**　现已支持 23 个 MCP 工具、持续加密同步、SSH 跳板连接和应用内检查更新。从 v0.2.0 升级前，请先在旧版「设置 → 加密备份」导出备份。
+> **[下载 TamioX v0.4.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.4.0)**　新增 SSH 配置变更对比、加密库恢复和 Kitty 终端图像。关闭文件页后传输可在后台继续。
 
-下文介绍当前开发版。使用 v0.3.0 的用户请参阅[对应版本的说明](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/docs/guide.zh-CN.md)。**切换到开发版前，请检查服务器的启动片段。开发版在手动或自动重连成功后会再次执行该片段。**
+**升级前请导出加密备份，并检查服务器启动片段。** v0.4.0 每次成功重连 SSH 都会再次执行已启用的片段，包括自动重连。只应运行一次的命令请先解除关联。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-dark.png">
@@ -40,7 +40,7 @@ TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的�
 | Linux x64 | AppImage | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
 | Debian / Ubuntu x64 | DEB | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
 
-**macOS 首次打开**　v0.2.0 修复了 v0.1.0 的签名不完整问题。若旧版提示「已损坏」，请从新 DMG 替换「应用程序」中的旧副本。v0.3.0 使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先核对文件和来源，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 使用「系统设置 → 隐私与安全性 → 仍要打开」。如果新副本仍提示已损坏，请停止使用。
+**macOS 首次打开**　v0.2.0 修复了 v0.1.0 的签名不完整问题。若旧版提示「已损坏」，请从新 DMG 替换「应用程序」中的旧副本。v0.4.0 使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先核对文件和来源，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 使用「系统设置 → 隐私与安全性 → 仍要打开」。如果新副本仍提示已损坏，请停止使用。
 
 ## 连接或迁移服务器
 
