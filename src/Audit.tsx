@@ -262,7 +262,13 @@ function HostList({ record, name }: { record: AuditRecord; name: (h: AuditHost) 
             {host.elapsedMs > 0 && <span>{duration(host.elapsedMs)}</span>}
             {host.truncated && <span className="auditWarning">{t("Output truncated")}</span>}
             {host.cleared ? (
-              <span>{t("Output cleared")}</span>
+              <span>
+                {host.clearedReason === "capacity"
+                  ? t("Output cleared to free space")
+                  : host.clearedReason === "expired"
+                    ? t("Output retention period ended")
+                    : t("Output cleared")}
+              </span>
             ) : (
               host.outputBytes > 0 && (
                 <button

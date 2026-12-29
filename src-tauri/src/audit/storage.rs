@@ -1,6 +1,6 @@
 //! Audit records live beside the vault, never in the catalog or the sync payload.
 //! Encrypt metadata separately so paging through requests never loads their output.
-use super::{Entry, Policy, Record};
+use super::{ClearReason, Entry, Policy, Record};
 use crate::store::Store;
 use aes_gcm::{
     aead::{Aead, AeadCore, OsRng, Payload},
@@ -239,9 +239,13 @@ fn load(db: &Connection, key: &[u8], seq: u64) -> Result<Entry> {
     Ok(Entry { record, outputs })
 }
 
-fn clear_output(record: &mut Record) {
+fn clear_output(record: &mut Record, reason: ClearReason) {
     for host in &mut record.hosts {
-        host.cleared |= host.output_bytes > 0;
+        // Restoring an older archive must not rewrite the original reason.
+        if !host.cleared && host.output_bytes > 0 {
+            host.cleared = true;
+            host.cleared_reason = Some(reason);
+        }
     }
 }
 
@@ -269,7 +273,12 @@ fn prune(db: &Connection, key: &[u8], p: &Policy, time: u64, limit: u64) -> Resu
             break;
         };
         let mut record = decode(key, &locator, &body)?;
-        clear_output(&mut record);
+        let reason = if time.saturating_sub(record.time) >= u64::from(p.output_days) * DAY {
+            ClearReason::Expired
+        } else {
+            ClearReason::Capacity
+        };
+        clear_output(&mut record, reason);
         save(db, key, p, &record, &[])?;
     }
     while bytes(db)? > limit {
@@ -444,7 +453,7 @@ pub(crate) fn restore_rows(
                     host.output_bytes = output.len() as u64;
                 }
             }
-            clear_output(&mut record);
+            clear_output(&mut record, ClearReason::Expired);
             outputs.clear();
         }
         record.restored = true;
@@ -534,6 +543,11 @@ mod tests {
         let expired = get(&db, "expired")?.unwrap();
         assert_eq!(expired.record.grant_id, "audit link");
         assert!(!expired.record.hosts[0].cleared && expired.record.hosts[1].cleared);
+        assert_eq!(expired.record.hosts[0].cleared_reason, None);
+        assert_eq!(
+            expired.record.hosts[1].cleared_reason,
+            Some(ClearReason::Expired)
+        );
         assert_eq!(expired.record.hosts[1].output_bytes, 6000);
         assert!(expired.outputs.iter().all(String::is_empty));
         assert!(!get(&db, "kept")?.unwrap().outputs[1].is_empty());
@@ -576,7 +590,20 @@ mod tests {
             prune(sql, key, &Policy::default(), now(), limit)
         })?;
         assert!(usage(&db)? <= limit);
-        assert!(get(&db, "older")?.unwrap().record.hosts[1].cleared);
+        let mut older = get(&db, "older")?.unwrap();
+        assert!(older.record.hosts[1].cleared);
+        assert_eq!(
+            older.record.hosts[1].cleared_reason,
+            Some(ClearReason::Capacity)
+        );
+        older.record.time = now() - 91 * DAY;
+        let restored = Store::memory_store()?;
+        let (_, update) = restored.prepare(|_| Ok(()))?;
+        restored.commit_with_audit(update, [Ok(older)])?;
+        assert_eq!(
+            get(&restored, "older")?.unwrap().record.hosts[1].cleared_reason,
+            Some(ClearReason::Capacity)
+        );
         for id in ["newer", "running"] {
             assert!(!get(&db, id)?.unwrap().outputs[1].is_empty());
         }
@@ -659,6 +686,7 @@ mod tests {
         assert_ne!(recent.grant_id, local.grant_id);
         assert_ne!(recent.task_id, local.task_id);
         assert!(expired.hosts[1].cleared);
+        assert_eq!(expired.hosts[1].cleared_reason, Some(ClearReason::Expired));
         assert!(get(&db, "gone")?.is_none());
         Ok(())
     }

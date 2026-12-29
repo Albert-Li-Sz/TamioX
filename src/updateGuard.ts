@@ -1,15 +1,16 @@
 // A batch can have queued commands even between two native workers. Track
 // it until the last end event, including after its results window closes.
-export const batches = new Map<symbol, { count: number; stop: () => void }>()
+export const batches = new Map<symbol, { title: string; count: number; stop: () => void }>()
 
 export type Work = {
   jobs: Set<string | symbol>
+  tasks: string[]
   transfers: number
   batches: number
   mcp: number
   connections: { id: string; label: string }[]
 }
-export type NativeWork = { mcp: number; calls: string[]; forwards: string[]; held: boolean }
+export type NativeWork = { mcp: number; calls: string[]; labels: string[]; forwards: string[]; held: boolean }
 export type GuardMode = "check" | "hold" | "force" | "release"
 export const pending = (w: Work) => w.transfers + w.batches + w.mcp
 

@@ -2,6 +2,7 @@ import { useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { CirclePause, LoaderCircle } from "lucide-react"
 import { call, t } from "./api"
+import { visible } from "./agentModel"
 import { Modal, topDialog } from "./EditorFrame"
 import { checkTransferRecovery, stopTransfersForQuit, transfers } from "./FileTransfers"
 import { activeTransfer } from "./fileQueue"
@@ -64,6 +65,11 @@ function PromptView({ prompt, plan }: { prompt: Prompt; plan: Plan }) {
           <>
             <strong>{t("Stop these tasks before installing?")}</strong>
             <Tasks work={work} />
+            <ul>
+              {work.tasks.map((task, index) => (
+                <li key={index}><bdi>{visible(task)}</bdi></li>
+              ))}
+            </ul>
           </>
         )}
         {work.connections.length > 0 && (
@@ -96,12 +102,18 @@ export function useUpdateWait(connections: (forwards: string[]) => Work["connect
       await guardUpdate({
         valid: () => plannedUpdate() === plan,
         inspect: (mode, approved) => call<NativeWork>("update_workload", { mode, approved }),
-        local: ({ mcp, calls, forwards }) => {
+        local: ({ mcp, calls, labels, forwards }) => {
           const files = transfers.snapshot().filter(activeTransfer)
+          const runs = [...batches.values()]
           return {
-            jobs: new Set([...batches.keys(), ...files.map((job) => job.id), ...(calls ?? [])]),
+            jobs: new Set([...batches.keys(), ...files.map((job) => job.id), ...calls]),
+            tasks: [
+              ...files.map((job) => t("File transfers") + " · " + job.entry.name),
+              ...runs.map((run) => t("Batch commands") + " · " + run.title + " × " + run.count),
+              ...calls.map((id, i) => "MCP · " + (labels[i] || id.slice(0, 8))),
+            ],
             transfers: files.length,
-            batches: [...batches.values()].reduce((n, b) => n + b.count, 0),
+            batches: runs.reduce((n, b) => n + b.count, 0),
             mcp,
             connections: latest.current(forwards),
           }

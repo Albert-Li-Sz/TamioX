@@ -94,7 +94,8 @@ a period or lowering the limit may remove data immediately.
 
 When space runs out, TamioX removes output from the oldest completed tasks
 first, then the oldest completed records if needed. The capacity limit can
-shorten the retention period. Automatic cleanup leaves running tasks alone.
+shorten the retention period. Expand a record to see whether the output
+expired or was removed early to free space. Automatic cleanup leaves running tasks alone.
 
 Clearing the audit removes **all completed audit records**, including those
 outside the current filters. It leaves running tasks and the activity list

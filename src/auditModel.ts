@@ -10,6 +10,7 @@ export type AuditHost = {
   truncated: boolean
   outputBytes: number
   cleared: boolean
+  clearedReason?: "expired" | "capacity"
 }
 
 export type AuditRecord = {

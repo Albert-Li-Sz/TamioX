@@ -17,6 +17,7 @@ pub(crate) enum Mode {
 pub(crate) struct Workload {
     mcp: usize,
     calls: Vec<String>,
+    labels: Vec<String>,
     forwards: Vec<String>,
     held: bool,
 }
@@ -40,10 +41,11 @@ pub(crate) fn update_workload(
             false
         }
     };
-    let calls = agent::running_ids(&app);
+    let (calls, labels) = agent::running_calls(&app);
     Ok(Workload {
         mcp: calls.len(),
         calls,
+        labels,
         forwards: forward::statuses(&app)
             .into_iter()
             .filter(|status| status.active())

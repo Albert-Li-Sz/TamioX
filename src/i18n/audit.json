@@ -23,6 +23,8 @@
   "End date": "结束日期",
   "Output truncated": "输出已截断",
   "Output cleared": "输出已清理",
+  "Output cleared to free space": "达到容量上限，输出已清理",
+  "Output retention period ended": "保留期已到，输出已清理",
   "Hide output": "隐藏输出",
   "Show output": "查看输出",
   "Output unavailable": "无法获取输出",

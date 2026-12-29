@@ -90,6 +90,15 @@ const base = {
   ],
 }
 
+test("audit distinguishes expired output from early removal under storage pressure", () => {
+  const { HostList } = fixture()
+  const hosts = ["capacity", "expired"].map((clearedReason) => ({ ...base.hosts[1], clearedReason }))
+  const html = render(HostList, { record: { ...base, hosts }, name: (host) => host.name })
+  assert.match(html, /Output cleared to free space/)
+  assert.match(html, /Output retention period ended/)
+  assert.doesNotMatch(html, /Show output/)
+})
+
 test("grouped calls keep different clients, restored history and grant timelines separate", () => {
   const { AuditLog } = fixture()
   const records = [

@@ -87,7 +87,7 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
       (request, onEvent) => stream("batch_snippet", crypto.randomUUID(), { request }, onEvent),
       (results) => {
         const count = results.filter((row) => row.ended === undefined).length
-        if (count) batches.set(id, { count, stop: () => stop.current?.() })
+        if (count) batches.set(id, { title, count, stop: () => stop.current?.() })
         else batches.delete(id)
         if (live.current) setRows(results)
       },

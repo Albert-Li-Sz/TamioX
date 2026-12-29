@@ -29,7 +29,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, MutexGuard,
+        mpsc, Arc, Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -221,6 +221,7 @@ pub enum Decision {
 
 struct Call {
     id: String,
+    update_label: OnceLock<String>,
     generation: u64,
     input_closed: AtomicBool,
     cancelled: AtomicBool,
@@ -229,6 +230,7 @@ impl Call {
     fn new(generation: u64) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
+            update_label: OnceLock::new(),
             generation,
             input_closed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -469,13 +471,16 @@ impl Drop for ActiveCall<'_> {
     }
 }
 
-pub(crate) fn running_ids(app: &AppHandle) -> Vec<String> {
+pub(crate) fn running_calls(app: &AppHandle) -> (Vec<String>, Vec<String>) {
     app.state::<Agent>()
         .lock()
         .calls
         .iter()
-        .map(|call| call.id.clone())
-        .collect()
+        .map(|call| {
+            let label = call.update_label.get().cloned().unwrap_or_default();
+            (call.id.clone(), label)
+        })
+        .unzip()
 }
 
 pub(crate) fn hold_for_update(app: &AppHandle, approved: Option<&[String]>) -> bool {
@@ -765,6 +770,15 @@ fn execute(
     if resource {
         request.tool = "resources/read".into();
     }
+    // Only use the redacted approval labels. Never put command arguments
+    // or output into the restart confirmation.
+    let _ = call.update_label.set(
+        [request.client.as_str(), &request.task, &request.tool]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    );
     let mut log = Log::start(db, &request, &plan, &secrets)
         .map_err(|_| trace::write_error(app, db, &call.id, false))?;
     catalog_changed(app);

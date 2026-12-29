@@ -45,6 +45,15 @@ pub(crate) struct Host {
     pub truncated: bool,
     pub output_bytes: u64,
     pub cleared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_reason: Option<ClearReason>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ClearReason {
+    Expired,
+    Capacity,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
