@@ -1,0 +1,5 @@
+{
+  "No servers match “{query}”": "没有服务器匹配“{query}”",
+  "No servers in {group} match “{query}”": "“{group}”组内没有服务器匹配“{query}”",
+  "Add a password or key to see live status.": "添加密码或密钥后即可查看实时状态。"
+}

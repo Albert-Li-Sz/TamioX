@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react"
-import { Check, ChevronDown, ChevronLeft, ChevronRight, RotateCcw, Search } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { Check, ChevronDown, RotateCcw, Search } from "lucide-react"
 import { t } from "./api"
 import {
   normalizeColor,
@@ -10,13 +10,27 @@ import {
   themePair,
   type TerminalTheme,
 } from "./terminalCatalog"
+import { settingIssue, useSettingDraft } from "./terminalSettingsModel"
 
 type Change = (value?: string) => void
 
-function HexField({ label, color, change }: { label: string; color: string; change: Change }) {
-  const [draft, setDraft] = useState(color)
-  useEffect(() => setDraft(color), [color])
-  const valid = normalizeColor(draft)
+function HexField({
+  label,
+  value,
+  color,
+  change,
+}: {
+  label: string
+  value: string
+  color: string
+  change: Change
+}) {
+  const help = t("Enter a six-digit hex color or an X11 name. Clear to reset.")
+  const { input, issue } = useSettingDraft(
+    value,
+    (raw) => settingIssue({ key: "", control: "color" }, raw),
+    (raw) => change(raw.trim() || undefined),
+  )
   return (
     <div className="termHex">
       <input
@@ -26,24 +40,14 @@ function HexField({ label, color, change }: { label: string; color: string; chan
         onChange={(event) => change(event.target.value)}
       />
       <input
+        {...input}
         className="termHexInput"
         aria-label={label}
-        value={draft}
+        placeholder={color}
         spellCheck={false}
-        maxLength={7}
-        aria-invalid={!valid}
-        title={t("Enter a six-digit hex color")}
-        onChange={(event) => {
-          const next = event.target.value
-          setDraft(next)
-          const normalized = normalizeColor(next)
-          if (normalized) change(normalized)
-        }}
-        onBlur={() => setDraft(color)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur()
-        }}
+        title={help}
       />
+      {issue && <small role="alert">{t(issue)}</small>}
     </div>
   )
 }
@@ -70,13 +74,12 @@ export function ColorControl({
     "selection-foreground": theme.selectionForeground,
     "selection-background": theme.selectionBackground,
   }
-  const hex = normalizeColor(value)
-  const preset = !hex && value
+  const preset = ["bright", "cell-foreground", "cell-background"].includes(value) && value
   return (
     <>
       {name !== "foreground" && name !== "background" && (
         <select
-          value={preset || (hex ? "custom" : "")}
+          value={preset || (value ? "custom" : "")}
           aria-label={label + " · " + t("Color source")}
           onChange={(event) =>
             change(event.target.value === "custom" ? colors[name] : event.target.value || undefined)
@@ -94,7 +97,7 @@ export function ColorControl({
           <option value="custom">{t("Custom color")}</option>
         </select>
       )}
-      {!preset && <HexField label={label} color={colors[name]} change={change} />}
+      {!preset && <HexField label={label} value={value} color={colors[name]} change={change} />}
     </>
   )
 }
@@ -132,7 +135,13 @@ export function PaletteControl({
         </div>
         <div className="settingsActions">
           <span className="termSlot">{slot}</span>
-          <HexField label={label} color={theme.palette[slot]} change={update} />
+          <HexField
+            key={slot}
+            label={label}
+            value={overrides.get(slot) || ""}
+            color={theme.palette[slot]}
+            change={update}
+          />
           <button
             className="icon"
             disabled={!overrides.has(slot)}
@@ -173,7 +182,10 @@ function Swatch({ name }: { name: string }) {
   )
 }
 
-const pageSize = 12
+const orderedThemes = [
+  "",
+  ...themeNames.slice().sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })),
+]
 function ThemePicker({
   label,
   value,
@@ -185,22 +197,33 @@ function ThemePicker({
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
-  const [page, setPage] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
   const name = value || t("Default")
-  const choices = ["", ...themeNames].filter((theme) =>
+  const choices = orderedThemes.filter((theme) =>
     (theme || t("Default")).toLowerCase().includes(query.trim().toLowerCase()),
   )
-  const pages = Math.ceil(choices.length / pageSize)
+  const current = choices.includes(value) ? value : choices[0]
+  function closeList() {
+    setOpen(false)
+    trigger.current?.focus()
+  }
+  useEffect(() => {
+    const grid = list.current
+    if (!grid) return
+    const selected = grid.querySelector<HTMLButtonElement>("[aria-pressed=true]")
+    grid.scrollTop = !query && selected ? selected.offsetTop : 0
+  }, [open, query])
   return (
     <div className="termThemePicker">
       <button
+        ref={trigger}
         className="termThemeTrigger"
         aria-expanded={open}
         aria-label={label + " · " + name}
         onClick={() => {
           setOpen(!open)
           setQuery("")
-          setPage(Math.floor((themeNames.indexOf(value) + 1) / pageSize))
         }}
       >
         <span>{label}</span>
@@ -214,7 +237,8 @@ function ThemePicker({
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.stopPropagation()
-              setOpen(false)
+              event.preventDefault()
+              closeList()
             }
           }}
         >
@@ -226,21 +250,47 @@ function ThemePicker({
               aria-label={t("Search themes")}
               placeholder={t("Search themes")}
               value={query}
-              onChange={(event) => {
-                setQuery(event.target.value)
-                setPage(0)
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || !choices.length) return
+                if (event.key === "ArrowDown" || event.key === "Enter") {
+                  event.preventDefault()
+                  const first = list.current?.querySelector<HTMLButtonElement>(
+                    query ? "button" : "button[tabindex='0']",
+                  )
+                  if (event.key === "Enter") first?.click()
+                  else first?.focus()
+                }
               }}
             />
             <small>{choices.filter(Boolean).length}</small>
           </label>
-          <div className="termSwatches">
-            {choices.slice(page * pageSize, (page + 1) * pageSize).map((item) => (
+          <div className="termSwatches" ref={list}>
+            {choices.map((item, index) => (
               <button
                 key={item}
+                tabIndex={item === current ? 0 : -1}
                 aria-pressed={value === item}
+                onKeyDown={(event) => {
+                  const grid = list.current
+                  if (!grid) return
+                  const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length
+                  const targets: Record<string, number> = {
+                    ArrowLeft: index - 1,
+                    ArrowRight: index + 1,
+                    ArrowUp: index - columns,
+                    ArrowDown: index + columns,
+                    Home: 0,
+                    End: choices.length - 1,
+                  }
+                  if (!Object.hasOwn(targets, event.key)) return
+                  event.preventDefault()
+                  const next = grid.children[targets[event.key]]
+                  if (next instanceof HTMLButtonElement) next.focus()
+                }}
                 onClick={() => {
                   change(item)
-                  setOpen(false)
+                  closeList()
                 }}
               >
                 <Swatch name={item} />
@@ -250,29 +300,6 @@ function ThemePicker({
             ))}
           </div>
           {!choices.length && <p className="muted">{t("No themes found")}</p>}
-          {pages > 1 && (
-            <div className="termThemePages">
-              <button
-                className="icon"
-                disabled={!page}
-                aria-label={t("Previous themes")}
-                onClick={() => setPage(page - 1)}
-              >
-                <ChevronLeft />
-              </button>
-              <span>
-                {page + 1} / {pages}
-              </span>
-              <button
-                className="icon"
-                disabled={page === pages - 1}
-                aria-label={t("Next themes")}
-                onClick={() => setPage(page + 1)}
-              >
-                <ChevronRight />
-              </button>
-            </div>
-          )}
         </div>
       )}
     </div>

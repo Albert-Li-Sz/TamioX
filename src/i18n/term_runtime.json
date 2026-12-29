@@ -1,7 +1,9 @@
 {
   "Could not write to the clipboard.": "无法写入剪贴板。",
+  "Copy blocked. OSC 52 text exceeds the 1 MiB limit. Try copying a smaller selection.": "已阻止复制。OSC 52 文本超过 1 MiB 限制，请缩小选区后重试。",
+  "Copy blocked. OSC 52 requires a valid, non-empty UTF-8 text selection.": "已阻止复制。OSC 52 需要有效且非空的 UTF-8 文本选区。",
   "Could not paste from the clipboard.": "无法从剪贴板粘贴。",
-  "This text contains line breaks or control characters that could run commands immediately.": "这段文字含有换行符或控制字符，粘贴后可能立即执行命令。",
+  "Line breaks or control characters may run commands immediately. You can change paste protection in Settings › Mouse & Clipboard.": "换行符或控制字符可能导致命令立即执行。可在“设置 › 鼠标与剪贴板”中更改粘贴保护选项。",
   "Could not open the web link.": "无法打开网页链接。",
   "Terminal image support is unavailable.": "当前无法显示终端图片。"
 }

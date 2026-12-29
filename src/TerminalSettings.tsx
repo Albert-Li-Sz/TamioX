@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react"
-import { Redo2, RotateCcw, Undo2 } from "lucide-react"
+import { CodeXml, Redo2, RotateCcw, Undo2 } from "lucide-react"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
@@ -16,7 +16,8 @@ import {
   type TerminalTheme,
 } from "./terminalCatalog"
 import { shortcutActions } from "./terminalKeyboard"
-import { fontNames, fontRanges, openType, padding, scrollMultipliers } from "./terminalRules"
+import { padding, scrollMultipliers } from "./terminalRules"
+import { maxTerminalBytes, settingIssue, useSettingDraft, validSettingNumber } from "./terminalSettingsModel"
 import { attachTerminalRuntime, terminalOptions } from "./terminalRuntime"
 import { ColorControl, PaletteControl, ThemeControl } from "./TerminalColorControls"
 import { TerminalShortcuts } from "./TerminalShortcuts"
@@ -48,7 +49,7 @@ function visibleGroups(section: TerminalSection, query: string) {
           field.help,
           ...Object.values(field.choices || {}),
         ]
-        if (field === clipboard) labels.push("osc52 tmux neovim remote")
+        if (field === clipboard) labels.push("osc52 tmux neovim remote server block")
         if (field.control === "keybind")
           labels.push(
             "performable",
@@ -57,7 +58,10 @@ function visibleGroups(section: TerminalSection, query: string) {
             "Also send the keys to the program",
             "Edit shortcuts as text",
             ...Object.keys(shortcutActions),
-            ...Object.values(shortcutActions).map((action) => action.title),
+            ...Object.values(shortcutActions).flatMap((action) => [
+              action.title,
+              ...Object.values(action.options || {}),
+            ]),
           )
         const text = [field.key, ...labels, ...labels.map(t)].join(" ").toLowerCase()
         return words.every((word) => text.includes(word))
@@ -74,8 +78,6 @@ export function terminalMatches(section: TerminalSection, query: string) {
 const past: TerminalConfig[] = []
 const future: TerminalConfig[] = []
 let lastSaved: TerminalConfig | undefined
-let previousKey = ""
-let previousTime = 0
 function currentHistory(config: TerminalConfig) {
   return lastSaved === config || JSON.stringify(lastSaved) === JSON.stringify(config)
 }
@@ -83,20 +85,12 @@ function commit(next: TerminalConfig) {
   setPreference("terminal", next)
   lastSaved = getPreferences().terminal
 }
-function edit(next: TerminalConfig, mergeKey = "") {
+function edit(next: TerminalConfig) {
   const current = getPreferences().terminal
   if (JSON.stringify(current) === JSON.stringify(next)) return
-  if (!currentHistory(current)) {
-    past.length = 0
-    previousKey = ""
-  }
-  const now = Date.now()
-  if (!mergeKey || mergeKey !== previousKey || now - previousTime > 500) {
-    past.push(current)
-    if (past.length > 200) past.shift()
-  }
-  previousKey = mergeKey
-  previousTime = now
+  if (!currentHistory(current)) past.length = 0
+  past.push(current)
+  if (past.length > 200) past.shift()
   future.length = 0
   commit(next)
 }
@@ -105,7 +99,6 @@ function moveHistory(redo: boolean) {
   if (!currentHistory(current)) return
   const next = (redo ? future : past).pop()
   if (!next) return
-  previousKey = ""
   const destination = redo ? past : future
   destination.push(current)
   commit(next)
@@ -196,43 +189,38 @@ function NumberBox({
   min,
   max,
   step,
-  disabled,
   change,
 }: {
   label: string
   value: number
   min: number
   max: number
-  step: number
-  disabled?: boolean
+  step: number | "any"
   change: (next: number) => void
 }) {
-  const [draft, setDraft] = useState(String(value))
-  useEffect(() => setDraft(String(value)), [value])
-  function valid(text: string) {
-    const n = Number(text)
-    const steps = (n - min) / step
-    return !!text && n >= min && n <= max && Math.abs(steps - Math.round(steps)) < 1e-7
-  }
+  const range = min + "–" + max
+  const { input, issue } = useSettingDraft(
+    String(value),
+    (raw) => (validSettingNumber(raw, min, max, step === 1) ? "" : range),
+    (raw) => change(Number(raw)),
+  )
   return (
-    <input
-      className="termNumber"
-      type="number"
-      aria-label={label}
-      value={draft}
-      min={min}
-      max={max}
-      step={step}
-      disabled={disabled}
-      aria-invalid={!valid(draft)}
-      title={label + " · " + min + "–" + max}
-      onChange={(event) => {
-        const raw = event.target.value
-        setDraft(raw)
-        if (valid(raw)) change(Number(raw))
-      }}
-      onBlur={() => setDraft(String(value))}
-    />
+    <span className="termNumber">
+      <input
+        {...input}
+        type="number"
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        title={label + " · " + range}
+      />
+      {issue && (
+        <small role="alert">
+          {step === 1 ? t("Whole number") : t("Number")} · {range}
+        </small>
+      )}
+    </span>
   )
 }
 
@@ -269,38 +257,16 @@ function StyleChoices({ value, change }: { value: string; change: Change }) {
   )
 }
 
-function validText(control: TerminalSetting["control"], value: string) {
-  const raw = value.trim()
-  if (!raw) return true
-  if (control === "offset") {
-    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)%?$/.test(raw)) return false
-    const n = parseFloat(raw)
-    return raw.endsWith("%") ? n >= -100 && n <= 500 : Math.abs(n) <= 256
-  }
-  if (control === "font") return raw.split(",").length === fontNames(raw).length
-  if (control === "axes" || control === "features") {
-    const items = raw.split(",")
-    return items.length <= 128 && items.every((item) => openType(item, control === "axes") !== "normal")
-  }
-  if (control === "ranges") {
-    const lines = raw.split("\n")
-    return (
-      lines.length <= 128 &&
-      lines.every((line) => {
-        const parts = line.split("=")
-        if (parts.length !== 2 || parts[1].includes(",")) return false
-        return fontRanges(line)[0]?.range.split(",").length === parts[0].split(",").length
-      })
-    )
-  }
-  return !/\p{Cc}/u.test(raw)
-}
-
 const examples: Record<string, string> = {
   offset: "0",
   features: "+zero, -liga",
   axes: "wght=600",
   ranges: "U+E000-U+E0FF=Symbols Nerd Font",
+  palette: "1=#cc6666\n15=white",
+  style: "Book",
+  padding: "2,4",
+  scroll: "precision:1,discrete:3",
+  synthesis: "bold,no-italic",
 }
 const fontSuggestions = [
   "SF Mono",
@@ -331,53 +297,66 @@ function installedFonts() {
   return availableFonts
 }
 
-function TextField({ field, value, change }: { field: TerminalSetting; value: string; change: Change }) {
-  const [draft, setDraft] = useState(value)
+function TextField({
+  field,
+  value,
+  change,
+  multiline = false,
+}: {
+  field: TerminalSetting
+  value: string
+  change: Change
+  multiline?: boolean
+}) {
   const id = useId()
-  useEffect(() => setDraft(value), [value])
   const { control } = field
-  function editText(raw: string) {
-    setDraft(raw)
-    if (validText(control, raw)) change(raw || undefined)
-  }
-  const invalid = !validText(control, draft)
+  const { input, issue } = useSettingDraft(
+    value,
+    (raw) => settingIssue(field, raw),
+    (raw) => change(raw.trim() ? raw : undefined),
+  )
   const props = {
+    ...input,
     "aria-label": t(field.title),
-    "aria-invalid": invalid,
     spellCheck: false,
-    value: draft,
     placeholder: examples[control] || t("Default"),
-    onBlur: () => setDraft(value),
-    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-      editText(event.target.value),
   }
   return (
-    <div className={"termValue termValue-" + control}>
-      {control === "ranges" ? (
-        <textarea {...props} rows={3} maxLength={16384} />
+    <div className={"termValue termValue-" + control + (multiline ? " termMultiValue" : "")}>
+      {multiline || control === "ranges" ? (
+        <textarea {...props} rows={3} />
       ) : (
         <input
           {...props}
           list={control === "font" ? id : undefined}
-          maxLength={
-            control === "offset"
-              ? 8
-              : field.key === "title"
-                ? 512
-                : field.key === "enquiry-response"
-                  ? 256
-                  : 1024
-          }
+          onPaste={(event) => {
+            if (!["font", "features", "axes"].includes(control)) return
+            const text = event.clipboardData.getData("text/plain")
+            if (!/[\r\n]/.test(text)) return
+            event.preventDefault()
+            const target = event.currentTarget
+            target.setRangeText(
+              text
+                .trim()
+                .split(/\r?\n|\r/)
+                .filter((line) => line.trim())
+                .join(", "),
+              target.selectionStart!,
+              target.selectionEnd!,
+              "end",
+            )
+            input.onChange(event)
+          }}
         />
       )}
-      {control === "font" && (
+      {control === "font" && !multiline && (
         <datalist id={id}>
           {installedFonts().map((font) => (
             <option key={font} value={font} />
           ))}
         </datalist>
       )}
-      {invalid && <small role="alert">{t("Invalid value. The last valid setting is still in use.")}</small>}
+      {issue && <small role="alert">{t(issue)}</small>}
     </div>
   )
 }
@@ -389,6 +368,38 @@ interface ControlProps {
   dark: boolean
   config: TerminalConfig
   change: Change
+}
+
+function FontStyle({ field, value, change }: Pick<ControlProps, "field" | "value" | "change">) {
+  const [custom, setCustom] = useState(false)
+  const choices = field.choices!
+  const named = !Object.hasOwn(choices, value)
+  useEffect(() => {
+    if (named) setCustom(false)
+  }, [named])
+  return (
+    <>
+      <select
+        aria-label={t(field.title)}
+        value={named || custom ? "" : value}
+        onChange={(event) => {
+          const next = event.target.value
+          setCustom(!next)
+          if (next) change(next)
+        }}
+      >
+        {Object.entries(choices).map(([id, title]) => (
+          <option key={id} value={id}>
+            {t(title)}
+          </option>
+        ))}
+        <option value="">{t("Custom style")}</option>
+      </select>
+      {(named || custom) && (
+        <TextField field={field} value={value === "default" ? "" : value} change={change} />
+      )}
+    </>
+  )
 }
 
 function Control({ field, value, theme, dark, config, change }: ControlProps) {
@@ -416,9 +427,10 @@ function Control({ field, value, theme, dark, config, change }: ControlProps) {
           ))}
         </select>
       )
+    case "style":
+      return <FontStyle field={field} value={value} change={change} />
     case "number": {
       const [min, max, step] = field.range!
-      const disabled = key === "font-thicken-strength" && config["font-thicken"] !== "true"
       return (
         <>
           <input
@@ -426,13 +438,13 @@ function Control({ field, value, theme, dark, config, change }: ControlProps) {
             min={min}
             max={max}
             step={step}
-            disabled={disabled}
             value={value}
             aria-label={label}
             onChange={(event) => change(event.target.value)}
           />
           <NumberBox
-            {...{ label, min, max, step, disabled }}
+            {...{ label, min, max }}
+            step={step === 1 ? 1 : "any"}
             value={Number(value)}
             change={(n) => change(String(n))}
           />
@@ -440,18 +452,17 @@ function Control({ field, value, theme, dark, config, change }: ControlProps) {
       )
     }
     case "memory": {
-      const image = key === "image-storage-limit"
       return (
         <>
           <NumberBox
             label={label}
             min={0}
-            max={image ? 1000 : 4294}
+            max={maxTerminalBytes}
             step={1}
-            value={Number(value) / 1000000}
-            change={(n) => change(String(n * 1000000))}
+            value={Number(value)}
+            change={(n) => change(String(n))}
           />
-          <span>MB</span>
+          <span>{t("bytes")}</span>
         </>
       )
     }
@@ -472,7 +483,7 @@ function Control({ field, value, theme, dark, config, change }: ControlProps) {
             label={label + " · " + t(title)}
             min={scroll ? 0.01 : 0}
             max={scroll ? 10000 : 512}
-            step={scroll ? 0.01 : 1}
+            step={scroll ? "any" : 1}
             value={numbers[i]}
             change={(n) => {
               numbers[i] = n
@@ -516,7 +527,11 @@ function TerminalRow({
   const fallback = key === "background-opacity" ? String(terminalOpacity(config, dark, glass)) : field.initial
   const value = field === clipboard ? String(clipboardWrite) : (config[key] ?? fallback)
   const reset = t("Reset") + " · " + t(title)
-  const wide = ["theme", "palette", "keybind", "ranges"].includes(control)
+  const list = ["font", "features", "axes"].includes(control)
+  const textMode = list || ["palette", "scroll", "padding", "synthesis"].includes(control)
+  const [raw, setRaw] = useState(list && value.includes("\n"))
+  const wide = ["theme", "palette", "keybind", "ranges"].includes(control) || (raw && list)
+  const toggle = (raw ? t("Show controls") : t("Edit as text")) + " · " + t(title)
   function change(next?: string) {
     if (field === clipboard) {
       setPreference("clipboardWrite", next === "true")
@@ -525,15 +540,24 @@ function TerminalRow({
     const values = { ...getPreferences().terminal }
     if (next === undefined) delete values[key]
     else values[key] = next
-    const merge =
-      next !== undefined &&
-      ["number", "color", "text", "font", "axes", "offset", "features", "ranges"].includes(control)
-    edit(values, merge ? key : "")
+    edit(values)
   }
   return (
     <div className={"settingsRow termSetting" + (wide ? " termWide" : "")} data-setting={key}>
       <div className="settingsCopy">
         <span title={key}>{t(title)}</span>
+        {textMode && (
+          <button
+            type="button"
+            className="icon termTextToggle"
+            aria-label={toggle}
+            title={toggle}
+            aria-pressed={raw}
+            onClick={() => setRaw(!raw)}
+          >
+            <CodeXml />
+          </button>
+        )}
         <small>{t(field.help)}</small>
       </div>
       {Object.hasOwn(config, key) && (
@@ -542,7 +566,15 @@ function TerminalRow({
         </button>
       )}
       <div className="settingsActions">
-        <Control {...{ field, value, config, theme, dark, change }} />
+        {raw ? (
+          <TextField field={field} value={value} change={change} multiline={wide} />
+        ) : (
+          <Control
+            field={field}
+            value={list ? value.replace(/\r?\n/g, ", ") : value}
+            {...{ config, theme, dark, change }}
+          />
+        )}
       </div>
     </div>
   )
@@ -595,7 +627,8 @@ function previewText() {
     prompt + "ls -la",
     "\x1b[36mdrwxr-xr-x\x1b[0m  src/",
     "\x1b[33m-rw-r--r--\x1b[0m  README.md",
-    "",
+    "\x1b[31m" + t("Sample error") + "\x1b[0m  \x1b[35m" + t("Accent color") + "\x1b[0m",
+    "\x1b[33m" + t("Sample warning") + "\x1b[0m",
     "\x1b[1m" +
       t("Bold") +
       "\x1b[0m  \x1b[3m" +

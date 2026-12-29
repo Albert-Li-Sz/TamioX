@@ -22,7 +22,6 @@ import {
   Copy,
   CopyPlus,
   Download,
-  Ellipsis,
   Eye,
   Folder,
   FolderOpen,
@@ -38,9 +37,11 @@ import {
   SquareTerminal,
   Trash2,
   Upload,
-  X,
 } from "lucide-react"
 import { call, t } from "./api"
+import { Modal } from "./EditorFrame"
+import { afterReadError, toggleHiddenShortcut, type DirectoryView } from "./filePaneModel"
+import { hostPort, matchesHost } from "./managementModel"
 import { countryFlag, endpoint, type Host, type Identity } from "./model"
 import { displayName, setPreference, usePreferences } from "./preferences"
 import { copyFilePaths, openLocal, revealLocal } from "./fileNative"
@@ -95,13 +96,14 @@ export type TransferIntent =
       sources: FileSource[]
       to: FileLocation | "download" | "export"
       move?: boolean
-      retry?: string
+      retry?: string[]
       exported?: boolean
     }
-  | { paths: string[] | "paste" | "file" | "folder"; to: FileLocation }
+  | { paths: string[] | "paste" | "file" | "folder" | "mixed"; to: FileLocation }
 
 type Props = FilesProps & {
   index: number
+  focus: boolean
   targets: VerifiedTargets
   abortTransfer: () => void
   peer?: FileLocation
@@ -113,14 +115,133 @@ type Props = FilesProps & {
 }
 
 type PaneProps = Props & {
+  table: ReturnType<typeof useTableLayout>
+  initial: boolean
   connection?: FileLocation
   connect: (id: string, current?: FileLocation) => void
   reject: (reason?: string) => void
   warning?: string
 }
 
+function useTableLayout() {
+  const [sort, setSort] = useState<SortKey>("name")
+  const [ascending, setAscending] = useState(true)
+  const [widths, setWidths] = useState<Partial<Record<SortKey, number>>>({})
+  function sortBy(key: SortKey) {
+    setAscending(key === sort ? !ascending : true)
+    setSort(key)
+  }
+  return { sort, ascending, sortBy, widths, setWidths }
+}
+
+function SourceTitle({ title }: { title: string }) {
+  const measure = useRef<HTMLElement>(null)
+  const [compact, setCompact] = useState(false)
+  useLayoutEffect(() => {
+    const text = measure.current!
+    const fit = () => {
+      const line = parseFloat(getComputedStyle(text).lineHeight)
+      setCompact(text.clientWidth > 0 && text.scrollHeight > 2 * line + 1)
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(text)
+    return () => observer.disconnect()
+  }, [title])
+  return (
+    <div className="fb-source-label">
+      <bdi aria-hidden ref={measure}>
+        {title}
+      </bdi>
+      <span title={title} aria-label={title}>
+        {compact ? t("Remote") : title}
+      </span>
+    </div>
+  )
+}
+
+function SourcePicker({
+  hosts,
+  close,
+  choose,
+}: {
+  hosts: Host[]
+  close: () => void
+  choose: (id: string) => void
+}) {
+  const { redact } = usePreferences()
+  const [query, setQuery] = useState("")
+  const [selected, select] = useState<string>()
+  const group = useId()
+  const visible = hosts.filter((host) =>
+    redact === "none"
+      ? matchesHost(host, query)
+      : displayName(host, redact).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+  )
+  const target = visible.find((host) => host.id === selected) ?? visible[0]
+  return (
+    <Modal title={t("Select a server")} wide close={close}>
+      <div className="managementPicker fb-picker">
+        <div className="inline">
+          <div className="search">
+            <Search />
+            <input
+              type="search"
+              placeholder={t("Search servers")}
+              aria-label={t("Search servers")}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value)
+                select(undefined)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && target) {
+                  e.preventDefault()
+                  choose(target.id)
+                }
+              }}
+            />
+          </div>
+        </div>
+        <div className="managementChoices">
+          {!visible.length && <p className="muted">{t("No matches")}</p>}
+          {visible.map((item) => (
+            <label key={item.id} className={item === target ? "chosen" : ""}>
+              <input
+                type="radio"
+                name={group}
+                checked={item === target}
+                onChange={() => select(item.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") choose(item.id)
+                }}
+              />
+              <Server />
+              <span className="grow">
+                <bdi>{displayName(item, redact)}</bdi>
+                {redact === "none" && <small>{hostPort(item.address, item.port)}</small>}
+              </span>
+              {redact === "none" && item.group && <span className="managementTag">{item.group}</span>}
+            </label>
+          ))}
+        </div>
+      </div>
+      <footer>
+        <button className="border" onClick={close}>
+          {t("Cancel")}
+        </button>
+        <button className="primary" disabled={!target} onClick={() => target && choose(target.id)}>
+          {t("Connect")}
+        </button>
+      </footer>
+    </Modal>
+  )
+}
+
 export function FilePane(props: Props) {
   const { host, index, targets, hosts, enable } = props
+  const table = useTableLayout()
+  const [generation, restart] = useState(0)
   const [connection, setConnection] = useState<FileLocation | undefined>(() => {
     if (!index) return { host: null, path: "" }
     const binding = targets.get(host)
@@ -171,6 +292,7 @@ export function FilePane(props: Props) {
   )
   function connect(id: string, current?: FileLocation) {
     const request = ++attempt.current
+    restart(request)
     props.abortTransfer()
     setWarning("")
     setApproved(undefined)
@@ -212,8 +334,10 @@ export function FilePane(props: Props) {
       : "off"
   return (
     <FileBrowser
-      key={key}
+      key={key + ":" + generation}
       {...props}
+      table={table}
+      initial={generation === 0}
       connection={current}
       connect={connect}
       reject={reject}
@@ -227,6 +351,10 @@ function FileBrowser({
   hosts,
   targets,
   active,
+  focus,
+  table,
+  initial,
+  abortTransfer,
   connection,
   connect,
   reject,
@@ -243,13 +371,15 @@ function FileBrowser({
 }: PaneProps) {
   const { hiddenFiles, redact } = usePreferences()
   const source = connection?.host
-  const [view, setView] = useState<{ listing: Listing; folder: FileLocation }>()
-  const { listing, folder } = view ?? {}
+  const [view, setView] = useState<DirectoryView>()
+  const listing = view?.listing
+  const folder = listing ? view?.folder : undefined
+  const location = view?.folder ?? connection
   const [history, setHistory] = useState(emptyHistory)
   const [filter, setFilter] = useState("")
   const [selected, choose] = useState(new Set<string>())
-  const [sort, setSort] = useState<SortKey>("name")
-  const [ascending, setAscending] = useState(true)
+  const { sort, ascending } = table
+  const [picking, setPicking] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(warning ?? "")
   const [menu, setMenu] = useState<MenuPosition>()
@@ -261,15 +391,17 @@ function FileBrowser({
   const list = useRef<HTMLDivElement>(null)
   const trail = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
-  const sourcePicker = useRef<HTMLSelectElement>(null)
   const server = hosts.find((item) => item.id === source)
   const title = source === undefined ? t("No server") : folderTitle(hosts, source)
   const entries = useMemo(
     () => visibleEntries(listing?.entries ?? [], filter, hiddenFiles, sort, ascending),
     [listing, filter, hiddenFiles, sort, ascending],
   )
-  const chosen = useMemo(() => entries.filter((item) => selected.has(item.name)), [entries, selected])
-  const terminal = source ? terminalFolder(folder, directories?.[source])?.path : undefined
+  const chosen = useMemo(
+    () => entries.filter((item) => !item.unavailable && selected.has(item.name)),
+    [entries, selected],
+  )
+  const terminal = source ? terminalFolder(location, directories?.[source]) : undefined
   const report = useCallback((e: unknown) => setError(String(e)), [])
   const closeMenu = useCallback(() => {
     setMenu(undefined)
@@ -312,8 +444,16 @@ function FileBrowser({
         return reject(String(e))
       }
       report(e)
-      // Some items in a batch deletion might already have been removed.
-      if (change?.action === "remove") {
+      const next = afterReadError(view, location, !!change)
+      if (next !== view) {
+        setView(next)
+        choose(new Set())
+        abortTransfer()
+      }
+      // Edits can succeed even when the ensuing read fails. Never replay
+      // a write to refresh the pane or leave the old selection actionable.
+      if (change) {
+        refreshFolder(location, paneId)
         try {
           const data = await call<Listing>("browse", { location })
           if (seq === sequence.current) setView({ listing: data, folder: listedFolder(location, data) })
@@ -333,16 +473,18 @@ function FileBrowser({
     if (!connection) return
     const next = connection.host === host ? follow : undefined
     serial.current = next?.serial
-    void browse(terminalFolder(connection, next) ?? connection)
+    void browse((initial && terminalFolder(connection, next)) || connection)
     return () => {
       sequence.current++
     }
   }, [])
   useLayoutEffect(() => {
-    if (!folder?.binding?.session) return
+    const folder = view?.folder
+    if (!folder?.binding) return
     // The initial connection can still be valid for another automatic login.
     // Retire its old listing before painting or accepting a late reply.
-    if (!validLocation(folder, targets)) return reject(accountChanged)
+    if (!validLocation(folder, targets, true)) return reject(accountChanged)
+    if (!folder.binding.session) return
     acceptSession(folder)
     const stop = (matches: Rejected, replacement?: FileLocation) => {
       if (!matches(folder)) return
@@ -356,7 +498,7 @@ function FileBrowser({
     return () => {
       rejectedSessions.delete(stop)
     }
-  }, [folder?.binding?.session, targets, reject])
+  }, [view?.folder?.binding?.session, view?.folder?.binding?.account, targets, reject])
   useLayoutEffect(() => {
     viewChanged(index, { host: source, folder: busy ? undefined : folder })
   }, [viewChanged, index, source, folder, busy])
@@ -364,17 +506,27 @@ function FileBrowser({
     if (trail.current) trail.current.scrollLeft = trail.current.scrollWidth
   }, [folder, active])
   useEffect(() => {
-    if (!active) setMenu(undefined)
-    else if (index === 1 && !document.querySelector("dialog[open]"))
-      list.current?.focus({ preventScroll: true })
-  }, [active, index])
+    if (!active) {
+      setMenu(undefined)
+      setPicking(false)
+    } else if (focus && !document.querySelector("dialog[open]")) list.current?.focus({ preventScroll: true })
+  }, [active, focus])
   useEffect(() => {
-    if (!folder || !follow || follow.serial === serial.current || busy || edit || menu || source !== host)
+    if (
+      !location ||
+      !follow ||
+      follow.serial === serial.current ||
+      busy ||
+      edit ||
+      menu ||
+      picking ||
+      source !== host
+    )
       return
     serial.current = follow.serial
-    const next = terminalFolder(folder, follow)
-    if (next && next.path !== folder.path) goto(next.path)
-  }, [follow, source, host, folder, busy, edit, menu])
+    const next = terminalFolder(location, follow)
+    if (next && next.path !== folder?.path) void browse(next)
+  }, [follow, source, host, location, folder, busy, edit, menu, picking])
   useEffect(() => {
     if (chosen.length !== selected.size) choose(new Set(chosen.map((item) => item.name)))
   }, [chosen, selected.size])
@@ -395,24 +547,23 @@ function FileBrowser({
   }, [active, folder, busy, dirty, edit, menu])
 
   function goto(path: string, offset = 0) {
-    const current = folder ?? connection
-    if (current && !busy) void browse({ ...current, path }, { offset })
+    if (location && !busy) void browse({ ...location, path }, { offset })
   }
   function step(offset: number) {
     const path = history.paths[history.index + offset]
     if (path) goto(path, offset)
   }
   function open(item?: FileEntry) {
-    if (!folder) return
+    if (!folder || item?.link || item?.unavailable) return
     if (!item && listing?.parent) goto(listing.parent)
     else if (item?.dir) goto(child(folder, item.name))
     else if (item && folder.host === null) void openLocal(child(folder, item.name)).catch(report)
   }
-  function request(action: FileEdit["action"]) {
-    if (!connection || busy || (!folder && action !== "go")) return
-    const names = chosen.map((item) => item.name)
+  function request(action: FileEdit["action"], clicked?: FileEntry) {
+    if (!location || busy || (!folder && action !== "go")) return
+    const names = clicked ? [clicked.name] : chosen.map((item) => item.name)
     if ((action === "rename" && names.length !== 1) || (action === "remove" && !names.length)) return
-    setEdit({ action, folder: folder ?? connection, names })
+    setEdit({ action, folder: location, names })
   }
   function confirm(value: string) {
     if (!edit) return
@@ -440,8 +591,8 @@ function FileBrowser({
     else if (command && (key === "l" || (event.shiftKey && key === "g"))) request("go")
     else if (command && key === "f") search.current?.focus()
     else if (command && event.shiftKey && key === "n") request("mkdir")
-    else if (command && event.shiftKey && key === ".") setPreference("hiddenFiles", !hiddenFiles)
-    else if (key === "f5" || (command && key === "r")) goto(folder?.path ?? "")
+    else if (toggleHiddenShortcut(event)) setPreference("hiddenFiles", !hiddenFiles)
+    else if (key === "f5" || (command && key === "r")) goto(location?.path ?? "")
     else if (key === "delete" || (key === "backspace" && command)) request("remove")
     else if (key === "f2") request("rename")
     else return
@@ -449,8 +600,8 @@ function FileBrowser({
     event.stopPropagation()
   }
 
-  const hasLinks = chosen.some((item) => item.link)
-  const canSend = !!peer && !!folder && !!chosen.length && !busy && !hasLinks
+  const onlyLinks = chosen.length > 0 && chosen.every((item) => item.link)
+  const canSend = !!peer && !!folder && !!chosen.length && !busy && !onlyLinks
   const peerLabel = peer ? folderTitle(hosts, peer.host) : ""
   function actions() {
     const items: FileAction[] = []
@@ -463,12 +614,16 @@ function FileBrowser({
     ) => {
       items.push({ label: t(key), icon, run, ...extra })
     }
-    if (item && (item.dir || !source)) add("Open", <FolderOpen />, () => open(item))
+    if (item && !item.link && (item.dir || !source)) add("Open", <FolderOpen />, () => open(item))
     if (folder && !item) {
       add("New Folder…", <FolderPlus />, () => request("mkdir"))
       if (source) {
-        add("Upload files…", <Upload />, () => prepare({ paths: "file", to: folder }))
-        add("Upload folders…", <Folder />, () => prepare({ paths: "folder", to: folder }))
+        if (navigator.platform.startsWith("Mac"))
+          add("Upload files and folders…", <Upload />, () => prepare({ paths: "mixed", to: folder }))
+        else {
+          add("Upload files…", <Upload />, () => prepare({ paths: "file", to: folder }))
+          add("Upload folders…", <Folder />, () => prepare({ paths: "folder", to: folder }))
+        }
       }
       add("Paste files", <ClipboardPaste />, () => prepare({ paths: "paste", to: folder }))
     }
@@ -487,17 +642,19 @@ function FileBrowser({
         }
       }
       if (source) {
-        add("Download to…", <Download />, () => send("download"), { disabled: hasLinks })
-        add("Prepare for drag out", <GripVertical />, () => send("export"), { disabled: hasLinks })
+        add("Download to…", <Download />, () => send("download"), { disabled: onlyLinks })
+        add("Prepare for drag out", <GripVertical />, () => send("export"), { disabled: onlyLinks })
       }
-      if (chosen.length === 1) add("Rename…", <Pencil />, () => request("rename"), { divider: true })
-      add("Copy selected paths", <Copy />, () => copyPaths(chosen))
+      if (item || chosen.length === 1)
+        add("Rename…", <Pencil />, () => request("rename", item), { divider: true })
+      if (item) add("Copy Path", <Copy />, () => copyPaths([item]))
+      if (!item || chosen.length > 1) add("Copy selected paths", <Copy />, () => copyPaths(chosen))
       add(folder.host ? "Delete…" : "Move to Trash…", <Trash2 />, () => request("remove"), { danger: true })
     }
     if (!item) {
       add("Go to folder…", <FolderOpen />, () => request("go"), { divider: items.length > 0 })
-      if (terminal) add("Go to Terminal’s Folder", <SquareTerminal />, () => goto(terminal))
-      add("Refresh", <RefreshCw />, () => goto(folder?.path ?? ""))
+      if (terminal) add("Go to Terminal’s Folder", <SquareTerminal />, () => void browse(terminal))
+      add("Refresh", <RefreshCw />, () => goto(location?.path ?? ""))
       add("Show hidden files", <Eye />, () => setPreference("hiddenFiles", !hiddenFiles), {
         checked: hiddenFiles,
       })
@@ -506,7 +663,7 @@ function FileBrowser({
     if (folder) {
       const path = item ? child(folder, item.name) : folder.path
       if (!source) add("Show in file manager", <FolderOpen />, () => void revealLocal(path).catch(report))
-      else if (server && (!item || item.dir))
+      else if (server && (!item || (item.dir && !item.link)))
         add("Open Terminal Here", <SquareTerminal />, () => {
           if (/\p{Cc}/u.test(path)) report(t("This path contains control characters."))
           else openTerminal(server, path, folder.binding?.account)
@@ -524,29 +681,34 @@ function FileBrowser({
       <div className="fb-head">
         <span className="fb-source-icon">{source === null ? <Laptop /> : <Server />}</span>
         <div className="fb-source" title={title}>
-          <span>{title}</span>
+          {source ? <SourceTitle title={title} /> : <span>{title}</span>}
           <ChevronDown />
           <select
             aria-label={t("Server")}
-            ref={sourcePicker}
-            value={source === undefined ? "disconnect" : (source ?? "")}
-            onChange={(e) => connect(e.target.value, folder ?? connection)}
+            value="current"
+            onChange={(e) => connect(e.target.value, location)}
           >
+            {/* A separate label keeps the current source selectable for reopening its home. */}
+            <option value="current" hidden disabled>
+              {title}
+            </option>
             <option value="">{t("Local")}</option>
-            {hosts.map((item) => {
-              const name = displayName(item, redact)
-              return (
-                <option key={item.id} value={item.id}>
-                  {[countryFlag(name), name].filter(Boolean).join(" ")}
-                </option>
-              )
-            })}
+            <optgroup label={t("Servers")}>
+              {hosts.map((item) => {
+                const name = displayName(item, redact)
+                return (
+                  <option key={item.id} value={item.id}>
+                    {[countryFlag(name), name].filter(Boolean).join(" ")}
+                  </option>
+                )
+              })}
+            </optgroup>
             <option value="disconnect" disabled={source === undefined}>
               {t(source === undefined ? "No server" : "Disconnect")}
             </option>
           </select>
         </div>
-        {busy && <LoaderCircle className="spin fb-loading" aria-label={t("Loading…")} />}
+        {busy && source && !folder && <LoaderCircle className="spin fb-loading" aria-label={t("Loading…")} />}
         <label className="fb-filter">
           <Search />
           <input
@@ -584,23 +746,14 @@ function FileBrowser({
         >
           <span>{t("Actions")}</span>
           <ChevronDown />
-          <Ellipsis />
         </button>
       </div>
       {source === undefined ? (
         <div className="fb-disconnected">
-          <Server />
+          <Folder />
           <strong>{t("Connect to host")}</strong>
-          <p>{t("Select a saved server or browse local files.")}</p>
-          <button
-            className="primary"
-            onClick={() => {
-              const element = sourcePicker.current!
-              element.focus()
-              if (typeof element.showPicker === "function") element.showPicker()
-              else element.click()
-            }}
-          >
+          <p>{t("Connect to a saved server to manage files over SFTP.")}</p>
+          <button className="primary" onClick={() => setPicking(true)}>
             {t("Select a server")}
           </button>
         </div>
@@ -641,23 +794,25 @@ function FileBrowser({
                 if (!e.deltaX) e.currentTarget.scrollLeft += e.deltaY
               }}
             >
-              {folder &&
-                crumbs(folder).map(({ name, path }, i) => (
-                  <Fragment key={path}>
-                    {i > 0 && <ChevronRight />}
-                    <button
-                      disabled={busy}
-                      title={path}
-                      aria-current={path === folder.path ? "location" : undefined}
-                      data-fb-folder={path}
-                      data-hover={path === highlight}
-                      onClick={() => goto(path)}
-                    >
-                      <Folder />
-                      <bdi>{name}</bdi>
-                    </button>
-                  </Fragment>
-                ))}
+              {location?.path &&
+                crumbs(location)
+                  .filter(({ path }) => location.host !== null || path !== "/" || location.path === "/")
+                  .map(({ name, path }, i) => (
+                    <Fragment key={path}>
+                      {i > 0 && <ChevronRight />}
+                      <button
+                        disabled={busy}
+                        title={path}
+                        aria-current={path === location.path ? "location" : undefined}
+                        data-fb-folder={path}
+                        data-hover={path === highlight}
+                        onClick={() => goto(path)}
+                      >
+                        <Folder />
+                        <bdi>{name}</bdi>
+                      </button>
+                    </Fragment>
+                  ))}
             </div>
             <button
               className="icon"
@@ -673,7 +828,7 @@ function FileBrowser({
               title={t("Refresh")}
               aria-label={t("Refresh")}
               disabled={busy}
-              onClick={() => goto(folder?.path ?? "")}
+              onClick={() => goto(location?.path ?? "")}
             >
               <RefreshCw />
             </button>
@@ -688,12 +843,7 @@ function FileBrowser({
             selected={selected}
             choose={choose}
             highlight={highlight}
-            sort={sort}
-            ascending={ascending}
-            sortBy={(key) => {
-              setAscending(key === sort ? !ascending : true)
-              setSort(key)
-            }}
+            {...table}
             begin={(event, items) => {
               if (folder)
                 begin(
@@ -734,7 +884,7 @@ function FileBrowser({
                 className="border"
                 disabled={!canSend}
                 title={
-                  hasLinks
+                  onlyLinks
                     ? t("Symbolic links cannot be transferred")
                     : peer
                       ? t("Copy to") + " " + peerLabel + " · " + peer.path
@@ -754,10 +904,13 @@ function FileBrowser({
         <div className="fb-banner" role="alert">
           <AlertTriangle className="fb-warning" />
           <span className="grow">{fileError(error)}</span>
-          <button className="icon" title={t("Close")} aria-label={t("Close")} onClick={() => setError("")}>
-            <X />
+          <button className="border" onClick={() => setError("")}>
+            {t("OK")}
           </button>
         </div>
+      )}
+      {active && picking && (
+        <SourcePicker hosts={hosts} close={() => setPicking(false)} choose={(id) => connect(id, location)} />
       )}
       {active && menu && <FileMenu position={menu} actions={actions()} close={closeMenu} />}
       {active && edit && (

@@ -1,13 +1,20 @@
-import { useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { CircleCheck, LoaderCircle } from "lucide-react"
 import { call, choosePath, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { PassphraseFields, takePassphrase } from "./Passphrase"
+import { backupChoices, backupScope, type BackupPreview } from "./backupModel"
 import type { Catalog } from "./model"
 
 type BackupResult = {
   catalog: Catalog | null
   review: {
+    added: number
+    replaced: number
+    settings: number
+    trusted: number
+    activity: number
+    skippedActivity: number
     pendingAuth: number
     disabledStartup: number
     skippedForwards: number
@@ -40,6 +47,15 @@ function backupError(error: unknown, restore: boolean) {
       "Truncated vault",
       "Backup too large",
       "Database unavailable",
+      "Backup preview expired. Review the backup again.",
+      "Your vault changed. Review the backup again.",
+      "Your saved data changed. Preview the import again.",
+      "Known hosts changed. Review them again.",
+      "Choose data to restore to the new vault.",
+      "There is not enough room for this activity. Restore without activity.",
+      "Could not create a new vault. Check your system keyring and available disk space.",
+      "Remove this server’s port forwards first",
+      "Preferences are too large.",
       "Unlock your system keyring to open TamioX. The database was left untouched.",
     ].includes(message)
   )
@@ -53,6 +69,56 @@ function backupError(error: unknown, restore: boolean) {
 
 type BackupProps = { update: (c: Catalog) => void }
 
+export function TemporaryVaultNotice({ catalog }: { catalog: Catalog & { temporary?: boolean } }) {
+  if (!catalog.temporary) return null
+  return (
+    <div role="status" className="error">
+      {t("Temporary vault. Sync is off. Export a backup before quitting or your changes will be lost.")}
+    </div>
+  )
+}
+
+export function VaultRecovery({ reload }: { reload: () => void }) {
+  const [mode, setMode] = useState<"temporary" | "restore">()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const close = () => {
+    setError("")
+    setMode(undefined)
+  }
+  async function temporary() {
+    if (busy) return
+    setBusy(true)
+    try {
+      await call("temporary_vault", { confirmed: true })
+      reload()
+    } catch {
+      setError(t("Could not start temporary mode. Retry opening the vault."))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <button onClick={() => setMode("restore")}>{t("Restore to a new vault…")}</button>
+      <button onClick={() => setMode("temporary")}>{t("Use a temporary vault…")}</button>
+      {mode === "restore" && <BackupDialog restore recovery update={reload} close={close} />}
+      {mode === "temporary" && (
+        <Modal title={t("Use a temporary vault?")} close={busy ? undefined : close}>
+          <div className="sheetBody">
+            <p>{t("Start with an empty vault in memory. The saved database stays untouched. Sync is off and all changes disappear when you quit unless you export a backup.")}</p>
+            {error && <p role="alert" className="syncError">{error}</p>}
+          </div>
+          <footer>
+            <button disabled={busy} onClick={close}>{t("Cancel")}</button>
+            <button disabled={busy} className="primary" onClick={temporary}>{t("Start temporary mode")}</button>
+          </footer>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 export function Backup({ update }: BackupProps) {
   const [mode, setMode] = useState<"restore" | "export">()
   return (
@@ -61,7 +127,7 @@ export function Backup({ update }: BackupProps) {
         <div className="settingsCopy">
           {t("TamioX backup")}
           <small>
-            {t("Save servers, identities, snippets and port forwards, or restore missing records.")}
+            {t("Back up your connections and credentials. Optionally include settings, trusted host keys and activity.")}
           </small>
         </div>
         <div className="settingsActions">
@@ -78,12 +144,84 @@ export function Backup({ update }: BackupProps) {
   )
 }
 
-function BackupDialog({ restore, update, close }: BackupProps & { restore: boolean; close: () => void }) {
+function Option({ name, value, required, children }: {
+  name: string
+  value?: string
+  required?: boolean
+  children: ReactNode
+}) {
+  return (
+    <label className="inline">
+      <input type="checkbox" name={name} value={value} required={required} />
+      <span className="syncPath">{children}</span>
+    </label>
+  )
+}
+
+function ReviewBackup({ preview }: { preview: BackupPreview }) {
+  return (
+    <>
+      <strong>{t("Missing records to restore")} · {preview.added}</strong>
+      <p>{t("Review the backup within five minutes. Local permissions, automatic login and sync credentials stay on this device.")}</p>
+      {preview.newVault && <p className="syncWarning">{t("TamioX will open a new database with a new system key. The previous database and its key will stay in place.")}</p>}
+      {preview.conflicts.length > 0 && (
+        <>
+          <strong>{t("Replace selected local records")}</strong>
+          <p>{t("Leave a row unchecked to keep the local version. Replacing a record can change its saved credentials. Linked servers may need authentication or startup snippets set up again.")}</p>
+          {preview.conflicts.map(({ kind, id, before, after }) => (
+            <Option key={id} name="replace" value={id}>
+              {t(kind)} · <bdi>{before}</bdi> → <bdi>{after}</bdi> · {id.slice(0, 8)}
+            </Option>
+          ))}
+        </>
+      )}
+      {preview.settings > 0 && (
+        <Option name="settings">{t("Apply saved preferences and replace matching settings")}</Option>
+      )}
+      {preview.activity > 0 && (
+        <Option name="activity">{t("Add missing activity, including commands and output")} · {preview.activity}</Option>
+      )}
+      {preview.startup > 0 && (
+        <Option name="startup">{t("Allow matching startup snippets to run on login for restored servers")} · {preview.startup}</Option>
+      )}
+      {Object.keys(preview.known).length > 0 && (
+        <>
+          <strong>{t("Verify each host key independently before trusting it")}</strong>
+          <p>{t("Trusting a key allows connections to that address without another fingerprint prompt.")}</p>
+          {Object.entries(preview.known).map(([host, pin]) => (
+            <Option key={host} name="trust" value={host}>
+              <bdi>{host}</bdi><br /><code>{pin}</code>
+            </Option>
+          ))}
+        </>
+      )}
+      {preview.skippedKeys > 0 && <p>{t("Existing host keys kept")} · {preview.skippedKeys}</p>}
+      <Option name="confirmed" required>
+        {t(preview.newVault ? "I trust this backup and want to switch to the new vault." : "I trust this backup and confirm the selected changes.")}
+      </Option>
+    </>
+  )
+}
+
+function BackupDialog({ restore, update, close, recovery = false }: BackupProps & { restore: boolean; recovery?: boolean; close: () => void }) {
   const [path, setPath] = useState("")
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<"browse" | "submit">()
   const [review, setReview] = useState<BackupResult["review"]>()
+  const [preview, setPreview] = useState<BackupPreview>()
+  const pending = useRef<string | undefined>(undefined)
+  const [recovered, setRecovered] = useState<Catalog>()
+  const [exported, setExported] = useState(false)
+  const done = !!review || exported
   const title = t(restore ? "Restore encrypted backup" : "Export encrypted backup")
+  useEffect(() => () => {
+    const token = pending.current
+    if (token) void call("restore_backup", { token, choices: null }).catch(() => {})
+  }, [])
+  const finish = () => {
+    close()
+    if (recovered) update(recovered)
+  }
 
   async function browse() {
     setBusy("browse")
@@ -104,22 +242,47 @@ function BackupDialog({ restore, update, close }: BackupProps & { restore: boole
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (busy || review || !path) return
+    if (busy || done || !path) return
     setError("")
     try {
-      const password = takePassphrase(e.currentTarget)
       setBusy("submit")
-      const result = await call<BackupResult>("backup", { path, password, import: restore })
-      if (result.catalog) update(result.catalog)
-      setReview(result.review)
+      if (preview) {
+        const choices = backupChoices(preview, new FormData(e.currentTarget))
+        if (!choices.confirmed) return
+        pending.current = undefined
+        const result = await call<BackupResult>("restore_backup", { token: preview.token, choices })
+        if (result.catalog) {
+          if (recovery) setRecovered(result.catalog)
+          else update(result.catalog)
+        }
+        setReview(result.review)
+        setPreview(undefined)
+      } else {
+        const password = takePassphrase(e.currentTarget)
+        const scope = backupScope(new FormData(e.currentTarget))
+        const result = await call<BackupPreview | null>("backup", { path, password, import: restore, scope, newVault: recovery })
+        if (result) {
+          pending.current = result.token
+          setPreview(result)
+        } else if (!restore) setExported(true)
+        else throw new Error("Invalid desktop backup")
+      }
     } catch (e) {
+      setPreview(undefined)
       setError(backupError(e, restore))
     } finally {
       setBusy(undefined)
     }
   }
 
+  const changed = review && (review.added || review.replaced || review.settings || review.trusted || review.activity)
   const notes = [
+    ["Records added", review?.added],
+    ["Records replaced", review?.replaced],
+    ["Settings applied", review?.settings],
+    ["Host keys trusted", review?.trusted],
+    ["Activity steps added", review?.activity],
+    ["Activity steps skipped", review?.skippedActivity],
     ["Servers that need authentication setup", review?.pendingAuth],
     ["Servers that need local approval", review?.pendingLocal],
     ["Identities with automatic login disabled", review?.disabledAutomatic],
@@ -128,14 +291,14 @@ function BackupDialog({ restore, update, close }: BackupProps & { restore: boole
   ] as const
 
   return (
-    <Modal wide title={title} close={busy ? undefined : close}>
+    <Modal wide title={title} close={busy ? undefined : finish}>
       <form onSubmit={submit} autoComplete="off" className="syncForm">
-        <div className="sheetBody">
-          {review ? (
+        <div className="sheetBody" inert={!!busy} key={done ? "done" : preview ? "review" : "input"}>
+          {done ? (
             <>
               <div className="inline" role="status">
                 <CircleCheck className="accent" />
-                <strong>{t(restore ? "Backup restored" : "Backup exported")}</strong>
+                <strong>{t(exported ? "Backup exported" : changed ? "Backup restored" : "No changes were made.")}</strong>
               </div>
               <bdi className="syncPath">{path}</bdi>
               {restore && notes.some(([, n]) => n) && (
@@ -158,12 +321,17 @@ function BackupDialog({ restore, update, close }: BackupProps & { restore: boole
                 </>
               )}
             </>
+          ) : preview ? (
+            <>
+              <bdi className="syncPath">{path}</bdi>
+              <ReviewBackup preview={preview} />
+            </>
           ) : (
             <>
               <p>
                 {t(
                   restore
-                    ? "Restore only from a trusted file. Existing records and trusted host keys stay unchanged. Review startup snippets before connecting."
+                    ? "Open a trusted backup to review changes. Nothing is saved until you confirm."
                     : "The backup includes saved credentials. Choose a new file and keep the passphrase somewhere safe. You need it to restore this backup.",
                 )}
               </p>
@@ -189,6 +357,13 @@ function BackupDialog({ restore, update, close }: BackupProps & { restore: boole
                 </div>
               </div>
               <PassphraseFields create={!restore} disabled={!!busy} />
+              {!restore && (
+                <>
+                  <Option name="settings">{t("Include app and terminal preferences, excluding shortcuts and device permissions")}</Option>
+                  <Option name="known">{t("Include trusted host keys for individual review")}</Option>
+                  <Option name="activity">{t("Include completed activity. Commands and output may contain sensitive data.")}</Option>
+                </>
+              )}
               {error && (
                 <p className="syncError" role="alert">
                   {error}
@@ -198,20 +373,20 @@ function BackupDialog({ restore, update, close }: BackupProps & { restore: boole
           )}
         </div>
         <footer>
-          {!review && (
-            <button type="button" disabled={!!busy} onClick={close}>
+          {!done && (
+            <button type="button" disabled={!!busy} onClick={finish}>
               {t("Cancel")}
             </button>
           )}
           <span className="grow" />
-          {review ? (
-            <button type="button" className="primary" onClick={close}>
+          {done ? (
+            <button type="button" className="primary" onClick={finish}>
               {t("Done")}
             </button>
           ) : (
             <button className="primary" disabled={!!busy}>
               {busy === "submit" && <LoaderCircle className="spin" />}
-              {t(restore ? "Restore" : "Export")}
+              {t(!restore ? "Export" : !preview ? "Review backup" : recovery ? "Create and open vault" : "Restore")}
             </button>
           )}
         </footer>

@@ -34,7 +34,7 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
   const [error, setError] = useState("")
   const [declined, setDeclined] = useState(false)
   const [rows, setRows] = useState<BatchResult[]>([])
-  const stop = useRef<() => void>(undefined)
+  const stop = useRef<(host?: string) => void>(undefined)
   const live = useRef(true)
   const { redact } = usePreferences()
   const selected = catalog.hosts.filter((h) => selection.has(h.id) && h.auth !== "pending")
@@ -89,7 +89,8 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
     )
   }
 
-  if (rows.length) return <Results title={title} rows={rows} stop={() => stop.current?.()} close={close} />
+  if (rows.length)
+    return <Results title={title} rows={rows} stop={(host) => stop.current?.(host)} close={close} />
   if (review)
     return (
       <Modal wide title={title} close={close} className="batchSheet batchReview">
@@ -228,8 +229,20 @@ function StateIcon({ state }: { state: BatchResult["state"] }) {
   return <LoaderCircle className="accent batchSpin" />
 }
 
-function Output({ row }: { row: BatchResult }) {
+function Output({ row, active, stop }: { row: BatchResult; active: boolean; stop?: () => void }) {
   const [copy, setCopy] = useState("")
+  const begin = row.executed ? "[*] " + t("Execution started") : ""
+  const end =
+    row.ended === undefined
+      ? ""
+      : row.state === "Complete"
+        ? "[*] " + t("Execution completed")
+        : row.state === "Cancelled"
+          ? "[*] " + t("Cancelled")
+          : "[E] " +
+            visible(
+              row.error ? t(row.error) : t("Exit code {code}").replace("{code}", String(row.exitCode)),
+            )
   useEffect(() => {
     if (!copy) return
     const timer = setTimeout(() => setCopy(""), 2000)
@@ -237,13 +250,24 @@ function Output({ row }: { row: BatchResult }) {
   }, [copy])
 
   return (
-    <section className="batchOutput">
+    <section className="batchOutput" inert={!active} aria-hidden={!active}>
       <div className="batchOutputBar">
         <span className="grow" role="status">
           {t(row.state)}
           {row.exitCode !== undefined &&
             " · " + t("Exit code {code}").replace("{code}", String(row.exitCode))}
         </span>
+        {stop && row.started !== undefined && row.ended === undefined && (
+          <button
+            className="border"
+            title={t("Disconnect this server and continue with the queue. Its command may keep running.")}
+            disabled={row.state === "Stopping…"}
+            onClick={stop}
+          >
+            <Square />
+            {t("Stop this run")}
+          </button>
+        )}
         <button
           className="border"
           disabled={!row.output.length && !row.error}
@@ -263,21 +287,21 @@ function Output({ row }: { row: BatchResult }) {
         </button>
       </div>
       {row.output.truncated && (
-        <small className="batchNotice">{t("Only the latest 1 MiB of output is retained.")}</small>
+        <small className="batchNotice">
+          {t("Only the latest 1,048,576 characters of output are retained, up to 8 MiB.")}
+        </small>
       )}
       {row.error && (
         <pre className="batchFailure" role="alert">
           {t(row.error)}
         </pre>
       )}
-      {row.output.length > 0 ? (
+      {row.executed || row.ended !== undefined ? (
         <Suspense fallback={<p className="batchEmpty">{t("Loading…")}</p>}>
-          <BatchTerminal output={row.output} />
+          <BatchTerminal output={row.output} begin={begin} end={end} />
         </Suspense>
       ) : (
-        !row.error && (
-          <p className="batchEmpty">{t(row.ended === undefined ? "Waiting for output…" : "No output")}</p>
-        )
+        <p className="batchEmpty">{t("Waiting for output…")}</p>
       )}
     </section>
   )
@@ -291,16 +315,18 @@ function Results({
 }: {
   title: string
   rows: BatchResult[]
-  stop: () => void
+  stop: (host?: string) => void
   close: () => void
 }) {
   const [index, select] = useState(0)
+  const [visited, setVisited] = useState(() => new Set([0]))
   const [now, tick] = useState(performance.now())
   const [confirm, setConfirm] = useState(false)
   const { redact } = usePreferences()
   const finished = rows.filter((row) => row.ended !== undefined).length
   const running = finished < rows.length
-  const stopping = rows.some((row) => row.state === "Stopping…")
+  const stopping = running && rows.every((row) => row.ended !== undefined || row.state === "Stopping…")
+  const stoppingOne = !stopping && rows.some((row) => row.state === "Stopping…")
   const cancelled = rows.some((row) => row.state === "Cancelled")
   const progress = t("{done} of {total} finished")
     .replace("{done}", String(finished))
@@ -330,7 +356,10 @@ function Results({
                   <button
                     key={h.id}
                     aria-pressed={i === index}
-                    onClick={() => select(i)}
+                    onClick={() => {
+                      select(i)
+                      if (!visited.has(i)) setVisited(new Set(visited).add(i))
+                    }}
                     title={label}
                     aria-label={label}
                   >
@@ -339,22 +368,36 @@ function Results({
                       <StateIcon state={row.state} />
                       {duration(row, now)}
                     </span>
-                    {address && <small>{address}</small>}
                   </button>
                 )
               })}
             </div>
-            <Output key={rows[index].request.host.id} row={rows[index]} />
+            <div className="batchPanes">
+              {/* Keep visited xterm buffers mounted, including their scroll position and selection. */}
+              {rows.map((row, i) =>
+                visited.has(i) ? (
+                  <Output
+                    key={row.request.host.id}
+                    row={row}
+                    active={i === index}
+                    stop={rows.length > 1 ? () => stop(row.request.host.id) : undefined}
+                  />
+                ) : null,
+              )}
+            </div>
           </div>
           <progress value={finished} max={rows.length} aria-label={progress} />
-          {(stopping || cancelled) && <small>{stopNotice}</small>}
+          {stopping && <small>{stopNotice}</small>}
+          {!stopping && (stoppingOne || cancelled) && (
+            <small>{t("Commands already started on a server may continue.")}</small>
+          )}
         </div>
         <footer>
           <span className="grow" role="status">
             {progress}
           </span>
           {running && (
-            <button className="border" title={stopNotice} disabled={stopping} onClick={stop}>
+            <button className="border" title={stopNotice} disabled={stopping} onClick={() => stop()}>
               <Square />
               {t(stopping ? "Stopping…" : "Stop")}
             </button>

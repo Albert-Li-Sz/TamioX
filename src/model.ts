@@ -53,6 +53,9 @@ export type Item = Host | Identity | Snippet | Forward
 export type Kind = "host" | "identity" | "snippet" | "forward"
 export interface Catalog {
   generation?: number
+  pinOrder?: string[]
+  keyAlgorithms?: Record<string, string>
+  automaticIdentities?: string[]
   activity?: {
     id: string
     task: string
@@ -74,6 +77,22 @@ export interface Catalog {
   known: Record<string, string>
 }
 export const empty: Catalog = { hosts: [], identities: [], snippets: [], forwards: [], known: {} }
+
+// A server username overrides every identity. Without one, the SSH backend
+// can only use identities that have their own account name.
+export function automaticIdentities(catalog: Catalog, username: string): Identity[] {
+  const byId = new Map(catalog.identities.map((identity) => [identity.id, identity]))
+  const ordered = catalog.automaticIdentities
+    ? catalog.automaticIdentities.map((id) => byId.get(id))
+    : [...catalog.identities].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return ordered.filter(
+    (i): i is Identity =>
+      !!i?.automatic &&
+      (i.auth === "agent" || i.auth === "key" || i.auth === "password") &&
+      !!(username.trim() || i.username?.trim()),
+  )
+}
+
 export const endpoint = (h: Host) => `[${h.address.toLowerCase()}]:${h.port}`
 export const newHost = (): Host => ({
   id: crypto.randomUUID(),
@@ -91,6 +110,7 @@ export const newHost = (): Host => ({
 })
 export interface Metric {
   error?: string
+  history?: import("./monitorModel").TrendPoint[]
   os?: string
   cpu?: number
   memory?: number
@@ -102,7 +122,9 @@ export interface Metric {
   uptime?: number
   cores?: number
   ram?: number
+  ramUsed?: number
   capacity?: number
+  diskUsed?: number
   rx?: number
   tx?: number
   time?: number
@@ -128,7 +150,11 @@ export function metric(text: string, previous?: Metric, time = Date.now()): Metr
         "uptime",
         "cores",
         "ram",
+        "ramUsed",
         "capacity",
+        "diskUsed",
+        "down",
+        "up",
         "rx",
         "tx",
       ].includes(k) &&
@@ -138,8 +164,8 @@ export function metric(text: string, previous?: Metric, time = Date.now()): Metr
   }
   if (previous?.time && time > previous.time) {
     const dt = (time - previous.time) / 1000
-    if (m.rx != null && previous.rx != null) m.down = Math.max(0, m.rx - previous.rx) / dt
-    if (m.tx != null && previous.tx != null) m.up = Math.max(0, m.tx - previous.tx) / dt
+    if (m.rx != null && previous.rx != null) m.down ??= Math.max(0, m.rx - previous.rx) / dt
+    if (m.tx != null && previous.tx != null) m.up ??= Math.max(0, m.tx - previous.tx) / dt
   }
   return m
 }
@@ -153,7 +179,7 @@ export function bytes(n?: number): string {
   return `${unit ? n.toFixed(1) : n} ${["B", "KB", "MB", "GB", "TB"][unit]}`
 }
 export const pct = (n?: number) => (n == null ? "—" : Math.round(n) + "%")
-export function quick(input: string): Partial<Host> | null {
+export function quick(input: string, defaultPort = 22): Partial<Host> | null {
   const parts = input
     .trim()
     .replace(/^ssh\s+/i, "")
@@ -168,7 +194,7 @@ export function quick(input: string): Partial<Host> | null {
   if (parts.length !== 1) return null
   const target = parts[0].match(/^(?:([^@\s]+)@)?(\[[^\]]+\]|[^:@\s]+)(?::(\d+))?$/)
   if (!target || target[2].startsWith("-") || (port && target[3])) return null
-  const p = port ?? target[3] ?? "22"
+  const p = port ?? target[3] ?? String(defaultPort)
   if (!/^\d+$/.test(p) || +p < 1 || +p > 65535) return null
   return { username: target[1] || "root", address: target[2].replace(/^\[|\]$/g, ""), port: +p }
 }

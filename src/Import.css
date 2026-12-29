@@ -4,6 +4,24 @@
 .importForm .importBody > * {
   flex: none;
 }
+.importForm .importSelect {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.importForm .importCheck small {
+  display: block;
+  line-height: 1.5;
+}
+.importForm .importList input[type="search"] {
+  width: 100%;
+  min-width: 0;
+}
+.importForm .importList .importStartup {
+  white-space: pre-wrap;
+  background: var(--sunken);
+  border-radius: 8px;
+  padding: 9px 10px;
+}
 .importForm .sshSourceActions {
   flex-wrap: wrap;
 }

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { LoaderCircle, X } from "lucide-react"
 import { t } from "./api"
 import type { EditorAction } from "./EditorControls"
+import { serverSnapshot } from "./serverEditorModel"
 import "./Editor.css"
 
 // React tree order can differ from the top layer when one sheet opens over another.
@@ -15,6 +16,7 @@ export function Modal({
   children,
   close,
   wide = false,
+  focusFirst = true,
   subtitle,
   className = "",
 }: {
@@ -22,6 +24,7 @@ export function Modal({
   children: ReactNode
   close?: () => void
   wide?: boolean
+  focusFirst?: boolean
   subtitle?: string
   className?: string
 }) {
@@ -30,7 +33,8 @@ export function Modal({
     const el = ref.current!
     el.showModal()
     dialogs.push(el)
-    el.querySelector<HTMLInputElement>("input:not([type=hidden]),textarea")?.focus()
+    if (focusFirst) el.querySelector<HTMLInputElement>("input:not([type=hidden]),textarea")?.focus()
+    else el.querySelector<HTMLFormElement>("form")?.focus({ preventScroll: true })
     return () => {
       const i = dialogs.indexOf(el)
       if (i >= 0) dialogs.splice(i, 1)
@@ -107,6 +111,8 @@ export function EditorFrame({
   confirmClose = false,
   changed,
   submitting,
+  server,
+  cancelSubmit,
 }: {
   action: EditorAction
   title: string
@@ -119,19 +125,48 @@ export function EditorFrame({
   confirmClose?: boolean
   changed?: () => void
   submitting?: string
+  server?: "new" | "edit"
+  cancelSubmit?: () => Promise<boolean>
 }) {
   const { busy, error, ask, run } = action
   const [dirty, setDirty] = useState(false)
+  const formRef = useRef<HTMLFormElement>(null)
+  const initial = useRef("")
+  const submitted = useRef("")
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelError, setCancelError] = useState("")
+  const canClose = !cancelling && (!busy || !!cancelSubmit)
+  useLayoutEffect(() => {
+    if (server) initial.current = serverSnapshot(new FormData(formRef.current!))
+  }, [server])
   function markChanged() {
-    setDirty(true)
+    if (!server) setDirty(true)
     changed?.()
   }
   async function requestClose() {
+    if (!canClose || action.prompt) return
+    // Disabled fieldsets do not participate in FormData. Use the exact draft
+    // that was submitted when closing during an outstanding verification.
+    const modified = server
+      ? initial.current !== (busy ? submitted.current : serverSnapshot(new FormData(formRef.current!)))
+      : dirty
+    if (busy && cancelSubmit) {
+      setCancelling(true)
+      setCancelError("")
+      try {
+        if (!(await cancelSubmit())) return
+      } catch (error) {
+        setCancelError(t(String(error)))
+        return
+      } finally {
+        setCancelling(false)
+      }
+    }
     if (
       !confirmClose ||
-      !dirty ||
+      !modified ||
       (await ask({
-        title: t("Discard your changes?"),
+        title: t(server === "new" ? "Discard this new server?" : "Discard your changes?"),
         body: t("Your unsaved changes will be lost."),
         action: t("Discard"),
         destructive: true,
@@ -141,6 +176,8 @@ export function EditorFrame({
   }
   const form = (
     <form
+      ref={formRef}
+      tabIndex={server === "edit" ? -1 : undefined}
       className={"editorForm" + (embedded ? " editorEmbedded" : "")}
       autoComplete="off"
       aria-label={title}
@@ -153,8 +190,10 @@ export function EditorFrame({
       }}
       onSubmit={(e) => {
         e.preventDefault()
-        if (busy) return
+        if (busy || cancelling) return
+        setCancelError("")
         const data = new FormData(e.currentTarget)
+        if (server) submitted.current = serverSnapshot(data)
         const intent = (e.nativeEvent as SubmitEvent).submitter?.getAttribute("value") ?? ""
         void run(() => submit(data, intent))
       }}
@@ -171,9 +210,9 @@ export function EditorFrame({
           {children}
         </fieldset>
       </div>
-      {error && (
+      {(error || cancelError) && (
         <p className="error" role="alert">
-          {error}
+          {cancelError || error}
         </p>
       )}
       <footer>
@@ -184,7 +223,7 @@ export function EditorFrame({
           </span>
         )}
         {!embedded && (
-          <button type="button" className="border" disabled={busy} onClick={requestClose}>
+          <button type="button" className="border" disabled={!canClose} onClick={requestClose}>
             {t("Cancel")}
           </button>
         )}
@@ -203,7 +242,8 @@ export function EditorFrame({
           subtitle={subtitle}
           wide
           className="editorSheet"
-          close={busy ? undefined : requestClose}
+          focusFirst={server !== "edit"}
+          close={canClose ? requestClose : undefined}
         >
           {form}
         </Modal>

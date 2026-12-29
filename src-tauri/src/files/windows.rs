@@ -16,6 +16,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
 };
 
+pub(super) fn case_sensitive(_: &Path) -> Option<bool> {
+    Some(false)
+}
+
 // Check pasted paths before even asking for metadata. UNC and device paths can
 // contact network services, and a colon below the drive can name a file stream.
 pub(crate) fn validate_drop(path: &Path) -> Result<()> {
@@ -97,9 +101,14 @@ fn entry(name: &str, m: &Metadata, id: EntryId) -> Entry {
         dir,
         link,
         size: m.len(),
-        modified: m.last_write_time().saturating_sub(116444736000000000) / 10000000,
+        modified: Some((m.last_write_time() / 10_000_000) as i64 - 11_644_473_600),
         hidden: name.starts_with('.') || m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0,
-        permissions: permissions(if dir { access | 0o111 } else { access }, dir, link),
+        unavailable: None,
+        permissions: format!(
+            "≈{}",
+            permissions(if dir { access | 0o111 } else { access }, dir, link)
+        ),
+        unix_mode: None,
         stamp: (id, m.last_write_time()),
     }
 }
@@ -120,29 +129,39 @@ pub(super) fn contents(path: &Path, strict: bool) -> Result<Vec<Entry>> {
         let item = item?;
         let file = item.path();
         let Ok(name) = name_of(&file) else {
-            ensure!(!strict, "Unsupported filename");
+            items.push(Entry::undecodable(
+                item.file_name().as_encoded_bytes(),
+                strict,
+            )?);
             continue;
         };
         if safe_name(name).is_err() {
-            ensure!(!strict, "Invalid filename");
+            items.push(Entry::unavailable(
+                name,
+                "Invalid Windows filename",
+                strict,
+            )?);
             continue;
         }
-        // Avoid opening every file in a large folder just to paint a listing.
-        // Transfers and recursive operations always request a strict scan.
-        if strict {
-            items.push(checked_entry(name, &attributes(&file)?)?);
-            continue;
-        }
-        match item.metadata() {
-            Ok(m) => items.push(entry(name, &m, EntryId::DisplayOnly)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+        // Use a metadata-only handle without following reparse points. The
+        // file ID is needed to detect a replacement after confirmation.
+        match attributes(&file).and_then(|handle| checked_entry(name, &handle)) {
+            Ok(item) => items.push(item),
+            Err(e) if !strict && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if !strict && e.kind() == io::ErrorKind::PermissionDenied => {
+                items.push(Entry::unavailable(
+                    name,
+                    "File attributes unavailable",
+                    strict,
+                )?);
+            }
             Err(e) => return Err(e.into()),
         }
     }
     Ok(items)
 }
 
-pub(super) fn mkdir(path: &Path) -> Result<()> {
+pub(super) fn mkdir(path: &Path, _mode: u32) -> Result<()> {
     check_dir(parent(path)?)?;
     fs::create_dir(path)?;
     Ok(())

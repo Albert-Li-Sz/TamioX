@@ -34,15 +34,19 @@ import trayLicense from "./licenses/menubar-runcat.txt?raw"
 import terminalNotice from "./licenses/terminal/NOTICE.txt?raw"
 import themeLicense from "./licenses/terminal/Themes-LICENSE.txt?raw"
 import configLicense from "./licenses/terminal/GhosttyConfig-LICENSE.txt?raw"
-import { AgentSettings, matchesMcpSettings } from "./Agent"
+import fontLicense from "./licenses/terminal/JetBrainsMono-OFL.txt?raw"
+import colorLicense from "./licenses/terminal/X11-LICENSE.txt?raw"
+import { AgentSettings, useMatchesMcpSettings } from "./Agent"
 import { Backup } from "./Backup"
 import { Modal } from "./Editor"
-import { SyncSettings } from "./Sync"
+import { SyncSettings, syncSettingLabels } from "./Sync"
 import { TerminalPreview, TerminalSettings, terminalMatches, type TerminalSection } from "./TerminalSettings"
 import { Updates } from "./Updates"
-import { edit, openUrl, t } from "./api"
+import { call, desktop, edit, openUrl, t } from "./api"
+import updateMessages from "./i18n/updates.json"
 import type { Catalog } from "./model"
-import { setPreference, usePreferences, type Prefs } from "./preferences"
+import { setPreference, supportsGlass, usePreferences, type Prefs } from "./preferences"
+import { createSettingsScroll, matchesSettings, updateSearchKeys, versionLabel } from "./settingsModel"
 import "./settings.css"
 
 const categories = [
@@ -79,7 +83,10 @@ const documents = {
   upstream: { title: "Tamio license", text: upstreamLicense },
   agreement: { title: "Tamio user agreement", text: upstreamAgreement },
   tray: { title: "Menubar RunCat license", text: trayLicense },
-  terminal: { title: "Terminal licenses", text: [terminalNotice, themeLicense, configLicense].join("\n\n") },
+  terminal: {
+    title: "Terminal licenses",
+    text: [terminalNotice, themeLicense, configLicense, fontLicense, colorLicense].join("\n\n"),
+  },
   thirdParty: { title: "Third-party notices", text: () => import("./licenses/third-party.txt?raw") },
 }
 type DocumentId = keyof typeof documents
@@ -105,7 +112,7 @@ function LicenseSheet({ id, close }: { id: DocumentId; close: () => void }) {
         .join("\n\n")
     : content
   return (
-    <Modal title={t(title)} wide close={close}>
+    <Modal title={t(title)} wide className={id === "thirdParty" ? "" : "settingsLicense"} close={close}>
       <pre
         key={query}
         tabIndex={0}
@@ -134,18 +141,11 @@ function LicenseSheet({ id, close }: { id: DocumentId; close: () => void }) {
 }
 
 function matches(group: Group, category: string, query: string) {
-  const keys = [category, group.title, ...(group.keywords ?? [])]
+  const keys = [...(group.keywords ?? [])]
   if (Array.isArray(group.rows)) {
     for (const { title, description } of group.rows) keys.push(title, description ?? "")
   }
-  const text = keys
-    .flatMap((key) => [key, t(key)])
-    .join(" ")
-    .toLowerCase()
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .every((word) => text.includes(word))
+  return matchesSettings(category, group.title, keys, query, t)
 }
 
 function toggle(
@@ -159,10 +159,12 @@ function toggle(
     description,
     control: (
       <input
-        className="settingsSwitch"
+        className="settingsSwitch settingsSmallSwitch"
         type="checkbox"
+        {...("switch" in HTMLInputElement.prototype ? { switch: "" } : {})}
         role="switch"
         aria-label={t(title)}
+        disabled={key === "glass" && !supportsGlass}
         checked={prefs[key]}
         onChange={(e) => setPreference(key, e.currentTarget.checked)}
       />
@@ -187,7 +189,12 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
           title: "Light or dark",
           description: "Terminal colors are set under Colors.",
           control: (
-            <div className="settingsAppearance" role="group" aria-label={t("Light or dark")}>
+            <div
+              className="settingsAppearance settingsTheme"
+              role="group"
+              data-selection={prefs.theme}
+              aria-label={t("Light or dark")}
+            >
               {(["system", "light", "dark"] as const).map((theme) => (
                 <button
                   key={theme}
@@ -204,7 +211,9 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
           prefs,
           "glass",
           "Frosted glass",
-          "Use translucent panels and a blurred background where supported. Terminal opacity is set separately.",
+          supportsGlass
+            ? "Use translucent panels and a blurred background where supported. Terminal opacity is set separately."
+            : "Window blur is unavailable on this platform. Terminal opacity is set separately.",
         ),
         {
           title: "Language",
@@ -253,8 +262,21 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
       ],
     },
     {
+      title: "Encrypted sync",
+      keywords: [
+        "Sync with iCloud Drive",
+        "Sync across devices",
+        "directory folder cloud devices",
+        "Passphrase",
+        "Credentials",
+        "Activity",
+        ...syncSettingLabels,
+      ],
+      rows: <SyncSettings />,
+    },
+    {
       title: "Screen sharing",
-      keywords: ["Privacy", "redact", "Hide Addresses", "Hide Names & Addresses"],
+      keywords: ["Privacy", "redact", "Show All Details", "Hide Addresses", "Hide Names & Addresses"],
       rows: [
         {
           title: "Server details",
@@ -275,34 +297,16 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
       ],
     },
     {
-      title: "Encrypted sync",
-      keywords: [
-        "Sync with iCloud Drive",
-        "Sync across devices",
-        "directory folder cloud devices",
-        "Passphrase",
-        "Servers",
-        "Identities",
-        "Credentials",
-        "Snippets",
-        "Port forwards",
-        "Known Hosts",
-        "Activity",
-        "Settings",
-      ],
-      rows: <SyncSettings />,
-    },
-    {
       title: "Import",
-      keywords: ["SSH Config", "migration"],
+      keywords: ["SSH Config", "migration", "Import from Tamio or SSH Config"],
       rows: [
         {
-          title: "Import from Tamio or SSH Config",
+          title: "Import source",
           description: "Preview servers, identities, snippets and port forwards before importing.",
           control: (
             <button className="settingsButton" onClick={onImport}>
               <FileInput aria-hidden="true" />
-              {t("Import from Tamio")}
+              {t("Import from Tamio or SSH Config")}
             </button>
           ),
         },
@@ -339,8 +343,10 @@ function Timeout({ value }: { value: number }) {
           value={draft ?? value}
           onChange={(e) => {
             const input = e.currentTarget
-            setDraft(input.value)
-            if (input.value && input.validity.valid) setPreference("timeout", input.valueAsNumber)
+            if (input.value && input.validity.valid) {
+              setDraft(undefined)
+              setPreference("timeout", input.valueAsNumber)
+            } else setDraft(input.value)
           }}
           onBlur={() => setDraft(undefined)}
           onKeyDown={(e) => {
@@ -436,6 +442,7 @@ function KnownHosts({ known, busy, forget }: HostKeys) {
 
 function connectionGroups(prefs: Prefs, hostKeys: HostKeys): Group[] {
   const intervals = [3, 5, 10, 15, 30, 60]
+  if (!intervals.includes(prefs.interval)) intervals.push(prefs.interval)
   const saved = hostKeys.count
   return [
     {
@@ -501,7 +508,11 @@ function connectionGroups(prefs: Prefs, hostKeys: HostKeys): Group[] {
   ]
 }
 
-function aboutGroups(report: SettingsProps["report"], showDocument: (id: DocumentId) => void): Group[] {
+function aboutGroups(
+  report: SettingsProps["report"],
+  showDocument: (id: DocumentId) => void,
+  versionText: string,
+): Group[] {
   const link = (title: string, url: string) => (
     <button className="settingsButton" onClick={() => void openUrl(url).catch(report)}>
       <ExternalLink aria-hidden="true" />
@@ -516,10 +527,12 @@ function aboutGroups(report: SettingsProps["report"], showDocument: (id: Documen
         "Issues",
         "Release Notes",
         "License",
+        "Tamio license…",
         "Tamio user agreement",
+        versionText,
       ],
       rows: [
-        { title: "Version", control: <span className="settingsVersion">{version}</span> },
+        { title: "Version", control: <span className="settingsVersion">{versionText}</span> },
         {
           title: "What’s new",
           description: "Read the release notes for this version.",
@@ -533,18 +546,12 @@ function aboutGroups(report: SettingsProps["report"], showDocument: (id: Documen
         },
         {
           title: "Legal",
-          description: "TamioX · MITNC-1.1",
-          control: (
-            <button className="settingsButton" onClick={() => showDocument("license")}>
-              {t("License…")}
-            </button>
-          ),
-        },
-        {
-          title: "Upstream project",
-          description: "Tamio 0.3.3 · MIT",
+          description: "TamioX · MITNC-1.1 / Tamio 0.3.3 · MIT",
           control: (
             <div className="settingsActions">
+              <button className="settingsButton" onClick={() => showDocument("license")}>
+                {t("TamioX license")}
+              </button>
               <button className="settingsButton" onClick={() => showDocument("upstream")}>
                 {t("Tamio license…")}
               </button>
@@ -558,19 +565,17 @@ function aboutGroups(report: SettingsProps["report"], showDocument: (id: Documen
     },
     {
       title: "Updates",
-      keywords: [
-        "Check for updates automatically",
-        "Download updates automatically",
-        "Check for Updates…",
-        "Check now",
-        "install new version",
-        "Version",
-      ],
+      keywords: updateSearchKeys(updateMessages),
       rows: <Updates />,
     },
     {
       title: "Acknowledgements",
-      keywords: ["credits theme Apache MIT license terminal", "Terminal licenses", "Third-party notices"],
+      keywords: [
+        "credits theme Apache MIT license terminal",
+        "Terminal licenses",
+        "Third-party notices",
+        "Animation license…",
+      ],
       rows: [
         {
           title: "Contributors",
@@ -585,7 +590,7 @@ function aboutGroups(report: SettingsProps["report"], showDocument: (id: Documen
         },
         {
           title: "Terminal",
-          description: "Ghostty Config · iTerm2-Color-Schemes",
+          description: "Ghostty Config · iTerm2-Color-Schemes · JetBrains Mono · X11",
           control: (
             <button className="settingsButton" onClick={() => showDocument("terminal")}>
               {t("Terminal licenses…")}
@@ -644,26 +649,33 @@ function isTerminal(id: SettingsSection): id is TerminalSection {
   return id !== "general" && id !== "connection" && id !== "mcp" && id !== "about"
 }
 
+const restoreScroll = createSettingsScroll()
+
 export function SettingsPage(props: SettingsProps) {
   const { section, onSectionChange, sidebarCollapsed, onToggleSidebar, catalog } = props
   const prefs = usePreferences()
+  const matchesMcpSettings = useMatchesMcpSettings()
   const hostKeys = useHostKeys(props)
   const [selected, setSelected] = useState<SettingsSection>(section ?? "general")
   const [input, setInput] = useState("")
+  const [build, setBuild] = useState("")
   const [sheet, showDocument] = useState<DocumentId>()
   const [layout, setLayout] = useState<"compact" | "normal" | "wide">("normal")
   const page = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const detail = useRef<HTMLDivElement>(null)
   const query = input.trim()
+  const displayedSection = query ? undefined : selected
   const selectedTitle = categories.find(({ id }) => id === selected)!.title
 
   useLayoutEffect(() => {
-    if (section) {
-      setSelected(section)
-      setInput("")
-    }
+    if (section) setSelected(section)
   }, [section])
+
+  useEffect(() => {
+    if (!desktop) return
+    void call<string>("build_number").then(setBuild).catch(props.report)
+  }, [])
 
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => {
@@ -674,21 +686,19 @@ export function SettingsPage(props: SettingsProps) {
     return () => observer.disconnect()
   }, [])
 
-  useLayoutEffect(() => {
-    detail.current!.scrollTop = 0
-  }, [selected, query])
+  useLayoutEffect(() => restoreScroll(detail.current!, displayedSection), [displayedSection, query])
 
   function choose(id: SettingsSection) {
-    setInput("")
     setSelected(id)
     onSectionChange?.(id)
-    detail.current!.scrollTop = 0
   }
 
   useEffect(() => {
     function navigate(event: Event) {
       const id = (event as CustomEvent<SettingsSection>).detail
-      if (categories.some((category) => category.id === id)) choose(id)
+      if (!categories.some((category) => category.id === id)) return
+      setInput("")
+      choose(id)
     }
     window.addEventListener("settings-section", navigate)
     return () => window.removeEventListener("settings-section", navigate)
@@ -727,7 +737,7 @@ export function SettingsPage(props: SettingsProps) {
         ? generalGroups(prefs, props)
         : id === "connection"
           ? connectionGroups(prefs, hostKeys)
-          : aboutGroups(props.report, showDocument)
+          : aboutGroups(props.report, showDocument, versionLabel(version, build, import.meta.env.DEV))
     return groups
       .filter((group) => !query || matches(group, title, query))
       .map((group) => (
@@ -778,7 +788,7 @@ export function SettingsPage(props: SettingsProps) {
           />
           {input && (
             <button className="icon" aria-label={t("Clear")} onClick={clearSearch}>
-              <X />
+              <X aria-hidden="true" />
             </button>
           )}
         </div>

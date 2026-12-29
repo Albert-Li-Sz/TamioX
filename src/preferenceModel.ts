@@ -19,7 +19,7 @@ export const defaults: Prefs = {
   language: "system",
   font: 14,
   monitor: true,
-  interval: 5,
+  interval: 3,
   timeout: 5,
   glass: true,
   openSession: true,
@@ -60,7 +60,12 @@ export function preferencesFrom(input: unknown, prior = defaults): Prefs {
     input.timeout <= 30
   )
     result.timeout = input.timeout
-  if (typeof input.interval === "number" && [3, 5, 10, 15, 30, 60].includes(input.interval))
+  if (
+    typeof input.interval === "number" &&
+    Number.isInteger(input.interval) &&
+    input.interval >= 3 &&
+    input.interval <= 3600
+  )
     result.interval = input.interval
   if (isMap(input.terminal)) {
     result.terminal = Object.fromEntries(
@@ -82,4 +87,69 @@ export function preferencesFrom(input: unknown, prior = defaults): Prefs {
     delete result.terminal["font-size"]
   }
   return result
+}
+
+// The visible preferences include edits made while the previous save is running.
+// Rebuild them from the last successful save if a batch fails.
+export function createPreferenceQueue(
+  initial: Prefs,
+  save: (changes: Partial<Prefs>, next: Prefs, previous: Prefs) => Promise<void>,
+  display: (prefs: Prefs) => void,
+  report: (error: unknown) => void,
+) {
+  let saved = initial
+  let visible = initial
+  let pending: Partial<Prefs> | undefined
+  let running: Promise<void> | undefined
+  let failure: { error: unknown } | undefined
+
+  function show(value: Prefs) {
+    visible = value
+    display(value)
+  }
+
+  async function drain() {
+    while (pending) {
+      const changes = pending
+      pending = undefined
+      const next = { ...saved, ...changes }
+      try {
+        await save(changes, next, saved)
+        saved = next
+      } catch (error) {
+        failure = { error }
+        show(Object.assign({}, saved, pending))
+        report(error)
+      }
+    }
+    running = undefined
+  }
+
+  async function settled() {
+    while (running) await running
+  }
+
+  return {
+    busy: () => !!running,
+    settled,
+    replace(value: Prefs) {
+      saved = value
+      show(value)
+    },
+    write(changes: Partial<Prefs>) {
+      pending = Object.assign(pending ?? {}, changes)
+      running ??= Promise.resolve().then(drain)
+      show({ ...visible, ...changes })
+    },
+    async flush() {
+      await settled()
+      // A failed edit is already rolled back. Notify the first quit attempt
+      // without trapping the user in the app on every subsequent attempt.
+      if (failure) {
+        const { error } = failure
+        failure = undefined
+        throw error
+      }
+    },
+  }
 }

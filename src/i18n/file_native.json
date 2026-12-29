@@ -12,5 +12,6 @@
   "Upload complete": "上传完成",
   "Download complete": "下载完成",
   "File transfer complete": "文件传输完成",
+  "Check file transfer warnings": "请查看文件传输警告",
   "File transfer failed": "文件传输失败"
 }

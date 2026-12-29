@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef } from "react"
+import { useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef, type ReactNode } from "react"
 import {
   Activity as ActivityIcon,
   Ellipsis,
@@ -6,6 +6,7 @@ import {
   KeyRound,
   LoaderCircle,
   Pin,
+  Search,
   ShieldCheck,
   Terminal,
   TriangleAlert,
@@ -13,21 +14,25 @@ import {
 } from "lucide-react"
 import { Activity } from "./Agent"
 import { language, stream, t } from "./api"
-import {
-  countryFlag,
-  osLogo,
-  bytes,
-  metric,
-  pct,
-  endpoint,
-  type Catalog,
-  type Host,
-  type Metric,
-} from "./model"
+import { countryFlag, osLogo, metric, endpoint, type Catalog, type Host, type Metric } from "./model"
 import { displayName, usePreferences } from "./preferences"
-import { MonitorPanel } from "./Monitor"
+import { MonitorPanel, useDedicatedMetrics } from "./Monitor"
+import { metricBytes, recordTrend } from "./monitorModel"
+import { Ring } from "./MetricRing"
 import { pinStatus, useHostSelection, type HostSelection, type ServerActions } from "./ManagementControls"
 import { Empty } from "./Management"
+import {
+  cardColumns,
+  cardError,
+  cardState,
+  cardWindow,
+  hasReading,
+  loginMissing,
+  offlineReading,
+  opensCard,
+  reflowTop,
+  usageHint,
+} from "./homeModel"
 import { uptime } from "./managementModel"
 import {
   currentMetrics,
@@ -40,6 +45,7 @@ import "./management.css"
 
 export { Empty, Manage, icons, labels } from "./Management"
 export { ServerToolbar, ForwardToolbar } from "./ManagementControls"
+export { Ring }
 
 export function useMetrics(
   catalog: Catalog,
@@ -64,17 +70,26 @@ export function useMetrics(
     function update(id: string, reading: Metric) {
       const watch = watches.current.get(id)
       if (!watch) return
+      const previous = samples.current.get(id)
+      if (!reading.error && reading.time != null) {
+        const history = previous?.signature === watch.signature ? previous.reading.history : undefined
+        reading.history = recordTrend(history ?? [], reading, reading.time)
+      }
       samples.current.set(id, { reading, signature: watch.signature })
       if (updateTimer.current !== undefined) return
       updateTimer.current = window.setTimeout(() => {
         updateTimer.current = undefined
         setData(new Map(samples.current))
-      }, 125)
+      }, 250)
     }
     const removed = syncMetricWatches(watches.current, targets, {
       open: (host, onEvent) => stream("watch", crypto.randomUUID(), { host, interval }, onEvent),
-      status: (id, reading) => update(id, metric(reading, samples.current.get(id)?.reading)),
-      ended: (id, error) => update(id, { error: error || t("Session closed") }),
+      status: (id, reading) => {
+        const previous = samples.current.get(id)?.reading
+        update(id, metric(reading, previous?.error ? undefined : previous))
+      },
+      ended: (id, error) =>
+        update(id, offlineReading(samples.current.get(id)?.reading, error || "Session closed")),
       touch: recordConnection,
     })
     if (removed.length) {
@@ -131,66 +146,80 @@ function SystemBadge({ metric: m }: { metric: Metric }) {
     </span>
   )
 }
-export function Ring({
-  value,
-  title,
-  cache = 0,
-  hint,
+const tabs = ["Overview", "Processes", "Containers", "Activity"] as const
+type Tab = (typeof tabs)[number]
+
+// The workspace unmounts Home when a session opens. Keep only presentation
+// state in this window, without retaining any server data or subscriptions.
+const homePosition: { top: number; tab: Tab } = { top: 0, tab: "Overview" }
+
+export function SlidingSegments({
+  children,
+  className = "",
+  "aria-label": label,
 }: {
-  value?: number
-  title: string
-  cache?: number
-  hint?: string
+  children: ReactNode
+  className?: string
+  "aria-label"?: string
 }) {
-  const n = Math.min(100, Math.max(0, value ?? 0))
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const bar = ref.current!
+    function position() {
+      const active = bar.querySelector<HTMLButtonElement>("button.active")
+      if (!active || !bar.clientWidth) return
+      const { offsetLeft: x, offsetTop: y, offsetWidth: width, offsetHeight: height } = active
+      bar.style.setProperty("--tab-x", x + "px")
+      bar.style.setProperty("--tab-y", y + "px")
+      bar.style.setProperty("--tab-width", width + "px")
+      bar.style.setProperty("--tab-height", height + "px")
+      if (x < bar.scrollLeft) bar.scrollLeft = x - 2
+      else if (x + width > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = x + width - bar.clientWidth + 2
+    }
+    const observer = new ResizeObserver(position)
+    function observeButtons() {
+      observer.disconnect()
+      observer.observe(bar)
+      for (const button of bar.querySelectorAll("button")) observer.observe(button)
+      position()
+    }
+    observeButtons()
+    const changes = new MutationObserver(observeButtons)
+    changes.observe(bar, { subtree: true, childList: true, attributeFilter: ["class"] })
+    return () => {
+      observer.disconnect()
+      changes.disconnect()
+    }
+  }, [])
   return (
-    <div className="gauge" title={hint}>
-      <div className="ring">
-        <svg viewBox="0 0 40 40" width="40" height="40" fill="none" strokeWidth="4">
-          <circle cx="20" cy="20" r="18" stroke="var(--line)" />
-          {cache > 0.5 && (
-            <circle
-              cx="20"
-              cy="20"
-              r="18"
-              pathLength="100"
-              stroke="var(--tertiary)"
-              strokeDasharray={`${Math.min(100 - n, cache)} 100`}
-              strokeDashoffset={-n}
-            />
-          )}
-          {n > 0.5 && (
-            <circle
-              cx="20"
-              cy="20"
-              r="18"
-              pathLength="100"
-              stroke={n >= 90 ? "var(--danger)" : n >= 75 ? "var(--warning)" : "var(--good)"}
-              strokeLinecap="round"
-              strokeDasharray={`${n} 100`}
-            />
-          )}
-        </svg>
-        <b>{pct(value)}</b>
-      </div>
-      {title}
+    <div className={"segments slidingSegments " + className} ref={ref} aria-label={label}>
+      {children}
     </div>
   )
 }
-const tabs = ["Overview", "Processes", "Containers", "Activity"] as const
 
-function VerifyButton({ host, act }: { host: Host; act: ServerActions }) {
-  return (
+function LoginButton({ host, act, edit }: { host: Host; act: ServerActions; edit?: (host: Host) => void }) {
+  const missing = edit && host.auth !== "pending"
+  const button = (
     <button
       className="border"
       onClick={(e) => {
         e.stopPropagation()
-        act.enable(host, () => {})
+        if (edit) edit(host)
+        else act.enable(host, () => {})
       }}
     >
-      <ShieldCheck />
-      {t(host.auth === "pending" ? "Set up login" : "Verify host key")}
+      {!missing && (edit ? <KeyRound /> : <ShieldCheck />)}
+      {t(missing ? "Edit Server" : host.auth === "pending" ? "Set up login" : "Verify host key")}
     </button>
+  )
+  if (!missing) return button
+  const hint = t("Add a password or key to see live status.")
+  return (
+    <div className="managementStatus missingLogin">
+      <span title={hint}>{hint}</span>
+      {button}
+    </div>
   )
 }
 
@@ -200,45 +229,59 @@ function Inspector({
   act,
   catalog,
   poll,
+  edit,
+  stat,
 }: {
   host: Host
   close: () => void
   act: ServerActions
   catalog: Catalog
   poll: boolean
+  edit: (host: Host) => void
+  stat?: Metric
 }) {
-  const [tab, setTab] = useState<(typeof tabs)[number]>("Overview")
+  const [tab, setTab] = useState<Tab>(homePosition.tab)
   const { redact } = usePreferences()
+  const name = displayName(host, redact)
   const flag = redact === "none" && countryFlag(host.name)
   const verified = host.auth !== "pending" && !!catalog.known[endpoint(host)]
+  const missing = loginMissing(host, catalog.identities)
   return (
     <aside className="inspector">
       <div className="inline managementInspectorHead">
         {flag && <span className="flag">{flag}</span>}
-        <strong className="grow">{displayName(host, redact).toUpperCase()}</strong>
+        <strong className="grow" title={name}>
+          {name.toUpperCase()}
+        </strong>
         <button className="icon" title={t("Close") + " (Esc)"} aria-label={t("Close")} onClick={close}>
           <X />
         </button>
       </div>
-      <div className="segments" aria-label={t("Monitor")}>
+      <SlidingSegments aria-label={t("Monitor")}>
         {tabs.map((v) => (
           <button
             className={v === tab ? "active" : ""}
             aria-pressed={v === tab}
             key={v}
-            onClick={() => setTab(v)}
+            onClick={() => {
+              homePosition.tab = v
+              setTab(v)
+            }}
           >
             {t(v)}
           </button>
         ))}
-      </div>
-      <div className="inspectBody" key={tab}>
+      </SlidingSegments>
+      <div
+        className="inspectBody"
+        key={JSON.stringify([tab, host.id, endpoint(host), catalog.known[endpoint(host)]])}
+      >
         {tab === "Activity" ? (
           <Activity host={host.id} catalog={catalog} />
-        ) : !verified ? (
-          <VerifyButton host={host} act={act} />
+        ) : !verified || missing ? (
+          <LoginButton host={host} act={act} edit={missing ? edit : undefined} />
         ) : poll ? (
-          <MonitorPanel host={host} tab={tab} onContainer={act.container} />
+          <MonitorPanel host={host} tab={tab} onContainer={act.container} background={stat} />
         ) : (
           <p className="muted">{t("Live status is off in Settings.")}</p>
         )}
@@ -261,27 +304,24 @@ function Inspector({
   )
 }
 
-function usageHint(amount?: number, percent?: number) {
-  if (!amount || percent == null) return undefined
-  return bytes(Math.round((amount * 1024 * percent) / 100)) + " / " + bytes(amount * 1024)
-}
-
 function LiveCard({
   host,
   act,
   stat,
   verified,
   poll,
-  redacted,
+  offline,
+  edit,
 }: {
   host: Host
   act: ServerActions
   stat?: Metric
   verified: boolean
   poll: boolean
-  redacted: boolean
+  offline?: string
+  edit?: (host: Host) => void
 }) {
-  if (!verified) return <VerifyButton host={host} act={act} />
+  if (!verified || edit) return <LoginButton host={host} act={act} edit={edit} />
   if (!poll)
     return (
       <div className="managementStatus">
@@ -289,16 +329,15 @@ function LiveCard({
         {t("Live status is off in Settings.")}
       </div>
     )
-  if (stat?.error) {
-    const message = redacted ? t("Offline") : t("Offline") + " · " + t(stat.error)
+  if (offline && !hasReading(stat)) {
     return (
-      <div className="managementStatus" title={message}>
+      <div className="managementStatus" title={offline}>
         <TriangleAlert className="danger" />
-        <span>{message}</span>
+        <span>{offline}</span>
       </div>
     )
   }
-  if (!stat?.os)
+  if (!hasReading(stat))
     return (
       <div className="managementStatus">
         <LoaderCircle className="spin" />
@@ -308,8 +347,17 @@ function LiveCard({
   return (
     <>
       <Ring value={stat.cpu} title="CPU" hint={stat.cores ? stat.cores + " " + t("Cores") : undefined} />
-      <Ring value={stat.memory} cache={stat.cache} title="MEM" hint={usageHint(stat.ram, stat.memory)} />
-      <Ring value={stat.disk} title="DISK" hint={usageHint(stat.capacity, stat.disk)} />
+      <Ring
+        value={stat.memory}
+        cache={stat.cache}
+        title="MEM"
+        hint={usageHint(stat.ram, stat.ramUsed, 1000, metricBytes)}
+      />
+      <Ring
+        value={stat.disk}
+        title="DISK"
+        hint={usageHint(stat.capacity, stat.diskUsed, 1024, metricBytes)}
+      />
     </>
   )
 }
@@ -320,37 +368,128 @@ interface HomeProps extends HostSelection {
   metrics: Record<string, Metric>
   create: () => void
   poll: boolean
+  search: string
+  group: string
+  edit: (host: Host) => void
+}
+
+function NoServers({ group, search }: { group: string; search: string }) {
+  const text = group ? t("No servers in {group} match “{query}”") : t("No servers match “{query}”")
+  const title = text.replace(/\{(query|group)\}/g, (_, key) => (key === "group" ? group : search.trim()))
+  return (
+    <div className="empty card noServers">
+      <Search />
+      <strong title={title}>{title}</strong>
+    </div>
+  )
+}
+
+function useCardWindow(count: number) {
+  const ref = useRef<HTMLDivElement>(null)
+  const reposition = useRef<number | null>(null)
+  const [view, setView] = useState(() => cardWindow(count, 0, 600, homePosition.top))
+  useLayoutEffect(() => {
+    const grid = ref.current!
+    const cards = grid.querySelector<HTMLElement>(".cards")
+    if (!cards) return
+    let columns = 0
+    const measure = () => {
+      const width = cards.getBoundingClientRect().width
+      if (!width) return
+      const nextColumns = cardColumns(width)
+      let top = Math.max(0, grid.scrollTop)
+      const changed = !!columns && columns !== nextColumns
+      if (changed) {
+        const selected = cards.querySelector<HTMLElement>(".highlight")?.dataset.index
+        top = reflowTop(
+          homePosition.top,
+          grid.clientHeight,
+          columns,
+          nextColumns,
+          selected == null ? undefined : Number(selected),
+        )
+        reposition.current = top
+      }
+      columns = nextColumns
+      homePosition.top = top
+      grid.classList.toggle("scrolled", top > 0)
+      const next = cardWindow(count, width, grid.clientHeight, top)
+      setView((prev) =>
+        !changed &&
+        prev.start === next.start &&
+        prev.end === next.end &&
+        prev.before === next.before &&
+        prev.after === next.after
+          ? prev
+          : next,
+      )
+    }
+    grid.scrollTop = homePosition.top
+    measure()
+    const resize = new ResizeObserver(measure)
+    resize.observe(grid)
+    grid.addEventListener("scroll", measure, { passive: true })
+    return () => {
+      resize.disconnect()
+      grid.removeEventListener("scroll", measure)
+    }
+  }, [count])
+  useLayoutEffect(() => {
+    // A narrower grid may need a scroll position beyond the old grid's end.
+    // Wait for React to commit the taller spacer before restoring the anchor.
+    if (reposition.current == null) return
+    ref.current!.scrollTop = reposition.current
+    homePosition.top = ref.current!.scrollTop
+    reposition.current = null
+  }, [view])
+  return { ref, ...view }
 }
 
 export function Home(props: HomeProps) {
-  const { hosts, catalog, metrics, act, create, poll, select } = props
+  const { hosts, catalog, metrics, act, create, poll, select, edit, search, group } = props
   const { redact } = usePreferences()
   const { pick, context, selection, strip, overlay } = useHostSelection(hosts, props)
+  const dedicated = useDedicatedMetrics(catalog.hosts, catalog.known)
   const chosen = hosts.filter((h) => selection.has(h.id))
   const inspector = chosen.length === 1 ? chosen[0] : undefined
+  const view = useCardWindow(hosts.length)
+  useLayoutEffect(() => {
+    if (!inspector) homePosition.tab = "Overview"
+  }, [inspector])
   return (
     <div className="home">
-      <div className="gridScroll" onClick={() => select([])}>
+      <div ref={view.ref} className="gridScroll" onClick={() => select([])}>
         {hosts.length === 0 ? (
-          <Empty kind="host" create={create} filtered={catalog.hosts.length > 0} home />
+          catalog.hosts.length ? (
+            <NoServers group={group} search={search} />
+          ) : (
+            <Empty kind="host" create={create} filtered={false} home />
+          )
         ) : (
-          <div className="cards">
-            {hosts.map((h) => {
-              const flag = redact === "none" && countryFlag(h.name)
-              const name = displayName(h, redact).toUpperCase()
+          <div className="cards" style={{ paddingTop: view.before, paddingBottom: view.after }}>
+            {hosts.slice(view.start, view.end).map((h, i) => {
+              const label = displayName(h, redact)
+              const name = label.toUpperCase()
+              const flag = redact !== "all" && label === h.name && countryFlag(label)
               const verified = h.auth !== "pending" && !!catalog.known[endpoint(h)]
-              const m = verified && poll ? metrics[h.id] : undefined
-              const state = m?.os ? "good" : m?.error ? "bad" : verified && poll ? "pending" : ""
+              const missing = loginMissing(h, catalog.identities)
+              const live = poll || dedicated.has(h.id)
+              const m = verified && !missing && live ? (dedicated.get(h.id) ?? metrics[h.id]) : undefined
+              const state = cardState(verified && !missing && live, m)
+              const reason = m?.error && cardError(m.error, redact)
+              const offline =
+                state === "bad" ? [t("Offline"), reason && t(reason)].filter(Boolean).join(" · ") : undefined
               return (
                 <article
                   key={h.id}
+                  data-index={view.start + i}
                   tabIndex={0}
                   aria-label={name}
                   aria-current={selection.has(h.id)}
                   className={"card server " + (selection.has(h.id) ? "highlight" : "")}
                   onClick={(e) => pick(h.id, e)}
                   onDoubleClick={(e) => {
-                    if (!(e.target as Element).closest("button")) act.open(h)
+                    if (opensCard(e) && !(e.target as Element).closest("button")) act.open(h)
                   }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return
@@ -360,14 +499,15 @@ export function Home(props: HomeProps) {
                       pick(h.id, e)
                     }
                   }}
-                  onContextMenu={(e) => context(h, e)}
+                  onContextMenu={(e) => {
+                    if (chosen.length > 1) context(h, e)
+                    else act.more(h, e)
+                  }}
                 >
                   <div className="cardHead">
                     <i
                       className={"dot " + state}
-                      title={
-                        state && t(state === "good" ? "Live" : state === "bad" ? "Offline" : "Connecting…")
-                      }
+                      title={offline || (state && t(state === "good" ? "Live" : "Connecting…"))}
                     />
                     {flag && <span className="flag">{flag}</span>}
                     <strong title={name}>{name}</strong>
@@ -392,22 +532,25 @@ export function Home(props: HomeProps) {
                     <button
                       className="icon"
                       title={t("Actions")}
+                      aria-label={t("Actions")}
+                      aria-haspopup="menu"
                       onClick={(e) => {
                         e.stopPropagation()
-                        act.more(h)
+                        act.more(h, e)
                       }}
                     >
                       <Ellipsis />
                     </button>
                   </div>
-                  <div className="gauges">
+                  <div className="gauges" title={offline}>
                     <LiveCard
                       host={h}
                       stat={m}
                       verified={verified}
                       act={act}
-                      poll={poll}
-                      redacted={redact !== "none"}
+                      poll={live}
+                      offline={offline}
+                      edit={missing ? edit : undefined}
                     />
                   </div>
                 </article>
@@ -420,11 +563,12 @@ export function Home(props: HomeProps) {
       {overlay}
       {inspector && (
         <Inspector
-          key={JSON.stringify([inspector.id, endpoint(inspector), catalog.known[endpoint(inspector)]])}
           host={inspector}
           act={act}
+          edit={edit}
           catalog={catalog}
-          poll={poll}
+          poll={poll || dedicated.has(inspector.id)}
+          stat={dedicated.get(inspector.id) ?? metrics[inspector.id]}
           close={() => select([])}
         />
       )}

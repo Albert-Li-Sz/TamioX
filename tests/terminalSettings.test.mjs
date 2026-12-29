@@ -10,6 +10,7 @@ import {
   resolveTheme,
   setPalette,
   paletteOverrides,
+  normalizeColor,
 } from "../src/terminalCatalog.ts"
 import {
   defaultBindings,
@@ -17,9 +18,11 @@ import {
   effectiveBindings,
   handleTerminalKey,
   keyTrigger,
+  macKeyboard,
   parseBinding,
   parseBindings,
   reservedStep,
+  reservedStepForPlatform,
   reservedNativeBindings,
   serializeBindings,
   shortcutActions,
@@ -108,18 +111,49 @@ test("theme sides, sparse palette slots and explicit overrides remain independen
   )
 })
 
-test("glass defaults preserve contrast when the theme and window have opposite brightness", () => {
+test("light glass only auto-selects a theme without a manual surface color or theme", () => {
   const colors = { theme: "Dracula" }
   assert.equal(terminalOpacity(colors, false, false), 1)
   assert.equal(terminalOpacity(colors, true, true), 0.3)
-  assert.equal(terminalOpacity(colors, false, true), 0.9)
-  assert.equal(terminalOpacity({ theme: "Apple System Colors Light" }, true, true), 0.9)
+  assert.equal(terminalOpacity(colors, false, true), 0.3)
+  assert.equal(terminalOpacity({ theme: "Apple System Colors Light" }, true, true), 0.3)
   assert.equal(terminalOpacity({ ...colors, "background-opacity": "0" }, false, true), 0)
   assert.equal(terminalOpacity({ ...colors, "background-opacity": "0.5" }, true, false), 0.5)
-  assert.equal(
-    resolveTheme({ foreground: "#221122" }, false, true).background,
-    resolveTheme({}, false, true).background,
+  assert.equal(resolveTheme({ foreground: "#221122" }, false, true).background, terminalDefaults.background)
+  assert.deepEqual(
+    resolveTheme({ background: "#101010" }, false, true),
+    resolveTheme({ background: "#101010" }, false),
   )
+  assert.deepEqual(resolveTheme({}, false, true), resolveTheme({ theme: "Apple System Colors Light" }, false))
+  assert.deepEqual(resolveTheme(colors, false, true), resolveTheme(colors, false))
+})
+
+test("X11 names and binary, octal and hex palette slots resolve offline", () => {
+  assert.equal(normalizeColor(" Green "), "#00ff00")
+  assert.equal(normalizeColor("gray50"), "#7f7f7f")
+  assert.equal(normalizeColor("Light Goldenrod Yellow"), "#fafad2")
+  assert.equal(normalizeColor("constructor"), undefined)
+  assert.equal(normalizeColor("url(font)"), undefined)
+  const theme = resolveTheme(
+    {
+      background: "black",
+      foreground: "Ivory",
+      "cursor-text": "red",
+      "selection-foreground": "DarkSlateGray",
+      "bold-color": "grey100",
+      palette: "0xff = red,0b10=green,0o11=blue,0o99=white,0x100=red,3=blue=red",
+    },
+    false,
+  )
+  assert.equal(theme.background, "#000000")
+  assert.equal(theme.foreground, "#fffff0")
+  assert.equal(theme.cursorText, "#ff0000")
+  assert.equal(theme.selectionForeground, "#2f4f4f")
+  assert.equal(theme.boldColor, "#ffffff")
+  assert.equal(theme.palette[255], "#ff0000")
+  assert.equal(theme.palette[2], "#00ff00")
+  assert.equal(theme.palette[9], "#0000ff")
+  assert.equal(paletteOverrides("0o99=white,0x100=red,3=blue=red,1e2=cyan").size, 0)
 })
 
 test("shortcut parsing normalizes physical keys and preserves delimiters in arguments", () => {
@@ -129,16 +163,19 @@ test("shortcut parsing normalizes physical keys and preserves delimiters in argu
     "ctrl+key_b>arrow_up=scroll_page_lines:-3",
   ]
   const bindings = parseBindings(lines.join("\n"))
-  assert.equal(bindings.size, 2)
+  assert.equal(bindings.size, 3)
+  assert.equal(bindings.get("shift+super+key_a").action, "ignore")
   assert.equal(bindings.get("shift+super+a").argument, "x=y:z")
-  assert.equal(bindings.get("ctrl+b>arrow_up").argument, "-3")
+  assert.equal(bindings.get("ctrl+key_b>arrow_up").argument, "-3")
   assert.deepEqual(parseBindings(serializeBindings(bindings.values())), bindings)
   assert.equal(parseBindings("cmd+k=unknown\nsuper+x=scroll_to_row:-1\nctrl+b=constructor").size, 0)
   assert.equal(defaultBindings(true).get("alt+super+s").action, "toggle_snippets")
   assert.equal(defaultBindings(false).get("ctrl+alt+s").action, "toggle_snippets")
   assert.equal(defaultBindings(false).has("ctrl+c"), false)
   assert.equal(effectiveBindings("ctrl+shift+c=unbind").get("ctrl+shift+c").action, "unbind")
-  assert.equal(keyTrigger({ key: "z", code: "KeyY", altKey: true, ctrlKey: true }), "ctrl+alt+y")
+  const swapped = { key: "z", code: "KeyY", altKey: true, ctrlKey: true }
+  assert.equal(keyTrigger(swapped), "ctrl+alt+z")
+  assert.equal(keyTrigger(swapped, true), "ctrl+alt+key_y")
   assert.equal(keyTrigger({ key: "Process", code: "KeyA", isComposing: true }), "")
 })
 
@@ -166,9 +203,10 @@ test("keybind prefixes round-trip in order without changing the physical identit
     "unconsumed:cmd++=increase_font_size:1",
   ].join("\r\n")
   const bindings = parseBindings(raw)
-  assert.equal(bindings.size, 3)
-  assert.deepEqual(bindings.get("ctrl+c"), {
-    trigger: "ctrl+c",
+  assert.equal(bindings.size, 4)
+  assert.equal(bindings.get("ctrl+c").action, "ignore")
+  assert.deepEqual(bindings.get("ctrl+key_c"), {
+    trigger: "ctrl+key_c",
     action: "copy_to_clipboard",
     argument: "",
     prefixes: ["unconsumed", "performable"],
@@ -176,8 +214,9 @@ test("keybind prefixes round-trip in order without changing the physical identit
   assert.equal(
     serializeBindings(bindings.values()),
     [
-      "unconsumed:performable:ctrl+c=copy_to_clipboard",
-      "performable:alt+k>numpad3=text:x:y=z ",
+      "ctrl+c=ignore",
+      "unconsumed:performable:ctrl+key_c=copy_to_clipboard",
+      "performable:alt+key_k>numpad3=text:x:y=z ",
       "unconsumed:shift+super+equal=increase_font_size:1",
     ].join("\n"),
   )
@@ -213,7 +252,7 @@ test("recording a shortcut leaves unrelated raw lines and prefix order intact", 
       next,
       new Map([
         ["ctrl+b", undefined],
-        ["ctrl+c", undefined],
+        ["ctrl+key_c", undefined],
       ]),
     ),
     "",
@@ -238,15 +277,13 @@ test("desktop defaults keep the original editing keys and preserve Shift navigat
 })
 
 test("global application and native menu shortcuts stay available in an active terminal", () => {
-  for (const trigger of [
-    "super+1",
-    "shift+super+t",
-    "ctrl+shift+w",
-    "ctrl+super+s",
-    "ctrl+shift+comma",
-    "ctrl+alt+shift+t",
-  ]) {
+  for (const trigger of ["super+1", "shift+super+t", "super+key_w", "ctrl+super+s", "super+digit_1"]) {
     assert.equal(reservedStep(trigger), true, trigger)
+  }
+  for (const trigger of ["ctrl+shift+w", "ctrl+shift+comma", "ctrl+shift+digit_2", "ctrl+alt+shift+t"]) {
+    assert.equal(reservedStepForPlatform(trigger, true), false, trigger)
+    assert.equal(reservedStepForPlatform(trigger, false), true, trigger)
+    assert.equal(reservedStep(trigger), !macKeyboard, trigger)
   }
   for (const platform of [true, false]) {
     for (const trigger of defaultBindings(platform).keys()) {
@@ -316,18 +353,18 @@ test("conditional bindings leave unusable shortcuts to the shell and pass-throug
       "unconsumed:ctrl+l=text:once",
       "unconsumed:performable:ctrl+b=copy_to_clipboard",
       "performable:ctrl+k=text:sample",
-      "unconsumed:ctrl+shift+w=text:never",
+      "unconsumed:ctrl+super+s=text:never",
       "ctrl+q=copy_to_clipboard",
     ].join("\n"),
   }
-  function dispatch(code, through, shiftKey = false) {
-    const event = key("Key" + code, { ctrlKey: true, shiftKey })
+  function dispatch(code, through, metaKey = false) {
+    const event = key("Key" + code, { ctrlKey: true, metaKey })
     assert.equal(handleTerminalKey(term, event, prefs, hooks), through, code)
-    assert.equal(!!event.prevented, !through && !shiftKey, code)
-    assert.equal(!!event.stopped, !through && !shiftKey, code)
+    assert.equal(!!event.prevented, !through && !metaKey, code)
+    assert.equal(!!event.stopped, !through && !metaKey, code)
   }
   for (const code of ["C", "V", "U", "T", "B", "J"]) dispatch(code, true)
-  dispatch("W", false, true)
+  dispatch("S", false, true)
   term.options.disableStdin = true
   dispatch("K", true)
   assert.deepEqual(calls, [])
@@ -350,7 +387,7 @@ test("prefixed sequences pass through each key unless a consuming sequence share
       "performable:ctrl+b>f7=copy_to_clipboard",
       "unconsumed:ctrl+h>f8=text:second",
       "ctrl+h>f7=text:third",
-      "unconsumed:ctrl+e>ctrl+shift+w=text:never",
+      "unconsumed:ctrl+e>ctrl+super+s=text:never",
     ].join("\n"),
   }
   const press = (code) => handleTerminalKey(term, key(code, { ctrlKey: code.startsWith("Key") }), prefs, {})
@@ -363,7 +400,7 @@ test("prefixed sequences pass through each key unless a consuming sequence share
   assert.equal(press("KeyH"), false)
   assert.equal(press("F7"), false)
   assert.equal(press("KeyE"), true)
-  assert.deepEqual(sent, ["first", "second", "third"])
+  assert.deepEqual(sent, ["first", "\x08", "second", "third"])
 })
 
 test("local shortcut dispatch preserves shell and window keys and scopes sequences per session", () => {
@@ -379,7 +416,7 @@ test("local shortcut dispatch preserves shell and window keys and scopes sequenc
     assert.equal(dispatch(e), true)
     assert.equal(e.prevented, undefined)
   }
-  const windowKey = key("KeyW", { ctrlKey: true, shiftKey: true })
+  const windowKey = key("KeyW", { metaKey: true })
   assert.equal(dispatch(windowKey), false)
   assert.equal(windowKey.stopped, undefined)
   const prefix = key("KeyK", { ctrlKey: true })
@@ -394,10 +431,10 @@ test("local shortcut dispatch preserves shell and window keys and scopes sequenc
     assert.equal(dispatch(key("Key" + c, { ctrlKey: true })), false)
     assert.equal(dispatch(key("Key" + c, { type: "keyup", ctrlKey: true })), true)
   }
-  assert.deepEqual(events, [-4, "abc", "\x1b[1;5C", "set_font_size:19"])
+  assert.deepEqual(events, [-4, "\x0b", "abc", "\x1b[1;5C", "set_font_size:19"])
 })
 
-test("prompt jumps use bounded OSC markers and ignore the alternate screen", () => {
+test("prompt jumps retain one OSC marker per scrollback line and ignore the alternate screen", () => {
   const callbacks = new Map()
   const active = { type: "normal", baseY: 0, cursorY: 4, viewportY: 9 }
   const seen = []
@@ -442,7 +479,10 @@ test("prompt jumps use bounded OSC markers and ignore the alternate screen", () 
     active.cursorY = i
     callbacks.get(133)("A")
   }
-  assert.equal(markers, 1024)
+  assert.equal(markers, 1200)
+  active.viewportY = 1199
+  handleTerminalKey(term, key("F5"), { keybind: "f5=jump_to_prompt:-1199" }, {})
+  assert.equal(seen.at(-1), 0)
   guard.dispose()
   assert.equal(markers, 0)
   assert.equal(callbacks.size, 0)

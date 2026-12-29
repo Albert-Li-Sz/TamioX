@@ -100,7 +100,7 @@ pub struct Forward {
 }
 
 impl Forward {
-    pub(crate) fn target_address(&self) -> Option<&str> {
+    pub(crate) fn stored_address(&self) -> Option<&str> {
         // Older backups may contain bracketed IPv6. The native SSH and TCP
         // APIs accept the address without brackets.
         let target = self
@@ -109,15 +109,51 @@ impl Forward {
             .and_then(|s| s.strip_suffix(']'))
             .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
             .unwrap_or(&self.destination);
-        (self.port != 0 && valid_address(target)).then_some(target)
+        valid_address(target).then_some(target)
+    }
+
+    pub(crate) fn target_address(&self) -> Option<&str> {
+        self.stored_address().filter(|_| self.port != 0)
+    }
+
+    // Tamio used zero for an unfinished target. Keep that representation in
+    // backups and sync files, but never turn a normal save into a draft.
+    pub(crate) fn into_saved_edit(self) -> Edit {
+        if self.port == 0 {
+            Edit::ForwardDraft(self)
+        } else {
+            Edit::Forward(self)
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Catalog {
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
     // Responses from concurrent commands may cross in transit. Only assign
     // a sequence while holding the store lock, never accept one from a file.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    #[serde(
+        rename = "pinOrder",
+        skip_deserializing,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pin_order: Vec<String>,
+    // Only an issued catalog carries these hints. Restored and synced records
+    // must use the credentials and permissions on the receiving device.
+    #[serde(
+        rename = "automaticIdentities",
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub automatic_identities: Option<Vec<String>>,
+    #[serde(
+        rename = "keyAlgorithms",
+        skip_deserializing,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub key_algorithms: BTreeMap<String, String>,
     pub hosts: Vec<Host>,
     pub identities: Vec<Identity>,
     pub snippets: Vec<Snippet>,
@@ -126,12 +162,54 @@ pub struct Catalog {
     #[serde(default)]
     pub activity: Vec<crate::agent::Step>,
 }
-impl Catalog {
-    fn issued(mut self) -> Self {
+impl Vault {
+    // Only the local pin grants background monitoring. A saved order
+    // cannot restore a removed or revoked pin.
+    fn pin_order(&self) -> Vec<String> {
+        let mut remaining: std::collections::HashSet<&str> = self
+            .catalog
+            .hosts
+            .iter()
+            .filter(|h| h.pinned)
+            .map(|h| h.id.as_str())
+            .collect();
+        let mut order = Vec::with_capacity(remaining.len());
+        if let Some(previous) = self.local.get("pinOrder").and_then(|v| v.as_array()) {
+            for id in previous.iter().filter_map(|v| v.as_str()) {
+                if remaining.remove(id) {
+                    order.push(id.to_owned());
+                }
+            }
+        }
+        for host in &self.catalog.hosts {
+            if remaining.remove(host.id.as_str()) {
+                order.push(host.id.clone());
+            }
+        }
+        order
+    }
+
+    fn issued(mut self, temporary: bool) -> Catalog {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.generation = Some(NEXT.fetch_add(1, Ordering::Relaxed));
-        self
+        self.catalog.generation = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+        self.catalog.temporary = temporary;
+        self.catalog.pin_order = self.pin_order();
+        self.catalog.automatic_identities = Some(
+            self.automatic_identities()
+                .iter()
+                .map(|i| i.id.clone())
+                .collect(),
+        );
+        self.catalog.key_algorithms = self
+            .catalog
+            .identities
+            .iter()
+            .filter_map(|i| {
+                crate::keys::identity_algorithm(&self, i).map(|algorithm| (i.id.clone(), algorithm))
+            })
+            .collect();
+        self.catalog
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -141,14 +219,23 @@ pub struct Credential {
 }
 impl Credential {
     pub fn import_key(&mut self, home: &Path) -> Result<()> {
-        use std::io::Read;
+        if crate::keys::resolve_draft(self)? {
+            return Ok(());
+        }
         let input = self.value.trim();
+        crate::keys::reject_public_input(input)?;
         if input.is_empty() || input.starts_with("-----BEGIN ") {
             return Ok(());
         }
-        let path = match Path::new(input).strip_prefix("~") {
+        let path = Path::new(input).to_owned();
+        self.read_key_file(&path, home)
+    }
+
+    pub(crate) fn read_key_file(&mut self, input: &Path, home: &Path) -> Result<()> {
+        use std::io::Read;
+        let path = match input.strip_prefix("~") {
             Ok(relative) => home.join(relative),
-            Err(_) => Path::new(input).to_owned(),
+            Err(_) => input.to_owned(),
         };
         ensure!(
             path.is_absolute() && path.is_file(),
@@ -158,6 +245,7 @@ impl Credential {
         std::fs::File::open(path)?
             .take(1024 * 1024 + 1)
             .read_to_string(&mut contents)?;
+        crate::keys::reject_public_input(contents.trim())?;
         ensure!(
             contents.len() <= 1024 * 1024
                 && contents.starts_with("-----BEGIN ")
@@ -170,6 +258,14 @@ impl Credential {
         }
         Ok(())
     }
+
+    pub(crate) fn use_saved_key(&mut self, saved: Option<&Credential>) -> Result<()> {
+        if self.value.is_empty() {
+            let existing = saved.context("Choose a saved SSH key")?;
+            self.value.clone_from(&existing.value);
+        }
+        Ok(())
+    }
 }
 impl Drop for Credential {
     fn drop(&mut self) {
@@ -179,7 +275,8 @@ impl Drop for Credential {
     }
 }
 
-// Only the catalog crosses IPC. A blank credential on edit retains the old one.
+// Only the catalog crosses IPC. Omitting a credential retains the old one.
+// An explicitly empty private key in the editor updates only its passphrase.
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Vault {
     pub catalog: Catalog,
@@ -212,8 +309,14 @@ pub enum Edit {
     Identity(Identity),
     Snippet(Snippet),
     Forward(Forward),
+    ForwardDraft(Forward),
     Delete(String),
     DeleteHosts(Vec<String>),
+    RemoveIdentity {
+        id: String,
+        name: String,
+        hosts: Vec<RemovalHost>,
+    },
     RemoveServers {
         hosts: Vec<RemovalHost>,
         forwards: Vec<Forward>,
@@ -268,7 +371,7 @@ fn valid_address(value: &str) -> bool {
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn valid_fingerprint(key: &str) -> bool {
+pub(crate) fn valid_fingerprint(key: &str) -> bool {
     key.strip_prefix("SHA256:").is_some_and(|fp| {
         fp.len() == 43
             && STANDARD_NO_PAD
@@ -349,7 +452,7 @@ impl Vault {
             .context("Server not found")
     }
 
-    fn clear_record_data(&mut self, id: &str) {
+    pub(crate) fn clear_record_data(&mut self, id: &str) {
         self.credentials.remove(id);
         for kind in ["proxy", "socket", "auto", "openssh"] {
             self.local.remove(&format!("{kind}:{id}"));
@@ -394,11 +497,12 @@ impl Vault {
         }
         ensure!(rules.is_empty(), CHANGED);
 
-        // A forward requires an existing server for sync and restore. Remove
-        // only the confirmed rules and leave all shared credentials intact.
-        self.catalog
-            .forwards
-            .retain(|f| !selected.contains_key(&f.host));
+        // A later restore of the deleted host ID must not reactivate a tunnel.
+        for rule in &mut self.catalog.forwards {
+            if selected.contains_key(&rule.host) {
+                rule.host.clear();
+            }
+        }
         self.catalog.hosts.retain(|h| !selected.contains_key(&h.id));
         for id in selected.into_keys() {
             self.clear_record_data(id);
@@ -466,33 +570,70 @@ impl Vault {
     // importer, sync service and MCP tools all use edit(), even for updates.
     pub(crate) fn edit_manual(
         &mut self,
-        mut edit: Edit,
+        edit: Edit,
         secret: Option<Credential>,
         trust_proxy: bool,
     ) -> Result<()> {
-        if let Edit::Host(host) = &mut edit {
-            // A session may have refreshed the banner while this editor was open.
-            if let Ok(saved) = self.host(&host.id) {
-                if host.endpoint() == saved.endpoint() {
-                    host.last_used = saved.last_used;
-                    host.banner.clone_from(&saved.banner);
-                } else {
-                    host.last_used = 0;
-                    host.banner.clear();
-                }
+        // Check credentials and permissions without contacting the server.
+        // Removing a pin must still work after a login becomes invalid.
+        if let Edit::Pin { id, pinned: true } = &edit {
+            self.login(id)?;
+        }
+        match edit {
+            Edit::Host(host) => {
+                let save = self.prepare_host_edit(host, secret, trust_proxy)?;
+                save(self)
+            }
+            Edit::Identity(identity) => {
+                let save = self.prepare_identity_edit(identity, secret, trust_proxy)?;
+                save(self)
+            }
+            _ => self.apply(edit, secret, trust_proxy),
+        }
+    }
+
+    fn prepare_host_edit(
+        &self,
+        mut host: Host,
+        mut secret: Option<Credential>,
+        approved: bool,
+    ) -> Result<impl FnOnce(&mut Vault) -> Result<()> + 'static> {
+        let original = self.host(&host.id).ok().cloned();
+        let previous = self.credentials.get(&host.id).cloned();
+        if host.auth == Auth::Key {
+            if let Some(key) = &mut secret {
+                key.use_saved_key(
+                    previous
+                        .as_ref()
+                        .filter(|_| original.as_ref().is_some_and(|h| h.auth == Auth::Key)),
+                )?;
+                crate::keys::identity_public_key(key, "")?;
             }
         }
-        if let Edit::Identity(identity) = edit {
-            let save = self.prepare_identity_edit(identity, secret, trust_proxy)?;
-            return save(self);
-        }
-        self.apply(edit, secret, trust_proxy)
+        Ok(move |vault: &mut Vault| {
+            let saved = vault.host(&host.id).ok();
+            ensure!(
+                match (original.as_ref(), saved) {
+                    (Some(old), Some(current)) => crate::ssh::same_connection(old, current),
+                    (None, None) => true,
+                    _ => false,
+                } && vault.credentials.get(&host.id) == previous.as_ref(),
+                "Server changed."
+            );
+            // Last connection information follows the record, even when its
+            // address changes. A verified connection replaces it in Edit::Touch.
+            if let Some(saved) = saved {
+                host.last_used = saved.last_used;
+                host.banner.clone_from(&saved.banner);
+            }
+            vault.apply(Edit::Host(host), secret, approved)
+        })
     }
 
     fn prepare_identity_edit(
         &self,
         mut identity: Identity,
-        secret: Option<Credential>,
+        mut secret: Option<Credential>,
         approved: bool,
     ) -> Result<impl FnOnce(&mut Vault) -> Result<()> + 'static> {
         let original = self
@@ -504,11 +645,20 @@ impl Vault {
         if original.is_none() {
             self.check_new_id(&identity.id)?;
         }
+        let original_secret = self.credentials.get(&identity.id).cloned();
+        if identity.auth == Auth::Key {
+            if let Some(key) = &mut secret {
+                key.use_saved_key(
+                    original_secret
+                        .as_ref()
+                        .filter(|_| original.as_ref().is_some_and(|i| i.auth == Auth::Key)),
+                )?;
+            }
+        }
         ensure!(
             !identity.automatic || approved || self.keeps_automatic(&identity, secret.as_ref()),
             "Approve automatic authentication first."
         );
-        let original_secret = self.credentials.get(&identity.id).cloned();
         if identity.auth == Auth::Key {
             if let Some(key) = secret.as_ref().filter(|s| !s.value.is_empty()) {
                 identity.public_key = crate::keys::identity_public_key(key, &identity.public_key)?;
@@ -597,6 +747,15 @@ impl Vault {
     }
 
     fn apply(&mut self, edit: Edit, secret: Option<Credential>, approved: bool) -> Result<()> {
+        let forward_draft = matches!(&edit, Edit::ForwardDraft(_));
+        let update_key_hints = matches!(
+            &edit,
+            Edit::Trust { .. }
+                | Edit::Touch { .. }
+                | Edit::Forget(_)
+                | Edit::ForgetKey { .. }
+                | Edit::ForgetAll(_)
+        );
         match edit {
             Edit::Host(mut h) => {
                 let id = h.id.clone();
@@ -681,8 +840,7 @@ impl Vault {
                 let id = i.id.clone();
                 check_id(&id)?;
                 ensure!(
-                    !i.name.trim().is_empty()
-                        && !i.username.chars().any(char::is_control)
+                    !i.username.chars().any(char::is_control)
                         && matches!(i.auth, Auth::Key | Auth::Password | Auth::Agent),
                     "Check identity details"
                 );
@@ -748,21 +906,24 @@ impl Vault {
                 if !self.catalog.snippets.iter().any(|v| v.id == id) {
                     self.check_new_id(&id)?;
                 }
-                ensure!(
-                    !s.code.trim().is_empty() && !s.name.trim().is_empty(),
-                    "Enter a name and command"
-                );
+                ensure!(!s.name.trim().is_empty(), "Enter a snippet name.");
                 upsert(&mut self.catalog.snippets, s, |item| item.id == id);
             }
-            Edit::Forward(mut f) => {
-                self.host(&f.host)?;
+            Edit::Forward(mut f) | Edit::ForwardDraft(mut f) => {
+                if !f.host.is_empty() {
+                    self.host(&f.host)?;
+                }
                 let id = f.id.clone();
                 check_id(&id)?;
                 if !self.catalog.forwards.iter().any(|v| v.id == id) {
                     self.check_new_id(&id)?;
                 }
-                f.destination = f
-                    .target_address()
+                let address = if forward_draft {
+                    f.stored_address().filter(|_| f.port == 0)
+                } else {
+                    f.target_address()
+                };
+                f.destination = address
                     .context("Check forwarding ports and destination")?
                     .into();
                 upsert(&mut self.catalog.forwards, f, |item| item.id == id);
@@ -775,8 +936,6 @@ impl Vault {
                 let secret = self.copied_secret(&copy.id, &host.auth)?;
                 host.id = copy.new_id;
                 host.name = copy.name;
-                host.last_used = 0;
-                host.banner.clear();
                 host.pinned = false;
                 self.edit(Edit::Host(host), secret)?;
             }
@@ -819,9 +978,25 @@ impl Vault {
                     .clone();
                 forward.id = copy.new_id;
                 forward.name = copy.name;
-                self.edit(Edit::Forward(forward), None)?;
+                self.edit(forward.into_saved_edit(), None)?;
             }
-            Edit::Pin { id, pinned } => self.host_mut(&id)?.pinned = pinned,
+            Edit::Pin { id, pinned } => {
+                if self.host(&id)?.pinned != pinned {
+                    let mut order = self.pin_order();
+                    if pinned {
+                        order.push(id.clone());
+                    } else {
+                        order.retain(|key| key != &id);
+                    }
+                    self.host_mut(&id)?.pinned = pinned;
+                    if order.is_empty() {
+                        self.local.remove("pinOrder");
+                    } else {
+                        self.local
+                            .insert("pinOrder".into(), serde_json::json!(order));
+                    }
+                }
+            }
             Edit::Touch {
                 id,
                 endpoint,
@@ -841,6 +1016,37 @@ impl Vault {
                         .collect();
                 }
             }
+            Edit::RemoveIdentity { id, name, hosts } => {
+                const CHANGED: &str = "Servers or identities changed. Review them again.";
+                ensure!(
+                    self.catalog
+                        .identities
+                        .iter()
+                        .any(|i| i.id == id && i.name == name),
+                    CHANGED
+                );
+                let mut expected: BTreeMap<_, _> = hosts.iter().map(|h| (&h.id, h)).collect();
+                ensure!(expected.len() == hosts.len(), CHANGED);
+                let affected = |h: &&Host| h.auth == Auth::Identity && h.identity == id;
+                for host in self.catalog.hosts.iter().filter(affected) {
+                    let prior = expected.remove(&host.id).context(CHANGED)?;
+                    ensure!(
+                        host.name == prior.name
+                            && host.username == prior.username
+                            && host.endpoint() == prior.endpoint,
+                        CHANGED
+                    );
+                }
+                ensure!(expected.is_empty(), CHANGED);
+                for host in &mut self.catalog.hosts {
+                    if host.auth == Auth::Identity && host.identity == id {
+                        host.identity.clear();
+                        host.auth = Auth::Pending;
+                        host.pinned = false;
+                    }
+                }
+                self.edit(Edit::Delete(id), None)?;
+            }
             Edit::DeleteHosts(ids) => {
                 // Store::update commits this batch only if every host can be removed.
                 for id in ids {
@@ -857,10 +1063,11 @@ impl Vault {
                         .any(|h| h.identity == id && h.auth == Auth::Identity),
                     "This identity is still in use"
                 );
-                ensure!(
-                    !c.forwards.iter().any(|f| f.host == id),
-                    "Remove this server’s port forwards first"
-                );
+                for rule in &mut c.forwards {
+                    if rule.host == id {
+                        rule.host.clear();
+                    }
+                }
                 c.hosts.retain(|v| v.id != id);
                 let removed_auto = c.identities.iter().any(|v| v.id == id && v.automatic);
                 for h in &mut c.hosts {
@@ -916,6 +1123,9 @@ impl Vault {
                 self.catalog.known.clear();
             }
         }
+        if update_key_hints {
+            crate::ssh::persist_host_key_hints(self);
+        }
         Ok(())
     }
 }
@@ -923,6 +1133,7 @@ impl Vault {
 pub struct Store {
     db: Mutex<Connection>,
     key: Zeroizing<Vec<u8>>,
+    temporary: bool,
 }
 
 // A preview holds only encrypted snapshots. The original blob is the
@@ -933,12 +1144,114 @@ pub(crate) struct PreparedUpdate {
 }
 
 impl Store {
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.temporary
+    }
+
+    pub(crate) fn temporary() -> Result<Self> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE vault (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL)",
+        )?;
+        Ok(Self {
+            db: Mutex::new(db),
+            key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
+            temporary: true,
+        })
+    }
+
+    // A recovery never renames or replaces the old database, its SQLite
+    // sidecars, or its keyring entry. Only publish the new selection once
+    // the new encrypted file can be opened again with the saved key.
+    fn selection_file(dir: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        match std::fs::File::open(dir.join("active-vault")) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(1025).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() <= 1024, "Invalid vault selection");
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn selected(dir: &Path) -> Result<Option<uuid::Uuid>> {
+        Self::selection_file(dir)?
+            .map(|bytes| {
+                let name = std::str::from_utf8(&bytes).context("Invalid vault selection")?;
+                uuid::Uuid::parse_str(name.trim()).context("Invalid vault selection")
+            })
+            .transpose()
+    }
+
     pub fn open(dir: &Path, service: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let mut db = Connection::open(dir.join("vault.sqlite3"))?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS vault (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL)")?;
+        if let Some(id) = Self::selected(dir)? {
+            let selected = dir.join(format!("vault-{id}"));
+            ensure!(
+                selected.join("vault.sqlite3").is_file(),
+                "Recovered vault is missing."
+            );
+            return Self::open_file(&selected, &format!("{service}.vault-{id}"), false);
+        }
+        Self::open_file(dir, service, true)
+    }
+
+    pub(crate) fn recover(dir: &Path, service: &str, vault: Vault) -> Result<Self> {
+        Self::recover_with(dir, vault, |path, id, create| {
+            Self::open_file(path, &format!("{service}.vault-{id}"), create)
+        })
+    }
+
+    fn recover_with(
+        dir: &Path,
+        vault: Vault,
+        open: impl Fn(&Path, uuid::Uuid, bool) -> Result<Self>,
+    ) -> Result<Self> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir)?;
+        let previous = Self::selection_file(dir)?;
+        let id = uuid::Uuid::new_v4();
+        let path = dir.join(format!("vault-{id}"));
+        std::fs::create_dir(&path)?;
+        let db = open(&path, id, true)?;
+        db.update(move |dest| {
+            *dest = vault;
+            Ok(())
+        })?;
+        drop(db);
+        let verified = open(&path, id, false)?;
+        if let Some(bytes) = &previous {
+            // Keep the previous pointer even if it was itself unreadable.
+            std::fs::write(path.join("previous-vault"), bytes)?;
+        }
+        let mut selection = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(selection, "{id}")?;
+        selection.as_file().sync_all()?;
+        ensure!(
+            Self::selection_file(dir)? == previous,
+            "Vault selection changed. Retry opening TamioX."
+        );
+        selection
+            .persist(dir.join("active-vault"))
+            .map_err(|e| e.error)?;
+        Ok(verified)
+    }
+
+    fn open_file(dir: &Path, service: &str, create: bool) -> Result<Self> {
+        let path = dir.join("vault.sqlite3");
+        let initialize = create && (!path.try_exists()? || path.metadata()?.len() == 0);
+        let mut db = Connection::open(path)?;
+        // A nonempty SQLite file without the expected table may be damaged.
+        // Do not silently present it as an empty database.
+        if initialize {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS vault (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL)")?;
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM vault)", [], |r| r.get(0))?;
+        ensure!(exists || create, "Recovered vault is missing.");
         let entry = keyring::Entry::new(service, "vault-v1")?;
         let key = match entry.get_secret() {
             Ok(key) => Zeroizing::new(key),
@@ -953,10 +1266,15 @@ impl Store {
         };
         ensure!(key.len() == 32, "Invalid vault key");
         tx.commit()?;
-        Ok(Self {
+        let store = Self {
             db: Mutex::new(db),
             key,
-        })
+            temporary: false,
+        };
+        // Do not cache a handle that cannot decrypt its contents. Recovery
+        // and retry must still be able to choose another database.
+        store.snapshot()?;
+        Ok(store)
     }
     fn encrypted(db: &Connection) -> Result<Option<Vec<u8>>> {
         Ok(db
@@ -1026,14 +1344,14 @@ impl Store {
         // If the other side changed in the meantime, roll back this write.
         finish()?;
         tx.commit()?;
-        Ok(vault.catalog.issued())
+        Ok(vault.issued(self.temporary))
     }
     pub fn catalog(&self) -> Result<Catalog> {
         let db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-        Ok(self.read(&db)?.catalog.issued())
+        Ok(self.read(&db)?.issued(self.temporary))
     }
     pub fn snapshot(&self) -> Result<Vault> {
         let db = self
@@ -1062,18 +1380,22 @@ impl Store {
         secret: Option<Credential>,
         trust_proxy: bool,
     ) -> Result<Catalog> {
-        if let Edit::Identity(
-            identity @ Identity {
-                auth: Auth::Key, ..
-            },
-        ) = edit
-        {
-            let save = self
-                .snapshot()?
-                .prepare_identity_edit(identity, secret, trust_proxy)?;
-            self.update(save)
-        } else {
-            self.update(|vault| vault.edit_manual(edit, secret, trust_proxy))
+        // Unlock encrypted keys before taking a write lock. Both editors check
+        // that the login and saved secret still match the prepared snapshot.
+        match edit {
+            Edit::Identity(identity) if identity.auth == Auth::Key => {
+                let save = self
+                    .snapshot()?
+                    .prepare_identity_edit(identity, secret, trust_proxy)?;
+                self.update(save)
+            }
+            Edit::Host(host) if host.auth == Auth::Key && secret.is_some() => {
+                let save = self
+                    .snapshot()?
+                    .prepare_host_edit(host, secret, trust_proxy)?;
+                self.update(save)
+            }
+            _ => self.update(|vault| vault.edit_manual(edit, secret, trust_proxy)),
         }
     }
 
@@ -1088,7 +1410,7 @@ impl Store {
         let bytes = encode(&self.key, &vault)?;
         tx.execute("INSERT OR REPLACE INTO vault VALUES(1,?1)", [bytes])?;
         tx.commit()?;
-        Ok(vault.catalog.issued())
+        Ok(vault.issued(self.temporary))
     }
 }
 pub fn encode(key: &[u8], vault: &Vault) -> Result<Vec<u8>> {
@@ -1123,8 +1445,75 @@ mod tests {
             Ok(Store {
                 db: Mutex::new(db),
                 key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
+                temporary: false,
             })
         }
+    }
+
+    #[test]
+    fn temporary_vault_is_isolated_and_marks_every_catalog() -> Result<()> {
+        let db = Store::temporary()?;
+        assert!(db.is_temporary() && db.catalog()?.temporary);
+        assert!(
+            db.update(|vault| vault.edit(Edit::Host(host("scratch")), None))?
+                .temporary
+        );
+        let (_, update) = db.prepare(|_| Ok(()))?;
+        assert!(db.commit(update)?.temporary);
+        assert!(!db.snapshot()?.catalog.temporary);
+        assert!(Store::temporary()?.catalog()?.hosts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_switches_only_after_reopening_and_preserves_original_files() -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        for name in ["vault.sqlite3", "vault.sqlite3-wal", "vault.sqlite3-shm"] {
+            fs::write(dir.path().join(name), b"damaged")?;
+        }
+        fs::write(dir.path().join("active-vault"), b"damaged selection")?;
+        assert!(Store::selected(dir.path()).is_err());
+        let key = Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec());
+        let open = |path: &Path, _: Uuid, create: bool| -> Result<Store> {
+            let db = Connection::open(path.join("vault.sqlite3"))?;
+            if create {
+                db.execute_batch(
+                    "CREATE TABLE vault (id INTEGER PRIMARY KEY, data BLOB NOT NULL)",
+                )?;
+            }
+            let store = Store {
+                db: Mutex::new(db),
+                key: key.clone(),
+                temporary: false,
+            };
+            store.snapshot()?;
+            Ok(store)
+        };
+        let mut source = Vault::default();
+        source.edit(Edit::Host(host("recovered")), None)?;
+        let recovered = Store::recover_with(dir.path(), source.clone(), open)?;
+        assert_eq!(recovered.catalog()?.hosts[0].name, "recovered");
+        let selected = Store::selected(dir.path())?.context("Selection missing")?;
+        let folder = dir.path().join(format!("vault-{selected}"));
+        assert_eq!(
+            fs::read(folder.join("previous-vault"))?,
+            b"damaged selection"
+        );
+        assert_eq!(
+            open(&folder, selected, false)?.catalog()?.hosts[0].name,
+            "recovered"
+        );
+        let failed = Store::recover_with(dir.path(), source, |path, id, create| {
+            ensure!(create, "test keyring unavailable on reopen");
+            open(path, id, create)
+        });
+        assert!(failed.is_err());
+        assert_eq!(Store::selected(dir.path())?, Some(selected));
+        for name in ["vault.sqlite3", "vault.sqlite3-wal", "vault.sqlite3-shm"] {
+            assert_eq!(fs::read(dir.path().join(name))?, b"damaged");
+        }
+        Ok(())
     }
 
     fn host(name: &str) -> Host {
@@ -1153,6 +1542,52 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn missing_logins_cannot_be_pinned_but_can_always_be_unpinned() -> Result<()> {
+        for auth in [
+            Auth::Pending,
+            Auth::Identity,
+            Auth::Auto,
+            Auth::Password,
+            Auth::Key,
+        ] {
+            let mut v = Vault::default();
+            let mut server = host("Incomplete");
+            server.auth = auth;
+            v.catalog.hosts.push(server.clone());
+            let edit = |pinned| Edit::Pin {
+                id: server.id.clone(),
+                pinned,
+            };
+            assert!(v.edit_manual(edit(true), None, false).is_err());
+            assert!(!v.host(&server.id)?.pinned);
+            v.host_mut(&server.id)?.pinned = true;
+            v.edit_manual(edit(false), None, false)?;
+            assert!(!v.host(&server.id)?.pinned);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pins_restore_in_addition_order_without_reviving_revoked_hosts() -> Result<()> {
+        let mut v = Vault::default();
+        let (a, b) = (host("A"), host("B"));
+        v.catalog.hosts = vec![a.clone(), b.clone()];
+        pin(&mut v, &b)?;
+        pin(&mut v, &a)?;
+        let mut reopened: Vault = serde_json::from_slice(&serde_json::to_vec(&v)?)?;
+        let order = reopened.clone().issued(false).pin_order;
+        assert_eq!(order, [b.id.clone(), a.id.clone()]);
+        assert!(serde_json::to_value(&reopened.catalog)?
+            .get("pinOrder")
+            .is_none());
+        reopened.host_mut(&b.id)?.pinned = false;
+        assert_eq!(reopened.pin_order(), std::slice::from_ref(&a.id));
+        pin(&mut reopened, &b)?;
+        assert_eq!(reopened.pin_order(), [a.id, b.id]);
+        Ok(())
     }
 
     #[test]
@@ -1328,7 +1763,9 @@ mod tests {
             assert!(v.edit(serde_json::from_value(request)?, None).is_err());
             let duplicate = v.host(&copy)?;
             assert_eq!(duplicate.name, "B");
-            assert!(!duplicate.pinned && duplicate.last_used == 0 && duplicate.banner.is_empty());
+            assert!(!duplicate.pinned);
+            assert_eq!(duplicate.last_used, server.last_used);
+            assert_eq!(duplicate.banner, server.banner);
             assert_eq!(duplicate.identity, server.identity);
             assert_eq!(v.catalog.identities.len(), usize::from(shared));
             assert_eq!(v.credentials.contains_key(&copy), !shared);
@@ -1338,6 +1775,29 @@ mod tests {
             v.edit(Edit::Delete(copy), None)?;
             assert_eq!(v.credentials.len(), usize::from(shared));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_server_retains_history_but_not_trust_or_a_pin() -> Result<()> {
+        let mut v = Vault::default();
+        let mut server = host("Moved");
+        server.last_used = 123;
+        server.banner = "SSH-2.0-Example".into();
+        v.edit(Edit::Host(server.clone()), None)?;
+        pin(&mut v, &server)?;
+        v.catalog
+            .known
+            .insert(server.endpoint(), crate::keys::fingerprint(b"old server"));
+        server.address = "other.example".into();
+        server.port += 1;
+        server.banner.clear();
+        server.last_used = 0;
+        v.edit_manual(Edit::Host(server.clone()), None, false)?;
+        let saved = v.host(&server.id)?;
+        assert!(!saved.pinned && v.login(&server.id)?.pin.is_none());
+        assert_eq!(saved.banner, "SSH-2.0-Example");
+        assert_eq!(saved.last_used, 123);
         Ok(())
     }
 
@@ -1374,6 +1834,67 @@ mod tests {
         assert!(v.catalog.identities[0].automatic && !v.catalog.identities[1].automatic);
         v.edit(Edit::Delete(identity.id), None)?;
         assert!(v.credentials[&copy] == credential);
+        Ok(())
+    }
+
+    #[test]
+    fn named_snippet_drafts_keep_their_group_and_blank_commands() -> Result<()> {
+        let mut v = Vault::default();
+        let mut draft = Snippet {
+            id: Uuid::new_v4().to_string(),
+            name: "Draft".into(),
+            group: "  group  ".into(),
+            comment: "Pending review".into(),
+            ..Default::default()
+        };
+        for code in ["", " \r\n\t", "pwd", ""] {
+            draft.code = code.into();
+            v.edit(Edit::Snippet(draft.clone()), None)?;
+            assert_eq!(v.catalog.snippets.len(), 1);
+            assert!(v.catalog.snippets[0] == draft);
+        }
+        draft.name = " \t".into();
+        assert!(v.edit(Edit::Snippet(draft), None).is_err());
+        assert_eq!(v.catalog.snippets[0].name, "Draft");
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_forward_drafts_accept_an_unset_target_port() -> Result<()> {
+        let mut v = Vault::default();
+        let server = host("Draft server");
+        v.edit(Edit::Host(server.clone()), None)?;
+        let mut draft = tunnel(&server);
+        draft.port = 0;
+        draft.destination = "[::1]".into();
+        assert!(v.edit(Edit::Forward(draft.clone()), None).is_err());
+        let edit = serde_json::from_value(json!({"kind":"forwarddraft","data":draft}))?;
+        v.edit_manual(edit, None, false)?;
+        let stored = &v.catalog.forwards[0];
+        assert!(stored.target_address().is_none());
+        assert_eq!(stored.stored_address(), Some("::1"));
+        let copy = Uuid::new_v4().to_string();
+        v.edit(
+            Edit::CopyForward(CopyRecord {
+                id: draft.id.clone(),
+                new_id: copy.clone(),
+                name: draft.name.clone(),
+            }),
+            None,
+        )?;
+        assert_eq!(v.catalog.forwards[1].id, copy);
+        assert_eq!(v.catalog.forwards[1].port, 0);
+        for destination in ["", "bad host", "bad/path", "bad\nname", "[invalid]"] {
+            draft.destination = destination.into();
+            assert!(v.edit(Edit::ForwardDraft(draft.clone()), None).is_err());
+        }
+        draft.destination = "localhost".into();
+        draft.port = 8080;
+        assert!(v.edit(Edit::ForwardDraft(draft.clone()), None).is_err());
+        v.edit(Edit::Forward(draft), None)?;
+        assert_eq!(v.catalog.forwards[0].target_address(), Some("localhost"));
+        assert_eq!(v.catalog.forwards[0].port, 8080);
+        assert_eq!(v.catalog.forwards.len(), 2);
         Ok(())
     }
 
@@ -1611,6 +2132,23 @@ mod tests {
     }
 
     #[test]
+    fn prepared_private_server_edits_do_not_overwrite_a_concurrent_key_change() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut server = host("Private");
+        server.auth = Auth::Key;
+        let (original, _) = crate::keys::generate_ed25519(String::new())?;
+        db.edit_manual(Edit::Host(server.clone()), Some(original), false)?;
+        let stale =
+            db.snapshot()?
+                .prepare_host_edit(server.clone(), Some(Credential::default()), false)?;
+        let (rotated, _) = crate::keys::generate_ed25519(String::new())?;
+        db.edit_manual(Edit::Host(server.clone()), Some(rotated.clone()), false)?;
+        assert!(db.update(stale).is_err());
+        assert!(db.snapshot()?.credentials[&server.id] == rotated);
+        Ok(())
+    }
+
+    #[test]
     fn preparing_a_key_tolerates_other_edits_but_never_overwrites_a_new_secret() -> Result<()> {
         let db = Store::memory_store()?;
         let mut identity = Identity {
@@ -1784,13 +2322,21 @@ mod tests {
         reject(json!({"hosts":[],"forwards":[]}))?;
         reject(json!({"hosts":[removal_host(&a),removal_host(&a)],"forwards":[]}))?;
         reject(json!({"hosts":[removal_host(&a)],"forwards":[rule]}))?;
-        assert!(db
-            .update(|v| v.edit(Edit::Delete(b.id.clone()), None))
-            .is_err());
         let after = db.snapshot()?;
         assert_eq!(after.catalog.hosts.len(), 2);
         assert!(after.credentials.contains_key(&b.id));
-        assert!(after.catalog.forwards == [rule]);
+        assert!(after.catalog.forwards == [rule.clone()]);
+        db.update(|v| v.edit(Edit::Delete(b.id.clone()), None))?;
+        let after = db.snapshot()?;
+        assert_eq!(after.catalog.hosts.len(), 1);
+        assert!(!after.credentials.contains_key(&b.id));
+        assert!(
+            after.catalog.forwards
+                == [Forward {
+                    host: String::new(),
+                    ..rule
+                }]
+        );
         Ok(())
     }
 
@@ -1845,7 +2391,33 @@ mod tests {
         let saved = db.snapshot()?;
         assert_eq!(saved.catalog.hosts.len(), 1);
         assert_eq!(saved.host(&keep.id)?.name, "New label");
-        assert!(saved.catalog.forwards == [other]);
+        assert!(
+            saved.catalog.forwards
+                == [
+                    Forward {
+                        host: String::new(),
+                        ..first
+                    },
+                    Forward {
+                        host: String::new(),
+                        ..second
+                    },
+                    other
+                ]
+        );
+        let remove = |hosts| {
+            serde_json::from_value::<Edit>(json!({"kind":"removeidentity","data":{
+                "id":identity.id,"name":identity.name,"hosts":hosts
+            }}))
+        };
+        assert!(db.edit_manual(remove(json!([]))?, None, false).is_err());
+        assert!(db.snapshot()?.login(&keep.id)?.secret == shared);
+        let target = removal_host(saved.host(&keep.id)?);
+        db.edit_manual(remove(json!([target]))?, None, false)?;
+        let detached = db.snapshot()?;
+        assert!(detached.host(&keep.id)?.auth == Auth::Pending);
+        assert!(detached.host(&keep.id)?.identity.is_empty());
+        assert!(detached.credentials.is_empty());
         assert!(saved.catalog.known.contains_key(&a.endpoint()));
         assert_eq!(saved.credentials.len(), 1);
         assert!(saved.login(&keep.id)?.secret == shared);

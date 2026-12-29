@@ -1,7 +1,12 @@
-// GitHub publishes a SHA-256 digest for each release asset. It protects against a
-// damaged download. The OS remains responsible for checking the publisher.
+// Distribution builds pin an Ed25519 key at compile time. A missing signature
+// must never downgrade those builds to trusting GitHub's digest alone.
 use crate::{blocking, Reply};
 use anyhow::{anyhow, ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use openssl::{
+    pkey::{Id, PKey},
+    sign::Verifier,
+};
 use reqwest::{blocking::Client, redirect::Policy, StatusCode, Url};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -23,6 +28,10 @@ const ASSETS: &str = "https://github.com/Albert-Li-Sz/TamioX/releases/download";
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 const MAX_CHECKSUMS: u64 = 128 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+const UPDATE_KEY: Option<&str> = option_env!("TAMIOX_UPDATE_PUBLIC_KEY");
+const SIGNATURE: &str = "The update signature is missing or invalid.";
+const INSTALL: &str =
+    "Could not install this update. Open the verified disk image to install it manually.";
 
 const NETWORK: &str =
     "Could not fetch the update from GitHub. Check your connection and try again.";
@@ -72,10 +81,14 @@ struct Package {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Update {
     version: String,
     notes: String,
+    notes_truncated: bool,
     packages: Vec<Package>,
+    signed: bool,
+    can_install_on_quit: bool,
 }
 
 #[derive(Serialize)]
@@ -85,8 +98,8 @@ pub struct Status {
     release: Option<Update>,
 }
 
-// A webview may select an offered file by name. It cannot supply a URL, a
-// checksum or a local path, including when it remembers a previous update.
+// A webview may select an offered file by name. Native metadata determines
+// its URL, verified checksum and local path, even for a remembered update.
 #[derive(Default)]
 pub struct UpdateCenter {
     release: Mutex<Option<Update>>,
@@ -238,10 +251,48 @@ fn checksum_for(sums: &str, name: &str) -> Result<String> {
     checksum(hash)
 }
 
+fn verify_signature(key: &str, manifest: &[u8], signature: &[u8]) -> Result<()> {
+    let der = STANDARD.decode(key).map_err(|_| anyhow!(SIGNATURE))?;
+    let public = PKey::public_key_from_der(&der).map_err(|_| anyhow!(SIGNATURE))?;
+    ensure!(
+        public.id() == Id::ED25519 && signature.len() == 64,
+        SIGNATURE
+    );
+    let mut verifier = Verifier::new_without_digest(&public).map_err(|_| anyhow!(SIGNATURE))?;
+    ensure!(
+        verifier
+            .verify_oneshot(signature, manifest)
+            .unwrap_or(false),
+        SIGNATURE
+    );
+    Ok(())
+}
+
+fn load_checksums(
+    release: &GitHubRelease,
+    key: Option<&str>,
+    fetch_asset: &mut impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<String> {
+    let manifest = asset(release, "SHA256SUMS", MAX_CHECKSUMS)?.ok_or_else(|| anyhow!(NO_HASH))?;
+    let data = fetch_asset(&manifest.browser_download_url)?;
+    ensure!(data.len() as u64 == manifest.size, NO_HASH);
+    if let Some(hash) = digest(manifest)? {
+        ensure!(hex(&Sha256::digest(&data)) == hash, NO_HASH);
+    }
+    if let Some(key) = key {
+        let signature = asset(release, "SHA256SUMS.sig", 64)?
+            .filter(|file| file.size == 64)
+            .ok_or_else(|| anyhow!(SIGNATURE))?;
+        verify_signature(key, &data, &fetch_asset(&signature.browser_download_url)?)?;
+    }
+    String::from_utf8(data).map_err(|_| anyhow!(NO_HASH))
+}
+
 fn select_release(
     release: GitHubRelease,
     current: &Version,
     targets: Vec<(Format, &str)>,
+    key: Option<&str>,
     mut fetch_sums: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Option<Update>> {
     ensure!(!release.draft && !release.prerelease, INVALID);
@@ -262,22 +313,18 @@ fn select_release(
         let Some(file) = asset(&release, &name, MAX_PACKAGE)? else {
             continue;
         };
-        let sha256 = if let Some(hash) = digest(file)? {
+        let api_hash = digest(file)?;
+        let sha256 = if key.is_some() || api_hash.is_none() {
+            // Bind the checksum to this exact version and platform. Even a
+            // valid API digest cannot override the publisher's manifest.
+            if sums.is_none() {
+                sums = Some(load_checksums(&release, key, &mut fetch_sums)?);
+            }
+            let hash = checksum_for(sums.as_deref().unwrap_or_default(), &name)?;
+            ensure!(api_hash.is_none_or(|api| api == hash), NO_HASH);
             hash
         } else {
-            // Older releases may have no API digest. Only use the checksum
-            // file attached to this exact release and require one exact match.
-            if sums.is_none() {
-                let manifest = asset(&release, "SHA256SUMS", MAX_CHECKSUMS)?
-                    .ok_or_else(|| anyhow!(NO_HASH))?;
-                let data = fetch_sums(&manifest.browser_download_url)?;
-                ensure!(data.len() as u64 == manifest.size, NO_HASH);
-                if let Some(hash) = digest(manifest)? {
-                    ensure!(hex(&Sha256::digest(&data)) == hash, NO_HASH);
-                }
-                sums = Some(String::from_utf8(data).map_err(|_| anyhow!(NO_HASH))?);
-            }
-            checksum_for(sums.as_deref().unwrap_or_default(), &name)?
+            api_hash.ok_or_else(|| anyhow!(NO_HASH))?
         };
         packages.push(Package {
             name,
@@ -287,14 +334,14 @@ fn select_release(
             ready: false,
         });
     }
+    let body = release.body.unwrap_or_default();
+    let notes: String = body.chars().take(32_768).collect();
     Ok(Some(Update {
         version: version.to_owned(),
-        notes: release
-            .body
-            .unwrap_or_default()
-            .chars()
-            .take(32_768)
-            .collect(),
+        notes_truncated: notes.len() < body.len(),
+        notes,
+        signed: key.is_some() && sums.is_some(),
+        can_install_on_quit: false,
         packages,
     }))
 }
@@ -445,15 +492,19 @@ fn package<'a>(release: &'a mut Option<Update>, name: &str) -> Result<(&'a str, 
     Ok((&release.version, file))
 }
 
+fn automatic_updates(app: &AppHandle) -> bool {
+    !cfg!(debug_assertions)
+        && app.config().identifier == "com.albertli.tamiox"
+        && !std::env::args_os().any(|arg| arg == "--mcp" || arg == "--mcp-host")
+}
+
 #[tauri::command]
 pub fn update_status(app: AppHandle) -> Reply<Status> {
     let center = app.state::<UpdateCenter>();
     let release = center.lock().map_err(crate::message)?.clone();
     Ok(Status {
         current: app.package_info().version.to_string(),
-        automatic: !cfg!(debug_assertions)
-            && app.config().identifier == "com.albertli.tamiox"
-            && !std::env::args_os().any(|arg| arg == "--mcp"),
+        automatic: automatic_updates(&app),
         release,
     })
 }
@@ -472,10 +523,18 @@ pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
             std::env::consts::ARCH,
             std::env::var_os("APPIMAGE").is_some(),
         );
-        let mut latest = select_release(release, &app.package_info().version, targets, |url| {
-            fetch(&client, url, MAX_CHECKSUMS)
-        })?;
+        let mut latest = select_release(
+            release,
+            &app.package_info().version,
+            targets,
+            UPDATE_KEY,
+            |url| fetch(&client, url, MAX_CHECKSUMS),
+        )?;
         if let Some(update) = latest.as_mut() {
+            #[cfg(target_os = "macos")]
+            {
+                update.can_install_on_quit = update.signed && mac_install::supported(&app);
+            }
             let dir = cache_dir(&app)?;
             for item in &mut update.packages {
                 item.ready = item.verified(&dir.join(&item.name)).is_ok();
@@ -483,6 +542,44 @@ pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
         }
         *active = latest.clone();
         Ok(latest)
+    })
+    .await
+}
+
+#[cfg(target_os = "macos")]
+#[path = "updates_mac.rs"]
+mod mac_install;
+
+#[tauri::command]
+pub async fn install_update_on_quit(app: AppHandle, name: String, expected: String) -> Reply<()> {
+    blocking(move || {
+        let center = app.state::<UpdateCenter>();
+        let mut active = center.lock()?;
+        ensure!(
+            UPDATE_KEY.is_some()
+                && active
+                    .as_ref()
+                    .is_some_and(|update| update.signed && update.can_install_on_quit),
+            INSTALL
+        );
+        let (_version, item) = package(&mut active, &name)?;
+        // The frontend only echoes the identifier of the package the user
+        // approved. Verification always uses the native signed metadata.
+        ensure!(
+            item.ready && item.format == Format::Dmg && item.sha256 == expected,
+            STALE
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let path = cache_dir(&app)?.join(&item.name);
+            let result = mac_install::install(&app, item, &path, _version);
+            if result.is_err() {
+                item.ready = item.verified(&path).is_ok();
+            }
+            result
+        }
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!(INSTALL)
     })
     .await
 }

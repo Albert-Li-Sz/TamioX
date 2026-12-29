@@ -24,6 +24,10 @@ pub enum Event {
     Status(String),
     Banner(String),
     Account(String),
+    Authentication {
+        username: String,
+        identity: Option<String>,
+    },
     Progress(u64),
     Ready,
     End(String),
@@ -81,8 +85,8 @@ pub fn stopped(rx: &Receiver<Input>) -> bool {
 }
 fn sample_period(seconds: u64) -> Duration {
     Duration::from_secs(match seconds {
-        3 | 5 | 10 | 15 | 30 | 60 => seconds,
-        _ => 5,
+        3..=3600 => seconds,
+        _ => 3,
     })
 }
 
@@ -98,23 +102,10 @@ pub fn monitor(
         return Ok(());
     }
     let live = cache.watch(&login, period)?;
-    let session = login.connect()?;
-    events.send(Event::Banner(ssh::banner(&session)))?;
+    let session = cache.connection(&login, None)?;
+    events.send(Event::Banner(session.run(|ssh| Ok(ssh::banner(ssh)))?))?;
     drop(login);
-    while !stopped(rx) {
-        // The remote CPU sample already takes about a second. Count that
-        // towards the requested interval and never overlap two samples.
-        let start = Instant::now();
-        let reading = ssh::exec(&session, ssh::METRICS)?;
-        if stopped(rx) {
-            break;
-        }
-        events.send(Event::Status(reading))?;
-        if !live.wait_for_watch(&session, rx, period.saturating_sub(start.elapsed()))? {
-            break;
-        }
-    }
-    Ok(())
+    live.stream(&session, None, rx, events)
 }
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
@@ -293,7 +284,8 @@ pub fn remote(
     remote_pty(login, Program::Shell(initial), cols, rows, rx, events)
 }
 
-pub fn remote_exec(
+#[cfg(test)]
+fn remote_exec(
     login: Login,
     command: String,
     cols: u16,
@@ -306,6 +298,7 @@ pub fn remote_exec(
 
 enum Program {
     Shell(Vec<u8>),
+    #[cfg(test)]
     Exec(String),
 }
 
@@ -314,9 +307,16 @@ struct Pending {
     queue: VecDeque<Vec<u8>>,
     offset: usize,
     resize: Option<(u16, u16)>,
+    starting: bool,
+    stopped: bool,
 }
 
 impl Pending {
+    fn startup(&mut self, bytes: Vec<u8>) {
+        self.starting = !bytes.is_empty();
+        self.push(bytes);
+    }
+
     fn push(&mut self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
             self.queue.push_back(bytes);
@@ -326,9 +326,15 @@ impl Pending {
     // A tab may close during a blocking handshake. Check at each stage,
     // retaining keystrokes and the most recent size until the PTY is open.
     fn poll(&mut self, rx: &Receiver<Input>) -> bool {
+        if self.stopped {
+            return false;
+        }
         loop {
             match rx.try_recv() {
-                Ok(Input::Stop) | Err(TryRecvError::Disconnected) => return false,
+                Ok(Input::Stop) | Err(TryRecvError::Disconnected) => {
+                    self.stopped = true;
+                    return false;
+                }
                 Ok(Input::Data(bytes)) => self.push(bytes),
                 Ok(Input::Size(cols, rows)) => self.resize = Some((cols, rows)),
                 Err(TryRecvError::Empty) => return true,
@@ -346,6 +352,7 @@ impl Pending {
                 if self.offset == bytes.len() {
                     self.queue.pop_front();
                     self.offset = 0;
+                    self.starting = false;
                 }
                 Ok(n > 0)
             }
@@ -366,9 +373,10 @@ fn remote_pty(
     let mut pending = Pending::default();
     let command = match program {
         Program::Shell(initial) => {
-            pending.push(initial);
+            pending.startup(initial);
             None
         }
+        #[cfg(test)]
         Program::Exec(command) => Some(command),
     };
     let result = open_remote(login, command, (cols, rows), &mut pending, rx, events);
@@ -386,7 +394,14 @@ fn open_remote(
     if !pending.poll(rx) {
         return Ok(());
     }
-    let (session, account) = login.connect_as(None)?;
+    let (session, account) = login.connect_with_progress(None, |username, identity| {
+        ensure!(pending.poll(rx), "Session closed");
+        events.send(Event::Authentication {
+            username: username.to_owned(),
+            identity: identity.map(str::to_owned),
+        })?;
+        Ok(())
+    })?;
     drop(login);
     if !pending.poll(rx) {
         return Ok(());
@@ -396,7 +411,7 @@ fn open_remote(
     let mut channel = session.channel_session()?;
     let result = (|| -> Result<()> {
         channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
-        let (cols, rows) = pending.resize.take().unwrap_or(initial);
+        let (cols, rows) = remote_grid(pending.resize.take().unwrap_or(initial));
         channel.request_pty(
             "xterm-256color",
             None,
@@ -406,8 +421,7 @@ fn open_remote(
             return Ok(());
         }
         if let Some(command) = command {
-            // A container command replaces the login shell. Never type
-            // the host's hook or startup snippet into the container.
+            // The loopback fixture also exercises the SSH exec channel.
             channel.exec(&command)?;
         } else {
             channel.shell()?;
@@ -416,7 +430,6 @@ fn open_remote(
         if !pending.poll(rx) {
             return Ok(());
         }
-        events.send(Event::Ready)?;
         pump(&session, &mut channel, pending, rx, events)
     })();
     // libssh2's nonblocking free can return EAGAIN. Give a live peer
@@ -426,6 +439,14 @@ fn open_remote(
     let _ = channel.close();
     let _ = session.disconnect(None, "Session closed", None);
     result
+}
+
+fn remote_grid((cols, rows): (u16, u16)) -> (u16, u16) {
+    if cols < 8 || rows < 8 {
+        (80, 40)
+    } else {
+        (cols, rows)
+    }
 }
 
 fn finish_remote(
@@ -463,6 +484,10 @@ fn pump(
 ) -> Result<()> {
     let mut buf = [0; 16384];
     let mut keepalive = Instant::now();
+    let mut ready = !pending.starting;
+    if ready {
+        events.send(Event::Ready)?;
+    }
     while pending.poll(rx) {
         if channel.eof() {
             break;
@@ -477,6 +502,12 @@ fn pump(
         let wrote = pending
             .write(channel)
             .map_err(|e| stream_error(session, e))?;
+        // Wait for the complete shell hook and startup command to reach the
+        // channel. Keep draining output while a long write is blocked.
+        if !ready && !pending.starting {
+            events.send(Event::Ready)?;
+            ready = true;
+        }
         if keepalive.elapsed() >= Duration::from_secs(25) {
             session.keepalive_send()?;
             keepalive = Instant::now();
@@ -552,7 +583,10 @@ mod tests {
                         panic!("SSH PTY timed out")
                     })
             };
-            let authenticated = next();
+            let mut authenticated = next();
+            while authenticated["type"] == "authentication" {
+                authenticated = next();
+            }
             assert_eq!(authenticated["type"], "account");
             assert!(authenticated["value"] == account);
             assert_eq!(next()["type"], "banner");
@@ -579,12 +613,38 @@ mod tests {
 
     #[test]
     fn monitor_accepts_the_refresh_presets_and_has_a_safe_default() {
-        for seconds in [3, 5, 10, 15, 30, 60] {
+        for seconds in [3, 4, 5, 7, 10, 15, 30, 60, 3600] {
             assert_eq!(sample_period(seconds).as_secs(), seconds);
         }
-        for seconds in [0, 1, 4, u64::MAX] {
-            assert_eq!(sample_period(seconds).as_secs(), 5);
+        for seconds in [0, 1, 2, 3601, u64::MAX] {
+            assert_eq!(sample_period(seconds).as_secs(), 3);
         }
+    }
+
+    #[test]
+    fn background_shell_grid_falls_back_only_below_eight() {
+        assert_eq!(remote_grid((0, 0)), (80, 40));
+        assert_eq!(remote_grid((120, 7)), (80, 40));
+        assert_eq!(remote_grid((7, 40)), (80, 40));
+        assert_eq!(remote_grid((8, 8)), (8, 8));
+    }
+
+    #[test]
+    fn authentication_progress_contains_labels_only() {
+        let (events, output) = collect();
+        events
+            .send(Event::Authentication {
+                username: "alice".into(),
+                identity: Some("work".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            output.recv().unwrap(),
+            serde_json::json!({
+                "type": "authentication",
+                "value": {"username": "alice", "identity": "work"}
+            })
+        );
     }
 
     #[test]
@@ -604,7 +664,7 @@ mod tests {
             }
         }
         let mut pending = Pending::default();
-        pending.push(b"init\r".to_vec());
+        pending.startup(b"init\r".to_vec());
         let (tx, rx) = mpsc::channel();
         tx.send(Input::Size(80, 24)).unwrap();
         tx.send(Input::Data(vec![])).unwrap();
@@ -614,10 +674,17 @@ mod tests {
         assert_eq!(pending.resize, Some((115, 35)));
         let mut writer = ShortWriter(Vec::new(), false);
         assert!(pending.write(&mut writer).unwrap());
+        assert!(pending.starting);
         assert!(!pending.write(&mut writer).unwrap());
+        assert!(pending.starting);
+        while pending.starting {
+            assert!(pending.write(&mut writer).unwrap());
+        }
+        assert_eq!(writer.0, b"init\r");
         while pending.write(&mut writer).unwrap() {}
         assert_eq!(writer.0, b"init\r\x1b\xff");
         tx.send(Input::Stop).unwrap();
+        assert!(!pending.poll(&rx));
         assert!(!pending.poll(&rx));
         drop(tx);
         assert!(!pending.poll(&rx));

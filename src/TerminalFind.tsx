@@ -3,6 +3,7 @@ import { CaseSensitive, ChevronDown, ChevronUp, X } from "lucide-react"
 import { SearchAddon, type ISearchResultChangeEvent } from "@xterm/addon-search"
 import type { Terminal } from "@xterm/xterm"
 import { t } from "./api"
+import { searchSurface } from "./terminalSession"
 
 const decorations = {
   matchBorder: "#e6a52d",
@@ -18,7 +19,8 @@ export interface TerminalFinder {
 
 export function TerminalFind({ ref }: { ref: Ref<TerminalFinder> }) {
   const input = useRef<HTMLInputElement>(null)
-  const instance = useRef<{ term: Terminal; search: SearchAddon } | null>(null)
+  const instance = useRef<{ term: Terminal; surface: Terminal; search: SearchAddon } | null>(null)
+  const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [query, setQuery] = useState("")
   const [open, setOpen] = useState(false)
   const [caseSensitive, setCaseSensitive] = useState(false)
@@ -26,12 +28,14 @@ export function TerminalFind({ ref }: { ref: Ref<TerminalFinder> }) {
   const move = (previous: boolean) => {
     const search = instance.current?.search
     if (!search || !query) return
+    clearTimeout(pending.current)
     const options = { caseSensitive, decorations }
     if (previous) search.findPrevious(query, options)
     else search.findNext(query, options)
   }
   const close = () => {
     instance.current?.search.clearDecorations()
+    instance.current?.surface.clearSelection()
     instance.current?.term.focus()
     setOpen(false)
   }
@@ -39,16 +43,18 @@ export function TerminalFind({ ref }: { ref: Ref<TerminalFinder> }) {
     if (!open) return
     const search = instance.current?.search
     setResults(undefined)
+    // The addon caches decorations by query, even when case matching changes.
+    search?.clearDecorations()
     if (!query) {
-      search?.clearDecorations()
+      instance.current?.surface.clearSelection()
       return
     }
     // Avoid scanning a large scrollback for every intermediate IME keystroke.
-    const timer = setTimeout(
+    pending.current = setTimeout(
       () => search?.findNext(query, { caseSensitive, incremental: true, decorations }),
       100,
     )
-    return () => clearTimeout(timer)
+    return () => clearTimeout(pending.current)
   }, [query, caseSensitive, open])
   useEffect(() => {
     if (open) input.current?.select()
@@ -56,10 +62,14 @@ export function TerminalFind({ ref }: { ref: Ref<TerminalFinder> }) {
   useImperativeHandle(ref, () => ({
     attach(term) {
       const search = new SearchAddon()
-      term.loadAddon(search)
+      const surface = searchSurface(term)
+      term.loadAddon({ activate: () => search.activate(surface), dispose: () => search.dispose() })
       search.onDidChangeResults(setResults)
-      instance.current = { term, search }
+      instance.current = { term, surface, search }
       setOpen(false)
+      setQuery("")
+      setCaseSensitive(false)
+      setResults(undefined)
     },
     action(name) {
       if (name === "end_search") {

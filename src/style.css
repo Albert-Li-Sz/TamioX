@@ -288,8 +288,17 @@ footer {
   height: 100vh;
 }
 .layout.collapsed {
-  grid-template-columns: 1fr;
+  grid-template-columns: 0 minmax(0, 1fr);
 }
+.layout.collapsed .appSidebar {
+  transform: translateX(-232px);
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .layout { transition: grid-template-columns 240ms ease; }
+  .layout .appSidebar { transition: transform 240ms ease, visibility 240ms; }
+}
+.identityPage:not([hidden]) { display: contents; }
 nav.appSidebar {
   margin: 8px;
   width: 216px;
@@ -323,6 +332,57 @@ nav.appSidebar {
 :root[data-platform="mac"] .navTop:is(:hover, :focus-within) .newLocal {
   opacity: 1;
 }
+:root[data-native-sidebar="true"] .navTop button:first-child,
+:root[data-native-sidebar="true"] .workspaceToolbar .reveal {
+  visibility: hidden;
+  pointer-events: none;
+}
+:root[data-list-size] .appSidebar {
+  --sidebar-row: 32px;
+  --sidebar-font: 13px;
+  -webkit-font-smoothing: auto;
+  --sidebar-icon: 17px;
+  --sidebar-leading: 10.75px;
+  --sidebar-gap: 8.25px;
+}
+:root[data-list-size="small"] .appSidebar {
+  --sidebar-row: 25px;
+  --sidebar-font: 10px;
+  --sidebar-icon: 15px;
+  --sidebar-leading: 11px;
+  --sidebar-gap: 10px;
+}
+:root[data-list-size="large"] .appSidebar {
+  --sidebar-row: 40px;
+  --sidebar-font: 15px;
+  --sidebar-icon: 19.5px;
+  --sidebar-leading: 10.5px;
+  --sidebar-gap: 8.5px;
+}
+:root[data-list-size] .appSidebar :is(.navScroll > button, .session button:first-child),
+:root[data-list-size] .appSidebar > button:not(.icon, .updateNotice) {
+  min-height: var(--sidebar-row);
+  font-size: var(--sidebar-font);
+  padding-block: 3px;
+  padding-inline-start: var(--sidebar-leading);
+}
+:root[data-list-size] .appSidebar .session.child button:first-child {
+  padding-inline-start: calc(var(--sidebar-leading) + 12px);
+  font-size: calc(var(--sidebar-font) - 1px);
+}
+:root[data-list-size] .appSidebar .session bdi {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+:root[data-list-size] .appSidebar :is(.navScroll > button),
+:root[data-list-size] .appSidebar > button:not(.icon, .updateNotice) {
+  gap: var(--sidebar-gap);
+}
+:root[data-list-size] .appSidebar .navScroll > button > svg.lucide,
+:root[data-list-size] .appSidebar > button:not(.icon, .updateNotice) > svg.lucide {
+  width: var(--sidebar-icon);
+  height: var(--sidebar-icon);
+}
 .navTop svg.lucide,
 .reveal svg.lucide {
   width: 18px;
@@ -336,7 +396,7 @@ nav.appSidebar {
 }
 .appSidebar button:not(.icon) {
   justify-content: flex-start;
-  gap: 12px;
+  gap: 11.5px;
   padding: 5px 13px;
   min-height: 32px;
   border-radius: 8px;
@@ -353,7 +413,7 @@ nav.appSidebar {
   margin-left: auto;
   opacity: 0.52;
   color: var(--ink);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 400;
 }
 .appSidebar .chosen,
@@ -412,8 +472,30 @@ nav.appSidebar {
 .appSidebar .session.child button:first-child {
   padding-left: 26px;
 }
-.appSidebar .session.ended bdi {
-  opacity: 0.6;
+.appSidebar .session.multi {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 44%, transparent);
+  border-radius: 8px;
+}
+.appSidebar .session.child { font-size: 12px; }
+.sessionDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--good);
+  flex: none;
+}
+.ended .sessionDot { background: var(--tertiary); }
+.appSidebar .session button.closeSession {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 2px;
+  border-radius: 50%;
+  right: 7px;
+}
+:root:not([data-glass="true"]) .appSidebar {
+  box-shadow: inset 0 0 0 0.5px var(--line), 0 2px 8px #0000000c;
 }
 .appSidebar .session .closeSession {
   position: absolute;
@@ -518,6 +600,34 @@ header > strong {
   scrollbar-width: none;
   max-width: calc(100% - 360px);
 }
+.slidingSegments {
+  position: relative;
+  border-radius: 8px;
+}
+.slidingSegments button {
+  position: relative;
+  min-width: 52px;
+  border-radius: 6px;
+}
+.slidingSegments button.active,
+.slidingSegments button.active:hover:not(:disabled) {
+  background: transparent;
+}
+.slidingSegments::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform: translate(var(--tab-x, 0), var(--tab-y, 0));
+  width: var(--tab-width, 0);
+  height: var(--tab-height, 0);
+  border-radius: 6px;
+  background: var(--segment);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .slidingSegments::before {
+    transition: transform 220ms ease, width 220ms ease, height 220ms ease;
+  }
+}
 .card,
 .box {
   background: var(--surface);
@@ -535,6 +645,20 @@ header > strong {
   display: flex;
   min-height: 0;
   flex: 1;
+}
+.home .gridScroll {
+  overflow-anchor: none;
+}
+.home .gridScroll.scrolled {
+  -webkit-mask-image: linear-gradient(transparent, black 10px);
+  mask-image: linear-gradient(transparent, black 10px);
+}
+.home .noServers {
+  min-height: 180px;
+}
+.home .noServers strong {
+  max-height: 90px;
+  overflow: auto;
 }
 .empty {
   min-height: 240px;
@@ -571,14 +695,26 @@ header > strong {
   align-items: start;
 }
 .server {
-  min-height: 114px;
+  height: 114px;
   padding: 12px 12px 14px;
   cursor: default;
+  box-shadow: inset 0 0 0 1px var(--line), 0 3px 8px #0000000d;
 }
-.server:hover {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+.server:hover:not(.highlight) {
+  background: var(--hover);
 }
 .server.highlight {
+  box-shadow: inset 0 0 0 1.5px var(--accent), 0 3px 8px #0000000d;
+}
+:root[data-glass="true"] .server {
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent);
+}
+:root[data-glass="true"] .server:hover {
+  background: color-mix(in srgb, var(--ink) 8%, var(--panel));
+}
+:root[data-glass="true"] .server.highlight {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 70%, transparent);
 }
 .cardHead {
@@ -591,6 +727,29 @@ header > strong {
   margin: 0 2px 0 6px;
   letter-spacing: 0.3px;
   min-width: 0;
+  max-height: 32px;
+  line-height: 16px;
+  overflow: auto;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.home .managementInspectorHead strong {
+  max-height: 52px;
+  overflow: auto;
+}
+.home .gauges .managementStatus > span {
+  max-height: 58px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.home .missingLogin {
+  font-size: 12px;
+  line-height: 1.25;
+}
+.home .missingLogin button {
+  flex-shrink: 0;
 }
 .flag {
   font-size: 15px;
@@ -1018,10 +1177,24 @@ details[open] svg {
 :root[data-glass="true"] body {
   background: color-mix(in srgb, var(--window) 93%, transparent);
 }
-:root[data-glass="true"] .appSidebar {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, white 32%, transparent);
+:root[data-hud="true"][data-glass="false"] body {
+  background: transparent;
 }
-:root[data-glass="true"] .workspaceToolbar .search {
+:root[data-hud="true"][data-glass="true"] body {
+  background: rgb(242 243 246 / 40%);
+}
+:root[data-hud="true"][data-glass="true"][data-theme="dark"] body {
+  background: rgb(44 46 51 / 45%);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-hud="true"][data-glass="true"]:not([data-theme="light"]) body {
+    background: rgb(44 46 51 / 45%);
+  }
+}
+:root[data-glass="true"] .appSidebar {
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, white 32%, transparent);
+}
+.workspaceToolbar .search {
   background: color-mix(in srgb, var(--ink) 6%, transparent);
   box-shadow: none;
   border-radius: 7px;
@@ -1047,6 +1220,13 @@ details[open] svg {
 .workspaceToolbar .segments:not(.groups) {
   flex: none;
 }
+.workspaceToolbar .search .icon svg {
+  background: var(--secondary);
+  color: var(--surface);
+  border-radius: 50%;
+  padding: 2px;
+  stroke-width: 3;
+}
 .workspaceToolbar .search > input:not([type="checkbox"]) {
   font-size: 13px;
 }
@@ -1056,4 +1236,30 @@ details[open] svg {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+}
+
+.welcome pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 48vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sunken);
+  padding: 16px;
+  font: 12px/1.5 var(--mono);
+  user-select: text;
+}
+.welcome label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 12px;
+}
+.sidebarWarning {
+  padding: 10px;
+  display: flex;
+  gap: 6px;
+  color: var(--secondary);
+  font-size: 11px;
 }

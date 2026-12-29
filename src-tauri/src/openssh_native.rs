@@ -15,12 +15,13 @@ const JUMP: &str =
     "This jump host has settings that cannot be safely frozen. Review the route manually.";
 const OUTPUT: usize = 8 * MAX_FILE;
 
+#[derive(Clone)]
 enum Entry {
     Text(Zeroizing<String>),
     Include(usize),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Snapshot(Vec<Vec<Entry>>);
 
 impl Snapshot {
@@ -269,7 +270,6 @@ pub(super) fn proxy_binary() -> Result<String> {
 struct Resolved {
     config: Config,
     jump: Option<String>,
-    identity_none: bool,
 }
 
 fn parse(output: &[u8]) -> Result<Resolved> {
@@ -277,7 +277,6 @@ fn parse(output: &[u8]) -> Result<Resolved> {
     let mut lines = Vec::new();
     let mut seen = HashSet::new();
     let mut jump = None;
-    let mut identity_none = false;
     for raw in text.lines().filter(|s| !s.is_empty()) {
         let (name, value) = raw.split_once([' ', '\t']).context(FAILED)?;
         let value = value.trim_start();
@@ -311,9 +310,7 @@ fn parse(output: &[u8]) -> Result<Resolved> {
         if name == "securitykeyprovider" && value == "$SSH_SK_PROVIDER" {
             continue;
         }
-        if name == "identityfile" {
-            identity_none |= value.eq_ignore_ascii_case("none");
-        } else {
+        if name != "identityfile" {
             ensure!(seen.insert(name.clone()), FAILED);
         }
         if name == "proxyjump" {
@@ -336,12 +333,14 @@ fn parse(output: &[u8]) -> Result<Resolved> {
                 .unwrap_or_default(),
             final_pass: false,
             resolutions: Cell::new(1024),
+            routes: RefCell::default(),
         },
         jump,
-        identity_none,
     })
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Jump {
     address: String,
     username: String,
@@ -376,15 +375,21 @@ fn quoted(value: &str) -> Result<String> {
 }
 
 impl Jump {
-    fn freeze(alias: &str, resolved: &Resolved) -> Result<Self> {
-        let options = resolved.config.resolve(alias);
+    fn freeze(
+        alias: &str,
+        options: &Options<'_>,
+        local: &str,
+        user: Option<&str>,
+        port: Option<&str>,
+        local_file: bool,
+    ) -> Result<Self> {
         let address = options.address(alias);
-        let port = options
-            .get("port")
-            .context(JUMP)?
+        let port = port
+            .or(options.get("port"))
+            .unwrap_or("22")
             .parse::<u16>()
             .map_err(|_| anyhow!(JUMP))?;
-        let username = options.get("user").context(JUMP)?.to_owned();
+        let username = user.or(options.get("user")).unwrap_or(local).to_owned();
         ensure!(
             safe_address(&address)
                 && safe_address(&username)
@@ -394,8 +399,6 @@ impl Jump {
         );
         ensure!(
             options.error.is_none()
-                && resolved.jump.is_none()
-                && !options.enabled("proxycommand")
                 && !options.enabled("proxyusefdpass")
                 && !options.enabled("certificatefile")
                 && !options.enabled("pkcs11provider")
@@ -404,23 +407,20 @@ impl Jump {
             JUMP
         );
         let mut args = Vec::new();
+        // Pasted text must not supply paths for local keys or agent sockets.
+        ensure!(
+            local_file || (options.files.is_empty() && !options.enabled("identityagent")),
+            JUMP
+        );
         let expand = |raw: &str| -> Result<String> {
-            let path = identity_hint(
-                raw,
-                &address,
-                alias,
-                &username,
-                port,
-                &resolved.config.local_user,
-            )
-            .context(JUMP)?;
+            let path = identity_hint(raw, &address, alias, &username, port, local).context(JUMP)?;
             ensure!(
                 local_path(Path::new(&path)) && !path.contains(['%', '$', '"']),
                 JUMP
             );
             Ok(path)
         };
-        if resolved.identity_none {
+        if options.identity_none {
             ensure!(options.files.is_empty(), JUMP);
             args.push("-o IdentityFile=none".into());
         }
@@ -456,6 +456,22 @@ impl Jump {
                 }
             }
         }
+        if let Some(proxy) = options
+            .get("proxycommand")
+            .filter(|p| !p.eq_ignore_ascii_case("none"))
+        {
+            ensure!(
+                cfg!(unix) && valid_proxy(proxy, &address) && !proxy.contains("%%"),
+                JUMP
+            );
+            let expanded = proxy
+                .replace("%h", &address)
+                .replace("%p", &port.to_string());
+            args.push(format!(
+                "-o {}",
+                quoted(&format!("ProxyCommand={expanded}"))?
+            ));
+        }
         Ok(Self {
             address,
             username,
@@ -473,14 +489,82 @@ impl Jump {
     }
 }
 
+struct RouteStep {
+    hop: Jump,
+    via: Option<String>,
+    command: bool,
+}
+
+// Follow an alias's own route only at the start of a chain. A later hop
+// already has a predecessor, so an additional proxy would be ambiguous.
+fn build_route(
+    value: &str,
+    target: &str,
+    mut resolve: impl FnMut(&str, Option<&str>, Option<&str>) -> Result<RouteStep>,
+) -> Result<(String, bool)> {
+    let mut pending = vec![value.to_owned()];
+    let mut seen = HashSet::new();
+    let mut hops = Vec::new();
+    while let Some(segment) = pending.pop() {
+        let mut chain = Vec::new();
+        for hop in segment.split(',') {
+            let (alias, user, port) = parse_jump(hop)?;
+            ensure!(
+                seen.len() < 32 && seen.insert(alias.to_ascii_lowercase()),
+                JUMP
+            );
+            let step = resolve(alias, user, port)?;
+            ensure!(
+                chain.is_empty() || (step.via.is_none() && !step.command),
+                JUMP
+            );
+            if let Some(via) = step.via {
+                pending.push(via);
+            }
+            chain.push(step.hop);
+        }
+        chain.append(&mut hops);
+        hops = chain;
+    }
+    Ok((
+        frozen_command(&hops, target)?,
+        hops.iter().any(|jump| !jump.args.is_empty()),
+    ))
+}
+
+pub(super) fn static_route(
+    config: &Config,
+    value: &str,
+    target: &str,
+    local_file: bool,
+) -> Result<(String, bool)> {
+    build_route(value, target, |alias, user, port| {
+        let options = config.resolve_for(alias, user, port);
+        Ok(RouteStep {
+            hop: Jump::freeze(alias, &options, &config.local_user, user, port, local_file)?,
+            via: options
+                .get("proxyjump")
+                .filter(|p| !p.eq_ignore_ascii_case("none"))
+                .map(str::to_owned),
+            command: options.enabled("proxycommand"),
+        })
+    })
+}
+
 fn frozen_command(hops: &[Jump], target: &str) -> Result<String> {
     ensure!(!hops.is_empty() && safe_address(target), JUMP);
     let binary = proxy_binary()?;
     let last = hops.len() - 1;
     let simple = hops[..last].iter().all(|hop| hop.args.is_empty());
-    // For non-default intermediate logins, freeze each hop in a nested
-    // ProxyCommand. Windows cmd cannot safely re-quote arbitrary nested paths.
-    ensure!(simple || cfg!(unix), JUMP);
+    // cmd cannot safely re-quote nested commands. Keep these routes as data
+    // and launch ssh.exe directly with a private, per-connection config.
+    #[cfg(windows)]
+    if !simple {
+        let route = format!("tamiox-ssh-jump {}", serde_json::to_string(hops)?);
+        ensure!(valid_proxy(&route, target), JUMP);
+        windows_config(hops)?;
+        return Ok(route);
+    }
     let mut proxy = String::new();
     for (index, hop) in hops.iter().enumerate().skip(if simple { last } else { 0 }) {
         let mut command = format!("{binary} -F none -o BatchMode=yes -o StrictHostKeyChecking=yes");
@@ -516,6 +600,104 @@ fn frozen_command(hops: &[Jump], target: &str) -> Result<String> {
     Ok(proxy)
 }
 
+#[cfg(any(windows, test))]
+fn windows_config(hops: &[Jump]) -> Result<String> {
+    ensure!((2..=32).contains(&hops.len()), JUMP);
+    let mut config = String::from("Host *\n  BatchMode yes\n  StrictHostKeyChecking yes\n");
+    for (index, hop) in hops.iter().enumerate() {
+        ensure!(
+            safe_address(&hop.address)
+                && safe_address(&hop.username)
+                && !hop.username.contains(':')
+                && hop.port != 0,
+            JUMP
+        );
+        config.push_str(&format!(
+            "Host tamiox-{index}\n  HostName {}\n  User {}\n  Port {}\n",
+            hop.address, hop.username, hop.port
+        ));
+        for arg in &hop.args {
+            // Revalidate even approved routes. A user can edit or restore the
+            // saved command, so arbitrary OpenSSH directives must not pass.
+            match arg.as_str() {
+                "-o IdentityFile=none" => config.push_str("  IdentityFile none\n"),
+                "-o IdentitiesOnly=yes" => config.push_str("  IdentitiesOnly yes\n"),
+                "-o IdentityAgent=none" => config.push_str("  IdentityAgent none\n"),
+                _ => {
+                    let (name, path) = if let Some(value) = arg.strip_prefix("-i ") {
+                        ("IdentityFile", value)
+                    } else {
+                        (
+                            "IdentityAgent",
+                            arg.strip_prefix("-o IdentityAgent=").context(JUMP)?,
+                        )
+                    };
+                    let path = path
+                        .strip_prefix('"')
+                        .and_then(|p| p.strip_suffix('"'))
+                        .unwrap_or(path);
+                    ensure!(
+                        local_path(Path::new(path))
+                            && !path.contains(['%', '$', '"'])
+                            && !path.ends_with("-cert.pub"),
+                        JUMP
+                    );
+                    let path = path.replace('\\', "/");
+                    config.push_str(&format!("  {name} \"{path}\"\n"));
+                }
+            }
+        }
+        ensure!(config.len() <= 65536, JUMP);
+    }
+    Ok(config)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_route(
+    value: &str,
+    address: &str,
+    port: u16,
+) -> Result<(Command, tempfile::TempDir)> {
+    ensure!(
+        safe_address(address) && port != 0 && value.len() <= 32768,
+        JUMP
+    );
+    let hops: Vec<Jump> = serde_json::from_str(value).map_err(|_| anyhow!(JUMP))?;
+    let config = windows_config(&hops)?;
+    let dir = tempfile::Builder::new().prefix("tamiox-route-").tempdir()?;
+    ensure!(
+        local_path(dir.path())
+            && dir.path().to_str().is_some_and(
+                |p| !p.contains(['%', '$', '"', '!', '&', '|', '^', '<', '>', '(', ')'])
+            ),
+        JUMP
+    );
+    let file = dir.path().join("config");
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)?;
+    out.write_all(config.as_bytes())?;
+    out.flush()?;
+    let last = hops.len() - 1;
+    let chain = (0..last)
+        .map(|i| format!("tamiox-{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut command = Command::new(system_path()?);
+    command
+        .arg("-F")
+        .arg(file)
+        .arg("-J")
+        .arg(chain)
+        .arg("-W")
+        .arg(format!("[{address}]:{port}"))
+        .arg("--")
+        .arg(format!("tamiox-{last}"))
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    Ok((command, dir))
+}
+
 type Request = (String, Option<String>, Option<String>);
 struct Resolver<F> {
     run: F,
@@ -549,21 +731,26 @@ impl<F: FnMut(&Request, Instant) -> Result<Zeroizing<Vec<u8>>>> Resolver<F> {
     }
 
     fn route(&mut self, value: &str, target: &str) -> Result<(String, bool)> {
-        let mut hops = Vec::new();
-        for hop in value.split(',') {
-            ensure!(hops.len() < 32, JUMP);
-            let (alias, user, port) = parse_jump(hop)?;
+        build_route(value, target, |alias, user, port| {
             let resolved = self.lookup((
                 alias.to_owned(),
                 user.map(str::to_owned),
                 port.map(str::to_owned),
             ))?;
-            hops.push(Jump::freeze(alias, resolved)?);
-        }
-        Ok((
-            frozen_command(&hops, target)?,
-            hops.iter().any(|jump| !jump.args.is_empty()),
-        ))
+            let options = resolved.config.resolve(alias);
+            Ok(RouteStep {
+                hop: Jump::freeze(
+                    alias,
+                    &options,
+                    &resolved.config.local_user,
+                    user,
+                    port,
+                    true,
+                )?,
+                via: resolved.jump.clone(),
+                command: options.enabled("proxycommand"),
+            })
+        })
     }
 
     fn candidate(
@@ -571,6 +758,7 @@ impl<F: FnMut(&Request, Instant) -> Result<Zeroizing<Vec<u8>>>> Resolver<F> {
         previous: &Candidate,
         source: &str,
         vault: &Vault,
+        inspect_key_paths: bool,
     ) -> Result<Candidate> {
         let resolved = self.lookup((previous.alias.clone(), None, None))?;
         let mut item = Candidate::plan(
@@ -579,7 +767,15 @@ impl<F: FnMut(&Request, Instant) -> Result<Zeroizing<Vec<u8>>>> Resolver<F> {
             previous.location.clone(),
             source,
             vault,
+            inspect_key_paths,
         );
+        item.previous_source.clone_from(&previous.previous_source);
+        item.diagnostics
+            .extend(previous.diagnostics.iter().copied().filter(|warning| {
+                ["forwardagent", "localforward", "localcommand"]
+                    .into_iter()
+                    .any(|key| ignored_policy(key) == Some(*warning))
+            }));
         if let Some(value) = resolved.jump.clone().filter(|_| item.error.is_none()) {
             match self.route(&value, &item.address) {
                 Ok((command, needs_review)) => {
@@ -628,7 +824,7 @@ impl TrustedScan {
         ensure!(binary.is_file(), UNAVAILABLE);
         let cancelled = Arc::clone(&scan.cancelled);
         scan.resolve_using(vault, |(alias, user, port), deadline| {
-            ensure!(safe_address(alias), FAILED);
+            ensure!(safe_alias(alias), FAILED);
             let mut command = Command::new(&binary);
             command.args(["-G", "-F"]).arg(dir.path().join("0"));
             if let Some(user) = user {
@@ -669,7 +865,7 @@ impl Scan {
         self.token = Uuid::new_v4().to_string();
         let mut size = 0;
         for item in &mut self.hosts {
-            match resolver.candidate(item, &self.source, vault) {
+            match resolver.candidate(item, &self.source, vault, self.inspect_key_paths) {
                 Ok(resolved) => *item = resolved,
                 Err(_) => item.error = Some(FAILED),
             }
@@ -772,6 +968,11 @@ mod tests {
         let summary = resolved.merge(vec![choose(true)], &mut v)?;
         assert!(summary.requires_review());
         assert!(!crate::ssh::proxy_permitted(&v, &v.catalog.hosts[0]));
+        let mut fresh = review(dir.path(), &v)?;
+        let old = fresh.hosts.iter().find(|h| h.alias == "final").unwrap();
+        let record = old.previous_source.as_ref().unwrap();
+        assert!(record.native && record.changed == Some(false));
+        assert!(!fresh.native && fresh.take_snapshot(false).is_err());
         Ok(())
     }
 
@@ -800,10 +1001,87 @@ mod tests {
             assert!(command.ends_with("-W %h:%p -l ops -p 2201 -- 2001:db8::2"));
         }
         #[cfg(windows)]
-        assert!(command.is_err());
+        {
+            // The Unix fixture uses an invalid Windows key path.
+            assert!(command.is_err());
+        }
         assert!(quoted("path%h").is_err());
         assert!(quoted("line\nbreak").is_err());
         assert!(parse_jump("unsafe@-arg").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_jump_config_keeps_each_key_scoped_and_rejects_arbitrary_directives() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("first key");
+        let mut hops = [
+            Jump {
+                address: "first.test".into(),
+                username: "first".into(),
+                port: 2222,
+                args: vec![
+                    format!("-i \"{}\"", path.display()),
+                    "-o IdentitiesOnly=yes".into(),
+                ],
+            },
+            Jump {
+                address: "second.test".into(),
+                username: "second".into(),
+                port: 22,
+                args: vec!["-o IdentityAgent=none".into()],
+            },
+        ];
+        let config = windows_config(&hops)?;
+        let (first, second) = config.split_once("Host tamiox-1").unwrap();
+        assert!(first.contains("StrictHostKeyChecking yes") && first.contains("BatchMode yes"));
+        assert!(first.contains("first key") && first.contains("IdentitiesOnly yes"));
+        assert!(!second.contains("first key") && second.contains("IdentityAgent none"));
+        #[cfg(windows)]
+        {
+            let generated = frozen_command(&hops, "server.test")?;
+            let route = generated.strip_prefix("tamiox-ssh-jump ").unwrap();
+            let (cmd, dir) = windows_route(route, "server.test", 22)?;
+            assert_eq!(cmd.get_program(), system_path()?.as_os_str());
+            assert_eq!(fs::read_to_string(dir.path().join("config"))?, config);
+        }
+        hops[0].args.push("-o ProxyCommand=true".into());
+        assert!(windows_config(&hops).is_err());
+        hops[0].args.clear();
+        hops[0].username = "user\n  Include other".into();
+        assert!(windows_config(&hops).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_nested_aliases_resolve_once_and_reject_cycles() -> Result<()> {
+        let vault = Vault::default();
+        let dir = tempfile::tempdir()?;
+        let mut scanned = review(dir.path(), &vault)?;
+        let snapshot = scanned.take_snapshot(true)?;
+        let mut count = 0;
+        let resolved = snapshot.0.resolve_using(&vault, |(alias, _, _), _| {
+            count += 1;
+            let route = match alias.as_str() {
+                "final" => "proxyjump relay\n",
+                "relay" => "proxyjump first\n",
+                _ => "",
+            };
+            Ok(Zeroizing::new(
+                format!("hostname {alias}.test\nuser demo\nport 22\n{route}").into_bytes(),
+            ))
+        })?;
+        let target = resolved.hosts.iter().find(|h| h.alias == "final").unwrap();
+        assert_eq!(count, 3);
+        assert!(target.proxy.contains("first.test:22") && target.proxy.ends_with("-- relay.test"));
+        let mut scanned = review(dir.path(), &vault)?;
+        let snapshot = scanned.take_snapshot(true)?;
+        let blocked = snapshot.0.resolve_using(&vault, |_, _| {
+            Ok(Zeroizing::new(
+                b"hostname relay.test\nuser demo\nport 22\nproxyjump relay\n".to_vec(),
+            ))
+        })?;
+        assert!(blocked.hosts.iter().all(|item| item.error == Some(JUMP)));
         Ok(())
     }
 

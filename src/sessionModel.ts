@@ -66,19 +66,24 @@ export function selectedSessions(owners: Owner[], keys: string[]) {
   ]
 }
 
-export function fallbackPage(
-  page: string,
-  closing: Set<string>,
-  owners: Owner[],
-  recent: string[],
-  lastPlace: string,
-) {
-  if (!closing.has(page)) return page
-  const owner = owners.find((o) => o.routes.some((r) => r.id === page))
-  if (!owner) return lastPlace
-  return (
-    lastSession({ ...owner, routes: owner.routes.filter((r) => !closing.has(r.id)) }, recent) ?? lastPlace
-  )
+export function fallbackPage(page: string, closing: Set<string>, lastPlace: string) {
+  return closing.has(page) ? lastPlace : page
+}
+
+// A group remembers one active route. Once it closes, selecting the group
+// uses its first remaining tool without affecting other groups' choices.
+export function recentAfterClose(owners: Owner[], recent: string[], closing: Set<string>) {
+  const byRoute = new Map<string, Owner>()
+  for (const owner of owners) {
+    for (const route of owner.routes) byRoute.set(route.id, owner)
+  }
+  const reset = new Map<Owner, boolean>()
+  return recent.filter((id) => {
+    const owner = byRoute.get(id)
+    if (!owner) return !closing.has(id)
+    if (!reset.has(owner)) reset.set(owner, closing.has(id))
+    return !reset.get(owner) && !closing.has(id)
+  })
 }
 
 export function copyName(items: { name: string }[], name: string, suffix: string) {
@@ -108,9 +113,9 @@ export function desktopShortcut(
         : /^Key[A-Z]$/.test(code)
           ? code.slice(3).toLowerCase()
           : key.key.toLowerCase()
-  if (altKey) return ctrlKey && shiftKey && letter === "t" ? "open-terminals" : undefined
   // Cocoa owns these shortcuts while its application menu is present.
-  if (nativeMac && metaKey && (letter !== "n" || shiftKey)) return
+  if (nativeMac) return
+  if (altKey) return ctrlKey && shiftKey && letter === "t" ? "open-terminals" : undefined
   if (letter === "t") return shiftKey && (!terminal || metaKey) ? "open-terminals" : "terminal"
   if (letter === "s" && shiftKey) return "toggle-sidebar"
   const actions: Record<string, string> = {

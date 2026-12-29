@@ -111,9 +111,11 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
 export function SecretField({
   passphrase = false,
   retain = false,
+  optional = false,
 }: {
   passphrase?: boolean
   retain?: boolean
+  optional?: boolean
 }) {
   const [visible, setVisible] = useState(false)
   const id = useId()
@@ -129,10 +131,10 @@ export function SecretField({
           autoComplete="new-password"
           autoCapitalize="none"
           spellCheck={false}
-          required={!passphrase && !retain}
+          required={!passphrase && !retain && !optional}
           className="grow"
           name={passphrase ? "passphrase" : "value"}
-          placeholder={t(retain ? "Leave blank to keep" : passphrase ? "Optional" : "Required")}
+          placeholder={t(retain ? "Leave blank to keep" : passphrase || optional ? "Optional" : "Required")}
         />
         <button
           className="icon"
@@ -190,13 +192,13 @@ export function readText(data: FormData, key: string) {
   return String(data.get(key) ?? "").trim()
 }
 
-export function CommentField({ value }: { value?: string }) {
+export function CommentField({ value, compact = false }: { value?: string; compact?: boolean }) {
   return (
     <label>
       {t("Comment")}
       <textarea
         className="editorNote"
-        rows={2}
+        rows={compact && !/[\r\n]/.test(value ?? "") ? 1 : 2}
         name="comment"
         defaultValue={value}
         placeholder={t("Optional")}

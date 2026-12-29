@@ -41,6 +41,36 @@
 .editorEmbedded footer {
   padding-inline: 16px;
 }
+.editorSheet:has(.identityDetails) {
+  width: min(540px, calc(100vw - 32px));
+  height: 600px;
+}
+.editorSheet:has(.identityDetails) .editorForm,
+.editorSheet:has(.identityDetails) .sheetBody {
+  flex: 1;
+}
+.editorEmbedded:has(.identityDetails):not(:has(.error)) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.editorEmbedded:has(.identityDetails):not(:has(.error)) .sheetBody {
+  flex: none;
+  overflow: visible;
+}
+.editorUsage,
+.credentialFields,
+.credentialTarget,
+.editorForm .editorIndent {
+  overflow-wrap: anywhere;
+}
+.editorForm .credentialFields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.editorForm .credentialFields .editorLine select {
+  min-width: 0;
+}
 .editorForm .editorFields,
 .editorForm .serverFields {
   display: grid;
@@ -80,11 +110,27 @@
 .editorForm .editorFields .segments button {
   padding-inline: 8px;
 }
+.editorForm .serverAuthMethods .segments {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.editorForm .serverAuthMethods .segments button {
+  padding-inline: 4px;
+  white-space: normal;
+}
 .editorForm .editorFields > small {
   margin-top: -8px;
 }
+.editorForm .editorFields .serverError {
+  padding: 0;
+  white-space: pre-wrap;
+  scroll-margin-block: 12px;
+}
 .editorForm .serverFields > label,
-.editorForm .serverFields > .editorControl {
+.editorForm .serverFields > .editorControl,
+.editorForm .serverFields .credentialFields > label:not(.editorCheck),
+.editorForm .serverFields .credentialFields > .editorControl {
   grid-template-columns: var(--editor-label) minmax(0, 1fr);
   gap: 12px;
   align-items: center;
@@ -94,6 +140,7 @@
 .editorForm .serverFields > .editorControl > div {
   color: var(--ink);
 }
+.editorForm .serverFields .credentialFields > small,
 .editorForm .serverFields > small,
 .editorForm .serverFields > .editorIndent {
   margin: -6px 0 0 var(--editor-indent);
@@ -165,6 +212,11 @@
   font: inherit;
   color: var(--ink);
 }
+.editorForm .serverAdvanced textarea.editorNote {
+  field-sizing: content;
+  min-height: 28px;
+  max-height: 112px;
+}
 .editorLine,
 .editorUsage,
 .editorForm .editorFields label.editorCheck,
@@ -211,13 +263,34 @@
   overflow: auto;
 }
 .editorForm .editorFields textarea.editorCommand {
-  min-height: 160px;
+  height: 160px;
+  resize: none;
   color: #f1f2f5;
   background: var(--terminal);
   caret-color: white;
   tab-size: 4;
   padding: 8px 10px;
   border-radius: 9px;
+}
+.editorSheet:has(.snippetSymbols) {
+  width: min(560px, calc(100vw - 32px));
+  height: 560px;
+}
+.editorSheet:has(.snippetSymbols) > .sheetTitle .icon {
+  display: none;
+}
+.editorForm:has(.snippetSymbols),
+.editorForm:has(.snippetSymbols) > .sheetBody {
+  flex: 1;
+}
+.editorForm:has(.snippetSymbols) .editorFields {
+  gap: 10px;
+}
+.editorForm:has(.snippetSymbols) footer > .danger {
+  order: -2;
+}
+.editorForm:has(.snippetSymbols) footer > .grow {
+  order: -1;
 }
 .editorForm .snippetSymbols {
   display: grid;
@@ -254,10 +327,13 @@
 @container (max-width: 470px) {
   .editorForm .serverFields > label,
   .editorForm .serverFields > .editorControl,
+  .editorForm .serverFields .credentialFields > label:not(.editorCheck),
+  .editorForm .serverFields .credentialFields > .editorControl,
   .editorForm .editorPair {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
   }
+  .editorForm .serverFields .credentialFields > small,
   .editorForm .serverFields > small,
   .editorForm .serverFields > .editorIndent {
     margin-left: 0;

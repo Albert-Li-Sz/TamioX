@@ -1,9 +1,10 @@
 import { Channel } from "@tauri-apps/api/core"
 import { ChevronRight, CircleArrowDown, ExternalLink, FolderOpen } from "lucide-react"
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useState, useSyncExternalStore } from "react"
 import { call, desktop, language, openUrl, t } from "./api"
+import { Modal } from "./EditorFrame"
 import { bytes } from "./model"
-import { createUpdateCenter, selectedPackage } from "./updateState"
+import { createUpdateCenter, relativeCheckTime, selectedPackage } from "./updateState"
 import "./updates.css"
 
 const center = createUpdateCenter(
@@ -13,6 +14,7 @@ const center = createUpdateCenter(
     download: (name, progress) => call("download_update", { name, progress: new Channel(progress) }),
     cancel: () => call("cancel_update"),
     open: (name, reveal) => call("open_update", { name, reveal }),
+    installOnQuit: (name, expected) => call("install_update_on_quit", { name, expected }),
   },
   localStorage,
 )
@@ -31,15 +33,10 @@ export function useUpdateChecks(enabled = true) {
   }, [enabled])
 }
 
-function scrollToUpdates() {
-  requestAnimationFrame(() => {
-    document.getElementById("update-settings")?.closest(".settingsGroup")?.scrollIntoView({ block: "start" })
-  })
-}
+export const prepareUpdateOnQuit = center.prepareQuit
 
 export function checkForUpdates() {
-  scrollToUpdates()
-  return center.check()
+  return center.showDialog(true)
 }
 
 export function UpdateNotice({ onOpen }: { onOpen: () => void }) {
@@ -47,15 +44,7 @@ export function UpdateNotice({ onOpen }: { onOpen: () => void }) {
   const version = release?.version || (current && prefs.offered)
   if (!version) return null
   return (
-    <button
-      className="updateNotice"
-      title={t("Show what’s new and update")}
-      onClick={() => {
-        onOpen()
-        if (release) scrollToUpdates()
-        else void checkForUpdates()
-      }}
-    >
+    <button className="updateNotice" title={t("Show what’s new and update")} onClick={onOpen}>
       <CircleArrowDown aria-hidden="true" />
       <span>
         {t("New version available")}
@@ -67,22 +56,26 @@ export function UpdateNotice({ onOpen }: { onOpen: () => void }) {
 
 const formats = { deb: "DEB", appimage: "AppImage", msi: "MSI", dmg: "DMG" }
 
+function LastCheck({ last }: { last: number }) {
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!last) return
+    const timer = window.setInterval(() => tick((value) => value + 1), 60_000)
+    return () => window.clearInterval(timer)
+  }, [last])
+  if (!desktop) return t("Open the desktop app to use this feature.")
+  if (!last) return t("Not checked yet.")
+  const locale = language === "zh" ? "zh-CN" : "en"
+  return (
+    <time dateTime={new Date(last).toISOString()} title={new Date(last).toLocaleString(locale)}>
+      {t("Last checked {time}.").replace("{time}", relativeCheckTime(last, locale))}
+    </time>
+  )
+}
+
 export function Updates() {
   const view = useSyncExternalStore(center.subscribe, center.snapshot)
-  const { automatic, prefs, busy, received, release } = view
-  const [linkError, setLinkError] = useState(false)
-  const item = selectedPackage(view)
-  const canOpen = item?.format === "msi" || item?.format === "dmg"
-  const downloading = busy === "downloading" || busy === "cancelling"
-  const last =
-    prefs.last && prefs.current === view.current
-      ? t("Last checked") +
-        " " +
-        new Date(prefs.last).toLocaleString(language === "zh" ? "zh-CN" : "en", {
-          dateStyle: "medium",
-          timeStyle: "short",
-        })
-      : t("Not checked yet.")
+  const { automatic, prefs, busy, release } = view
   const checkLabel = t("Check for updates automatically")
   const downloadLabel = t("Download updates automatically")
   return (
@@ -117,7 +110,7 @@ export function Updates() {
           role="switch"
           aria-label={downloadLabel}
           disabled={!automatic || !prefs.checks}
-          checked={automatic && prefs.checks && prefs.downloads}
+          checked={automatic && prefs.downloads}
           onChange={(e) => center.setDownloads(e.target.checked)}
         />
       </div>
@@ -125,18 +118,89 @@ export function Updates() {
         <div className="settingsCopy">
           {t("Check now")}
           <small role="status">
-            {!desktop ? t("Open the desktop app to use this feature.") : last}
+            <LastCheck last={prefs.current === view.current ? prefs.last : 0} />
             {view.upToDate && " · " + t("TamioX is up to date.")}
           </small>
-          {!release && view.current && prefs.offered && (
+          {view.current && prefs.offered && (
             <small>
               {t("New version available")} · TamioX {prefs.offered}
             </small>
           )}
         </div>
-        <button className="settingsButton" disabled={!desktop || !!busy} onClick={() => void center.check()}>
+        {release && (
+          <button className="settingsButton" onClick={() => center.showDialog()}>
+            {t("View update")}
+          </button>
+        )}
+        <button className="settingsButton" disabled={!desktop || !!busy} onClick={() => void checkForUpdates()}>
           {busy === "checking" ? t("Checking…") : t("Check for Updates…")}
         </button>
+      </div>
+      {!view.dialog && view.error && <p role="alert" className="updateError">{t(view.error)}</p>}
+    </>
+  )
+}
+
+// GitHub notes are untrusted. Render basic Markdown as text nodes, with no
+// embedded HTML, images or links. The release page has the full formatting.
+const Notes = memo(function Notes({ text }: { text: string }) {
+  return (
+    <div className="updateNotes" tabIndex={0} dir="auto">
+      {text.split(/\r?\n/).map((line, index) => {
+        const heading = /^#{1,6}\s+/.test(line)
+        const body = line.replace(/^#{1,6}\s+/, "").replace(/^\s*[-*+]\s+/, "• ")
+        const content = body.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((part, i) => {
+          if (i % 2 === 0) return part
+          if (part.startsWith("`")) return <code key={i}>{part.slice(1, -1)}</code>
+          return <strong key={i}>{part.slice(2, -2)}</strong>
+        })
+        return heading ? <h3 key={index}>{content}</h3> : <div key={index}>{content}</div>
+      })}
+    </div>
+  )
+})
+
+export function UpdateDialog() {
+  const view = useSyncExternalStore(center.subscribe, center.snapshot)
+  if (view.busy === "installing")
+    return (
+      <Modal title={t("Updates")}>
+        <p className="message" role="status">{t("Verifying and installing the update…")}</p>
+      </Modal>
+    )
+  if (!view.dialog) return null
+  return (
+    <Modal title={t("Updates")} wide focusFirst={false} className="updateDialog" close={center.closeDialog}>
+      <div className="settingsPage">
+        <UpdateDetails />
+      </div>
+    </Modal>
+  )
+}
+
+function UpdateDetails() {
+  const view = useSyncExternalStore(center.subscribe, center.snapshot)
+  const { busy, received, release } = view
+  const [linkError, setLinkError] = useState(false)
+  const item = selectedPackage(view)
+  const canOpen = item?.format === "msi" || item?.format === "dmg"
+  const downloading = busy === "downloading" || busy === "cancelling"
+  return (
+    <>
+      <div className="settingsRow">
+        <div className="settingsCopy" role="status">
+          <strong>TamioX {view.current}</strong>
+          <small>
+            {busy === "checking" ? t("Checking…") : view.upToDate
+              ? t("TamioX is up to date.")
+              : <LastCheck last={view.prefs.current === view.current ? view.prefs.last : 0} />}
+          </small>
+        </div>
+        {!release && !busy && (
+          <button className="settingsButton" onClick={() => void checkForUpdates()}>
+            {t("Check for Updates…")}
+          </button>
+        )}
       </div>
       {release && (
         <div className="settingsRow updateRelease">
@@ -161,10 +225,11 @@ export function Updates() {
               {t("Could not open the release notes.")}
             </p>
           )}
-          {release.notes && (
-            <div className="updateNotes" tabIndex={0} dir="auto">
-              {release.notes}
-            </div>
+          {release.notes && <Notes text={release.notes} />}
+          {release.notesTruncated && (
+            <small className="updateGuidance">
+              {t("Open Release Notes to read the full text.")}
+            </small>
           )}
           {item ? (
             <>
@@ -196,7 +261,9 @@ export function Updates() {
               </details>
               {item.ready && (
                 <small className="updateGuidance">
-                  {t("The checksum confirms file integrity. It does not verify the publisher’s signature.")}
+                  {release.signed
+                    ? t("The publisher’s signature and the package checksum are verified.")
+                    : t("The checksum confirms file integrity. It does not verify the publisher’s signature.")}
                   {item.format === "appimage" &&
                     " " +
                       t(
@@ -205,6 +272,17 @@ export function Updates() {
                   {item.format === "deb" &&
                     " " + t("Open the DEB in your system package manager to install it.")}
                 </small>
+              )}
+              {item.ready && release.signed && release.canInstallOnQuit && item.format === "dmg" && (
+                <label className="updateInstall">
+                  <input
+                    type="checkbox"
+                    checked={view.installOnQuit}
+                    disabled={!!busy}
+                    onChange={(event) => center.setInstallOnQuit(event.target.checked)}
+                  />
+                  {t("Install this version when I quit TamioX")}
+                </label>
               )}
               {downloading && (
                 <div className="updateProgress">

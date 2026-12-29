@@ -7,6 +7,23 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_void, CStr};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn tx_desktop_focus(window: *mut c_void);
+    fn tx_desktop_appearance(window: *mut c_void, theme: u8, glass: bool);
+    fn tx_build_number() -> *mut c_char;
+    fn tx_native_alert(
+        window: *mut c_void,
+        data: *const u8,
+        size: usize,
+        context: *mut c_void,
+        complete: extern "C" fn(*mut c_void, bool),
+    );
+}
+
 #[derive(Default)]
 pub struct Desktop {
     pub closing: AtomicBool,
@@ -17,6 +34,8 @@ pub struct Desktop {
 pub fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
+        let was_hidden = !window.is_visible().unwrap_or(true);
+        #[cfg(target_os = "macos")]
         {
             let _ = app.set_dock_visibility(true);
             let _ = app.show();
@@ -24,12 +43,87 @@ pub fn show(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        #[cfg(target_os = "macos")]
+        if was_hidden {
+            let _ = app.run_on_main_thread(move || {
+                if let Ok(native) = window.ns_window() {
+                    // AppKit retains the visible window for the next run loop.
+                    unsafe { tx_desktop_focus(native) };
+                }
+            });
+        }
     }
 }
 
 pub fn ask_quit(app: &AppHandle) {
+    // AppKit can ask for confirmation while the main window stays hidden.
+    #[cfg(not(target_os = "macos"))]
     show(app);
     let _ = app.emit("app-quit", ());
+}
+
+#[tauri::command]
+pub fn build_number() -> String {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // The bridge returns a newly allocated UTF-8 copy of CFBundleVersion.
+        let value = tx_build_number();
+        if !value.is_null() {
+            let number = CStr::from_ptr(value).to_string_lossy().into_owned();
+            libc::free(value.cast());
+            return number;
+        }
+    }
+    String::new()
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Alert {
+    title: String,
+    body: String,
+    label: String,
+    cancel: Option<String>,
+    paste: Option<Value>,
+    #[serde(default)]
+    danger: bool,
+}
+
+#[tauri::command]
+pub async fn native_alert(window: WebviewWindow, alert: Alert) -> Reply<bool> {
+    if window.label() != "main" || alert.label.trim().is_empty() {
+        return Err("Invalid alert".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use tokio::sync::oneshot;
+        extern "C" fn complete(context: *mut c_void, answer: bool) {
+            // AppKit invokes the completion exactly once, on dismissal.
+            let sender = unsafe { Box::from_raw(context.cast::<oneshot::Sender<bool>>()) };
+            let _ = sender.send(answer);
+        }
+        let data = serde_json::to_vec(&alert).map_err(|e| e.to_string())?;
+        let (sender, answer) = oneshot::channel();
+        let app = window.app_handle().clone();
+        app.run_on_main_thread(move || {
+            if let Ok(native) = window.ns_window() {
+                // The bridge decodes the JSON synchronously, then retains only
+                // the completion context until the user answers the sheet.
+                unsafe {
+                    tx_native_alert(
+                        native,
+                        data.as_ptr(),
+                        data.len(),
+                        Box::into_raw(Box::new(sender)).cast(),
+                        complete,
+                    );
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        answer.await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Native alerts require macOS.".into())
 }
 
 #[tauri::command]
@@ -81,7 +175,7 @@ fn validate(changes: &Value) -> Result<()> {
                     })
             }),
             "timeout" => matches!(v.as_u64(), Some(2..=30)),
-            "interval" => matches!(v.as_u64(), Some(3 | 5 | 10 | 15 | 30 | 60)),
+            "interval" => matches!(v.as_u64(), Some(3..=3600)),
             "font" => v.as_f64().is_some_and(|size| (4.0..=144.0).contains(&size)),
             "theme" => matches!(v.as_str(), Some("system" | "light" | "dark")),
             "language" => matches!(v.as_str(), Some("system" | "zh" | "en")),
@@ -100,6 +194,7 @@ pub async fn set_preferences(app: AppHandle, changes: Value) -> Reply<()> {
     blocking(move || {
         validate(&changes)?;
         let pause = changes.get("monitor").and_then(Value::as_bool) == Some(false);
+        let interval = changes.get("interval").and_then(Value::as_u64);
         let catalog = store(&app)?.update(move |v| {
             let mut current = v
                 .local
@@ -117,6 +212,10 @@ pub async fn set_preferences(app: AppHandle, changes: Value) -> Reply<()> {
         if pause {
             app.state::<crate::monitor::LiveMetrics>()
                 .disable_background(&catalog);
+        }
+        if let Some(seconds) = interval {
+            app.state::<crate::monitor::LiveMetrics>()
+                .set_interval(seconds);
         }
         Ok(())
     })
@@ -140,8 +239,11 @@ pub(crate) fn clipboard<T>(
 }
 
 #[tauri::command]
-pub fn clipboard_write(window: WebviewWindow, text: String) -> Reply<()> {
-    clipboard(&window, |c| c.set_text(text))
+pub fn clipboard_write(window: WebviewWindow, text: String, html: Option<String>) -> Reply<()> {
+    clipboard(&window, |c| match html {
+        Some(markup) => c.set_html(markup, (!text.is_empty()).then_some(text)),
+        None => c.set_text(text),
+    })
 }
 
 #[tauri::command]
@@ -153,24 +255,44 @@ pub fn clipboard_read(window: WebviewWindow) -> Reply<String> {
 }
 
 #[tauri::command]
-pub fn set_glass(window: WebviewWindow, enabled: bool) -> Reply<()> {
+pub fn set_glass(window: WebviewWindow, enabled: bool, theme: Option<String>) -> Reply<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = theme;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         use tauri::window::{Effect, EffectsBuilder};
         #[cfg(target_os = "macos")]
-        let settings = EffectsBuilder::new()
-            .effect(Effect::Sidebar)
-            .state(tauri::window::EffectState::Active);
+        let effects = {
+            let appearance = match theme.as_deref() {
+                Some("light") => 1,
+                Some("dark") => 2,
+                _ => 0,
+            };
+            let native = window.ns_window().map_err(|e| e.to_string())?;
+            // Tauri dispatches synchronous desktop commands on the main thread.
+            unsafe { tx_desktop_appearance(native, appearance, enabled) };
+            Some(
+                EffectsBuilder::new()
+                    .effect(if enabled {
+                        Effect::HudWindow
+                    } else {
+                        Effect::UnderWindowBackground
+                    })
+                    .state(tauri::window::EffectState::FollowsWindowActiveState)
+                    .build(),
+            )
+        };
         #[cfg(target_os = "windows")]
-        let settings =
-            EffectsBuilder::new().effect(if windows_version::OsVersion::current().build >= 22000 {
-                Effect::Mica
-            } else {
-                Effect::Acrylic
-            });
-        window
-            .set_effects(enabled.then(|| settings.build()))
-            .map_err(|e| e.to_string())?;
+        let effects = enabled.then(|| {
+            EffectsBuilder::new()
+                .effect(if windows_version::OsVersion::current().build >= 22000 {
+                    Effect::Mica
+                } else {
+                    Effect::Acrylic
+                })
+                .build()
+        });
+        window.set_effects(effects).map_err(|e| e.to_string())?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = (window, enabled);

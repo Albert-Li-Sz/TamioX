@@ -1,5 +1,5 @@
-import { useState } from "react"
-import { ChevronRight, Plus } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { ChevronRight } from "lucide-react"
 import { call, edit, t } from "./api"
 import {
   newHost,
@@ -13,28 +13,14 @@ import {
   type Kind,
   type Snippet,
 } from "./model"
-import {
-  Choices,
-  CommentField,
-  multiline,
-  CopyButton,
-  GroupField,
-  SecretField,
-  readText,
-  useEditorAction,
-} from "./EditorControls"
-import {
-  AgentFields,
-  KeyFields,
-  authorize,
-  copyablePublicKey,
-  inspectKey,
-  readSecret,
-} from "./EditorCredentials"
+import { CommentField, multiline, GroupField, readText, useEditorAction } from "./EditorControls"
+import { ServerCredentials, authorize, readSecret } from "./EditorCredentials"
 import { EditorFrame } from "./EditorFrame"
 import { IdentityForm } from "./EditorIdentity"
 import { ForwardEditor, SnippetEditor } from "./EditorTools"
 import { validEndpoint, validPort } from "./editorCommands"
+import { credentialProblem, serverAuth, serverTags, startVerification } from "./serverEditorModel"
+import { isLoginFailure } from "./sshDiagnostics"
 
 export { Modal } from "./EditorFrame"
 export { IdentityForm } from "./EditorIdentity"
@@ -48,6 +34,7 @@ export type EditorProps = {
   startForward?: (rule: Forward, catalog: Catalog) => void
   boundPort?: number
   onCatalogChange?: (catalog: Catalog) => void
+  onIdentityCreated?: (id: string) => void
 }
 export function Editor(props: EditorProps) {
   const {
@@ -61,6 +48,7 @@ export function Editor(props: EditorProps) {
       return (
         <IdentityForm
           identity={item as Identity | undefined}
+          created={props.onIdentityCreated}
           close={close}
           catalog={catalog}
           done={(next) => done(next)}
@@ -76,6 +64,18 @@ export function Editor(props: EditorProps) {
 }
 
 type Verification = { fingerprint: string; banner: string; catalog?: Catalog }
+
+function ServerError({ message }: { message: string }) {
+  const ref = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest" })
+  }, [message])
+  return (
+    <small ref={ref} className="error serverError" role="alert">
+      {message}
+    </small>
+  )
+}
 
 function ServerEditor({
   original,
@@ -94,31 +94,35 @@ function ServerEditor({
     original?.auth ?? initial?.auth ?? (firstKey ? "identity" : "password"),
   )
   const [identityId, setIdentityId] = useState(base.identity || firstKey?.id || "")
+  const [keyValid, setKeyValid] = useState(original?.auth === "key")
   const [newIdentity, setNewIdentity] = useState(false)
   const [address, setAddress] = useState(base.address)
   const [username, setUsername] = useState(original?.username ?? initial?.username ?? "")
   const [port, setPort] = useState(String(base.port))
   const [connecting, setConnecting] = useState(false)
+  const [problem, setProblem] = useState<{ login: boolean; message: string }>()
+  const verification = useRef<ReturnType<typeof startVerification<Verification>> | undefined>(undefined)
+  useEffect(
+    () => () => {
+      const request = verification.current
+      verification.current = undefined
+      if (request) void request.cancel().catch(() => {})
+    },
+    [],
+  )
   const [open, setOpen] = useState(
     !!(base.startup || base.folder || base.comment || base.proxy || base.integration),
   )
   const identity = auth === "identity" ? identities.find((i) => i.id === identityId) : undefined
   const defaultUser = auth === "auto" ? "" : identity?.username || "root"
-  const quickEntry = /@|^ssh\s|^[^:]+:\d+$/i.test(address.trim()) ? quick(address) : null
+  const quickEntry = /@|^ssh\s|:\d+$/i.test(address.trim()) ? quick(address, Number(port)) : null
   const target = quickEntry?.address ?? address.trim().replace(/^\[([^\]]+)\]$/, "$1")
-  const valid =
-    validEndpoint(target) &&
-    validPort(Number(port)) &&
-    auth !== "pending" &&
-    (auth !== "identity" || identity)
+  const loginName = (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser
+  const valid = validEndpoint(target) && validPort(Number(port)) && (auth !== "key" || keyValid)
   const disabled = action.busy || !valid
-  const automatic = identities
-    .filter((i) => i.automatic)
-    .map((i) => i.name)
-    .sort((a, b) => a.localeCompare(b))
 
   function parseAddress(value: string) {
-    const parsed = quick(value)
+    const parsed = quick(value, Number(port))
     if (!parsed?.address || !parsed.port) return false
     setAddress(parsed.address)
     if (value.includes("@")) setUsername(parsed.username ?? "")
@@ -126,8 +130,43 @@ function ServerEditor({
     return true
   }
 
+  async function verify(params: Record<string, unknown>) {
+    const request = startVerification(
+      (requestId) => call<Verification>("verify_host", { ...params, requestId }),
+      (requestId) => call<boolean>("cancel_verify_host", { requestId }),
+    )
+    verification.current = request
+    try {
+      const result = await request.result
+      if (request === verification.current) return result
+    } catch (error) {
+      if (request === verification.current) {
+        const message = String(error)
+        setProblem({ login: isLoginFailure(message) || credentialProblem(message), message: t(message) })
+      }
+    } finally {
+      if (request === verification.current) verification.current = undefined
+    }
+  }
+
   async function submit(data: FormData, intent: string) {
     if (!valid) return
+    setProblem(undefined)
+    const secret = readSecret(data, auth)
+    const method = serverAuth(auth, original?.auth, !!secret, !!identity)
+    if (intent === "connect" && method === "pending") {
+      setProblem({
+        login: true,
+        message: t(
+          auth === "password"
+            ? "Enter a password to connect, or save this server and set up login later."
+            : auth === "identity"
+              ? "Choose an identity"
+              : "Choose an authentication method before connecting.",
+        ),
+      })
+      return
+    }
     // Monitoring and pinning may update the catalog while this sheet is open.
     const current = original && catalog.hosts.find((h) => h.id === original.id)
     const host: Host = {
@@ -135,10 +174,10 @@ function ServerEditor({
       name: readText(data, "name") || target,
       group: readText(data, "group"),
       address: target,
-      tags: readText(data, "tags"),
-      username: (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser,
+      tags: serverTags(readText(data, "tags")),
+      username: loginName,
       port: quickEntry?.port ?? Number(port),
-      auth,
+      auth: method,
       identity: identity?.id ?? "",
       folder: readText(data, "folder"),
       comment: multiline(data, "comment", base.comment),
@@ -148,16 +187,11 @@ function ServerEditor({
       agentSocket: readText(data, "agentSocket"),
       agentKey: readText(data, "agentKey"),
     }
-    if (host.address !== base.address || host.port !== base.port) {
-      host.banner = ""
-      host.lastUsed = 0
-    }
     if (/PRIVATE KEY-----/i.test(host.agentKey ?? "")) throw t("Use only a public key in this field.")
-    const secret = readSecret(data, auth)
     if (
       original &&
       ["key", "password"].includes(original.auth) &&
-      original.auth !== auth &&
+      original.auth !== method &&
       !(await action.ask({
         title: t("Replace the saved credential?"),
         body: t("The previous credential will be removed from this server when you save."),
@@ -175,7 +209,8 @@ function ServerEditor({
     setConnecting(true)
     try {
       const params = { host, secret, trustProxy }
-      let result = await call<Verification>("verify_host", params)
+      let result = await verify(params)
+      if (!result) return
       if (!result.catalog) {
         const { fingerprint } = result
         if (!fingerprint) throw t("No server fingerprint")
@@ -197,7 +232,8 @@ function ServerEditor({
           action: t("Trust and connect"),
         })
         if (!yes) return
-        result = await call<Verification>("verify_host", { ...params, fingerprint })
+        result = await verify({ ...params, fingerprint })
+        if (!result) return
       }
       const saved = result.catalog?.hosts.find((h) => h.id === host.id)
       if (!result.catalog || !saved)
@@ -213,13 +249,21 @@ function ServerEditor({
       <EditorFrame
         title={t(original ? "Edit Server" : "New Server")}
         action={action}
+        server={original ? "edit" : "new"}
         confirmClose
+        changed={() => setProblem(undefined)}
         close={close}
         submit={submit}
+        cancelSubmit={connecting ? async () => verification.current?.cancel() ?? false : undefined}
         submitting={connecting ? t("Connecting…") : undefined}
         footer={
           <>
-            <button type="submit" disabled={disabled} className="border" title={t("Save without connecting")}>
+            <button
+              type="submit"
+              disabled={disabled}
+              className="border"
+              title={t("Save without connecting") + (navigator.platform.startsWith("Mac") ? " (⌘S)" : " (Ctrl+S)")}
+            >
               {t("Save")}
             </button>
             <button
@@ -227,14 +271,16 @@ function ServerEditor({
               disabled={disabled}
               value="connect"
               className="primary"
-              title={t("Check the connection, save, and open a terminal")}
+              title={t("Check the connection, save, and open a terminal") + " (↩)"}
             >
               {t("Connect")}
             </button>
           </>
         }
       >
+        <input type="hidden" name="auth" value={auth} />
         <input
+          name="address"
           aria-label={t("Address")}
           required
           className="address"
@@ -265,6 +311,7 @@ function ServerEditor({
         {target && !validEndpoint(target) && (
           <small className="danger">{t("Enter an IP address or hostname.")}</small>
         )}
+        {problem && !problem.login && <ServerError message={problem.message} />}
         <fieldset className="serverFields">
           <legend>{t("General")}</legend>
           <label>
@@ -278,7 +325,7 @@ function ServerEditor({
           <GroupField items={catalog.hosts} value={base.group} placeholder="None" />
           <label>
             {t("Tags")}
-            <input name="tags" placeholder="prod, tokyo" defaultValue={base.tags} />
+            <input name="tags" placeholder="prod, tokyo" defaultValue={serverTags(base.tags)} />
           </label>
         </fieldset>
         <fieldset className="serverFields">
@@ -310,106 +357,20 @@ function ServerEditor({
             </span>
           </label>
         </fieldset>
-        <fieldset className="serverFields">
-          <legend>{t("Credentials")}</legend>
-          {auth === "pending" && (
-            <p className="danger">{t("Choose an authentication method before connecting.")}</p>
-          )}
-          <div className="editorControl">
-            <span>{t("Sign in with")}</span>
-            <Choices
-              label="Sign in with"
-              options={[
-                ["password", "Password"],
-                ["key", "SSH key"],
-                ["identity", "Identity"],
-                ["agent", "Agent"],
-                ["auto", "Auto"],
-                ["none", "None"],
-              ]}
-              selected={auth}
-              select={(value) => setAuth(value)}
-            />
-          </div>
-          {auth === "password" && (
-            <>
-              <SecretField retain={original?.auth === "password"} />
-              <small>{t("Kept with this server only.")}</small>
-            </>
-          )}
-          {auth === "key" && (
-            <>
-              <KeyFields original={original} action={action} />
-              <div className="editorIndent">
-                <button type="button" className="border" onClick={() => setNewIdentity(true)}>
-                  <Plus />
-                  {t("New Key…")}
-                </button>
-              </div>
-            </>
-          )}
-          {auth === "identity" && (
-            <>
-              <div className="editorControl">
-                <span>{t("Identity")}</span>
-                <div className="editorLine">
-                  <select
-                    aria-label={t("Identity")}
-                    className="grow"
-                    required
-                    value={identity?.id ?? ""}
-                    onChange={(e) => setIdentityId(e.target.value)}
-                  >
-                    <option value="">{t("Choose an identity")}</option>
-                    {identities.map((i) => (
-                      <option value={i.id} key={i.id}>
-                        {i.name} · {t(i.auth)}
-                      </option>
-                    ))}
-                  </select>
-                  <button type="button" className="border" onClick={() => setNewIdentity(true)}>
-                    <Plus />
-                    {t("New Key…")}
-                  </button>
-                </div>
-              </div>
-              {identity && (
-                <div className="editorLine editorIndent wrap">
-                  <small>{t("Shared across servers.")}</small>
-                  {copyablePublicKey(identity.publicKey) ? (
-                    <CopyButton value={identity.publicKey} label="Copy Public Key" />
-                  ) : (
-                    identity.auth === "key" && (
-                      <button
-                        type="button"
-                        className="border"
-                        onClick={() => void action.run(() => inspectKey(action, identity.id))}
-                      >
-                        {t("Show public key")}
-                      </button>
-                    )
-                  )}
-                </div>
-              )}
-            </>
-          )}
-          {auth === "agent" && <AgentFields original={original} action={action} />}
-          {auth === "none" && (
-            <small>
-              {t("Use only if the server lets you sign in without a password or key, such as Tailscale SSH.")}
-            </small>
-          )}
-          {auth === "auto" && (
-            <div className="editorIndent editorStack">
-              <small>
-                {t(
-                  "Try approved identities in name order. Leave the username blank to use each identity’s username.",
-                )}
-              </small>
-              <div>{automatic.join(", ") || t("No identities allow automatic sign-in.")}</div>
-            </div>
-          )}
-        </fieldset>
+        <ServerCredentials
+          auth={auth}
+          setAuth={setAuth}
+          identity={identity}
+          catalog={identityCatalog ?? catalog}
+          setIdentityId={setIdentityId}
+          createIdentity={() => setNewIdentity(true)}
+          original={original}
+          action={action}
+          username={loginName}
+          address={target}
+          onKeyValidity={setKeyValid}
+          error={problem?.login && <ServerError message={problem.message} />}
+        />
         <details className="serverAdvanced" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
           <summary>
             <ChevronRight />
@@ -431,7 +392,7 @@ function ServerEditor({
                 ))}
               </select>
             </label>
-            <CommentField value={base.comment} />
+            <CommentField value={base.comment} compact />
             <label>
               {t("Proxy command")}
               <input

@@ -8,6 +8,15 @@ export function selectedRange(order: string[], anchor: string, target: string) {
   return order.slice(Math.min(a, b), Math.max(a, b) + 1)
 }
 
+export function rowTarget(order: string[], current: string, key: string) {
+  const index = order.indexOf(current)
+  if (index < 0) return
+  if (key === "Home") return order[0]
+  if (key === "End") return order.at(-1)
+  if (key === "ArrowUp") return order[Math.max(index - 1, 0)]
+  if (key === "ArrowDown") return order[Math.min(index + 1, order.length - 1)]
+}
+
 // Select All in a filtered picker should leave choices from previous searches intact.
 export function toggleVisible(selected: Set<string>, visible: { id: string }[]) {
   const next = new Set(selected)
@@ -20,13 +29,44 @@ export function toggleVisible(selected: Set<string>, visible: { id: string }[]) 
 }
 
 export function matchesHost(host: Host, query: string) {
-  const fields = [host.name, host.address, host.username, host.port, host.group, host.tags, host.comment]
-  const haystack = fields.join(" ").toLocaleLowerCase()
-  return query
-    .trim()
-    .toLocaleLowerCase()
-    .split(/\s+/)
-    .every((part) => haystack.includes(part))
+  const phrase = query.trim().toLowerCase()
+  if (!phrase) return true
+  const fields = [
+    host.name, host.address, String(host.port), host.group, host.comment, host.banner, host.proxy,
+    ...host.tags.split(","),
+  ]
+  return fields.some((field) => field?.toLowerCase().includes(phrase))
+}
+
+// Reserve space for the name, endpoint and actions first. A skipped wide
+// column can leave enough room for a narrower one later in the table.
+export function serverColumns(width: number) {
+  let room = width - (180 + 150 + 220 + 24)
+  function fits(column: number) {
+    if (room < column) return false
+    room -= column
+    return true
+  }
+  return {
+    cpu: fits(70),
+    memory: fits(70),
+    disk: fits(70),
+    network: fits(150),
+    identity: fits(130),
+    last: fits(110),
+  }
+}
+
+export function serverRate(bytes?: number) {
+  if (bytes == null || !Number.isFinite(bytes)) return "—"
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"]
+  let value = Math.max(0, bytes)
+  let unit = 0
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000
+    unit++
+  }
+  return (unit === 0 || value >= 100 ? Math.round(value) : value.toFixed(1)) + " " + units[unit] + "/s"
 }
 
 export function hostPort(name: string, port: number) {

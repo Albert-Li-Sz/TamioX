@@ -14,7 +14,8 @@ import {
   X,
 } from "lucide-react"
 import { stream, t } from "./api"
-import { bytes, type Host } from "./model"
+import type { Host } from "./model"
+import { fileSize } from "./fileTableModel"
 import { displayName, getPreferences } from "./preferences"
 import { dragFiles, notifyTransfer, revealLocal } from "./fileNative"
 import {
@@ -25,7 +26,16 @@ import {
   type FileLocation,
   type VerifiedTargets,
 } from "./fileOperations"
-import { TransferQueue, activeTransfer, secondsLeft, type TransferJob } from "./fileQueue"
+import {
+  TransferQueue,
+  activeTransfer,
+  clearable,
+  retryable,
+  secondsLeft,
+  transferArguments,
+  transferPhase,
+  type TransferJob,
+} from "./fileQueue"
 
 // Account selection can change on the backend even when the catalog's
 // username is blank. Drop every reference to the rejected SFTP session.
@@ -60,8 +70,10 @@ export function fileError(message: string) {
 }
 
 export const transfers = new TransferQueue(
-  ({ id, from, to, entry, collision, moveItem }, onEvent) =>
-    stream("transfer", id, { from, to, name: entry.name, collision, moveItem }, onEvent),
+  (job, onEvent) =>
+    stream("transfer", job.id, transferArguments(job), (event) => {
+      if (event.type === "progress" || event.type === "status" || event.type === "end") onEvent(event)
+    }),
   (job, batchSucceeded) => {
     if (sessionRejected(job.error)) {
       revokeSession(job.from, job.to)
@@ -85,19 +97,17 @@ export function cancelTransfers(owner?: string) {
 }
 
 export async function stopTransfersForQuit(): Promise<void> {
-  const stopping = new Set(
-    transfers
-      .snapshot()
-      .filter(activeTransfer)
-      .map((job) => job.id),
-  )
   const stopped = await transfers.cancelAndWait(getPreferences().timeout * 1000)
   if (!stopped)
     throw t("Transfers are still stopping. Keep this window open and try quitting again after they finish.")
-  // Recovery instructions include the path to a retained backup. Don't lose
-  // that path if rollback failed while the window was about to close.
-  const warnings = transfers.snapshot().filter((job) => stopping.has(job.id) && job.error?.includes("\n"))
-  if (warnings.length) throw warnings.map((job) => fileError(job.error!)).join("\n\n")
+  checkTransferRecovery()
+}
+
+// An invalidated transfer can finish cleanup after its pane has closed.
+// Surface its recovery instructions even when no transfers remain active.
+export function checkTransferRecovery() {
+  const notices = transfers.takeNotices()
+  if (notices.length) throw notices.map(fileError).join("\n\n")
 }
 
 type Report = (error: unknown) => void
@@ -133,9 +143,19 @@ export function folderTitle(hosts: Host[], id: string | null) {
   return id === null ? t("Local") : host ? displayName(host) : t("Remote")
 }
 
+export function CompactName({ name }: { name: string }) {
+  // Virtualized rows need a fixed height. Keep the complete name scrollable
+  // and expose it in the tooltip for mouse navigation.
+  return (
+    <bdi className="fb-compact-name" title={name} aria-label={name}>
+      {name}
+    </bdi>
+  )
+}
+
 function speedText(job: TransferJob) {
   const seconds = secondsLeft(job)
-  const rate = bytes(Math.round(job.speed)) + "/s"
+  const rate = fileSize(Math.round(job.speed)) + "/s"
   if (!seconds) return rate
   const format = (n: number) => n.toString().padStart(2, "0")
   const duration = [Math.floor(seconds / 60) % 60, seconds % 60].map(format)
@@ -144,11 +164,14 @@ function speedText(job: TransferJob) {
 }
 
 function Progress({ job }: { job: TransferJob }) {
+  const phase = transferPhase(job)
+  if (phase !== "copying")
+    return <span className="fb-pace">{t(phase === "moving" ? "Moving folder…" : "Scanning folder…")}</span>
   const percent = job.total > 0 ? Math.min(100, Math.floor((100 * job.sent) / job.total)) : undefined
   return (
     <>
       <progress aria-label={t("Transfer progress")} max={100} value={percent} />
-      <span className="fb-pace">{percent === undefined ? "—" : percent + "%"}</span>
+      <span className="fb-pace fb-percent">{percent === undefined ? "—" : percent + "%"}</span>
       <span className="fb-pace">{speedText(job)}</span>
     </>
   )
@@ -157,7 +180,8 @@ function Progress({ job }: { job: TransferJob }) {
 function jobStatus(job: TransferJob) {
   switch (job.state) {
     case "running":
-      return bytes(job.sent) + (job.total ? " / " + bytes(job.total) : "")
+      if (transferPhase(job) !== "copying") return t("Folder")
+      return fileSize(job.sent) + (job.total ? " / " + fileSize(job.total) : "")
     case "queued":
       return t("Queued")
     case "skipped":
@@ -169,12 +193,15 @@ function jobStatus(job: TransferJob) {
     case "failed":
       return t("Transfer failed") + " · " + fileError(job.error || "Failed")
     case "done":
-      return t(job.exported ? "Ready to drag" : "Complete") + " · " + bytes(job.total || job.sent)
+      if (job.warnings?.length) return t("Completed with warnings")
+      if (job.moveItem && job.entry.dir) return t("Folder moved")
+      return t(job.exported ? "Ready to drag" : "Complete") + " · " + fileSize(job.total || job.sent)
   }
 }
 
 function JobIcon({ job }: { job: TransferJob }) {
   if (job.state === "failed") return <TriangleAlert className="danger" />
+  if (job.warnings?.length) return <TriangleAlert className="fb-warning" />
   if (job.state === "done") return <CheckCircle2 className="fb-done" />
   if (job.state === "cancelled" || job.state === "skipped") return <CircleX />
   if (job.moveItem) return <CornerDownRight className="accent" />
@@ -189,32 +216,42 @@ type TransferBarProps = {
   report: Report
   expanded: boolean
   toggle: () => void
-  retry: (job: TransferJob) => void
+  retry: (jobs: TransferJob[]) => void
 }
 
 export function TransferBar({ hosts, targets, report, expanded, toggle, retry }: TransferBarProps) {
   const snapshots = useSyncExternalStore(transfers.subscribe, transfers.snapshot)
   const jobs = snapshots.filter((job) => !job.invalidated && validTransfer(job, targets))
   const [scroll, setScroll] = useState(0)
-  if (!jobs.length) return null
+  const notices = transfers.hasNotices()
+  if (!jobs.length && !notices) return null
   const active = jobs.filter(activeTransfer)
   const running = active.find((job) => job.state === "running") ?? active[0]
   const failed = jobs.some((job) => job.state === "failed")
-  const count = active.length
-  const rows = expanded ? [...active, ...jobs.filter((job) => !activeTransfer(job)).reverse()] : []
+  const rows = expanded ? [...jobs].reverse() : []
   const start = Math.max(0, Math.min(rows.length - 5, Math.floor(scroll / 50)) - 3)
   const end = Math.min(rows.length, start + 12)
   const summary = failed
     ? t("Some transfers failed")
-    : jobs.some((j) => j.state === "cancelled" || j.state === "skipped")
-      ? t("Transfers finished")
-      : t("All done")
+    : notices || jobs.some((j) => j.warnings?.length)
+      ? t("Check file transfer warnings")
+      : jobs.some((j) => j.state === "cancelled" || j.state === "skipped")
+        ? t("Transfers finished")
+        : t("All done")
   return (
     <div className="fb-queue" aria-label={t("Transfers")}>
       {expanded && (
         <div className="fb-jobs" onScroll={(e) => setScroll(e.currentTarget.scrollTop)}>
           <div style={{ height: rows.length * 50, paddingTop: start * 50 }}>
             {rows.slice(start, end).map((job) => {
+              const cancellable =
+                job.sharedBatch &&
+                activeTransfer(job) &&
+                active.some((other) => other !== job && other.batch === job.batch)
+              const retryBatch =
+                job.sharedBatch && retryable(job)
+                  ? jobs.filter((other) => other.batch === job.batch && retryable(other))
+                  : []
               const destination = child(job.to, job.targetName ?? job.entry.name)
               const to = folderTitle(hosts, job.to.host)
               const from = folderTitle(hosts, job.from.host)
@@ -228,12 +265,19 @@ export function TransferBar({ hosts, targets, report, expanded, toggle, retry }:
                   : destination)
               return (
                 <div className="fb-job" key={job.id}>
-                  {job.error ? (
+                  {job.error || job.warnings?.length ? (
                     <button
                       className="icon"
-                      title={t("Show error details")}
-                      aria-label={t("Show error details")}
-                      onClick={() => report(job.error)}
+                      title={t(job.error ? "Show error details" : "Check file transfer warnings")}
+                      aria-label={t(job.error ? "Show error details" : "Check file transfer warnings")}
+                      onClick={() => {
+                        transfers.takeNotices(job.id)
+                        report(
+                          [...(job.error ? [job.error] : []), ...(job.warnings ?? [])]
+                            .map(fileError)
+                            .join("\n\n"),
+                        )
+                      }}
                     >
                       <JobIcon job={job} />
                     </button>
@@ -260,9 +304,19 @@ export function TransferBar({ hosts, targets, report, expanded, toggle, retry }:
                       </button>
                     </>
                   )}
-                  {(job.state === "cancelled" || job.state === "failed") && (
-                    <button className="border" onClick={() => retry(job)}>
+                  {retryable(job) && (
+                    <button className="border" onClick={() => retry([job])}>
                       {t("Retry")}
+                    </button>
+                  )}
+                  {retryable(job) && retryBatch.length > 1 && (
+                    <button className="border" onClick={() => retry(retryBatch)}>
+                      {t("Retry batch")}
+                    </button>
+                  )}
+                  {cancellable && (
+                    <button className="border" onClick={() => transfers.cancelBatch(job.batch)}>
+                      {t("Cancel batch")}
                     </button>
                   )}
                   {activeTransfer(job) ? (
@@ -296,16 +350,26 @@ export function TransferBar({ hosts, targets, report, expanded, toggle, retry }:
             toggle()
           }}
           aria-expanded={expanded}
+          disabled={!jobs.length}
         >
           {expanded ? <ChevronDown /> : <ChevronUp />}
-          {t("Transfers")} ({count ? count + "/" : ""}
-          {jobs.length})
+          {t("Transfers")} ({jobs.length})
         </button>
+        {notices && (
+          <button
+            className="icon fb-warning"
+            title={t("Check file transfer warnings")}
+            aria-label={t("Check file transfer warnings")}
+            onClick={() => report(transfers.takeNotices().map(fileError).join("\n\n"))}
+          >
+            <TriangleAlert />
+          </button>
+        )}
         {running ? (
           <>
             <JobIcon job={running} />
-            <span className="fb-job-name" title={running.currentFile || running.entry.name}>
-              {running.currentFile || running.entry.name}
+            <span className="fb-job-name">
+              <CompactName name={running.currentFile || running.entry.name} />
             </span>
             {running.state === "running" ? <Progress job={running} /> : <span>{jobStatus(running)}</span>}
             <button
@@ -324,7 +388,7 @@ export function TransferBar({ hosts, targets, report, expanded, toggle, retry }:
               {summary}
             </span>
             <div className="grow" />
-            <button className="border" onClick={() => transfers.clear()}>
+            <button className="border" disabled={!jobs.some(clearable)} onClick={() => transfers.clear()}>
               {t("Clear")}
             </button>
           </>

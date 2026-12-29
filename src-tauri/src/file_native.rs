@@ -68,9 +68,18 @@ fn check_paths(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn local_metadata(path: &Path) -> Result<fs::Metadata> {
+fn reveal_metadata(path: &Path) -> Result<fs::Metadata> {
     ensure!(local_path(path), INVALID);
     let meta = fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!(MISSING))?;
+    ensure!(
+        meta.is_file() || meta.is_dir() || meta.is_symlink(),
+        INVALID
+    );
+    Ok(meta)
+}
+
+fn local_metadata(path: &Path) -> Result<fs::Metadata> {
+    let meta = reveal_metadata(path)?;
     ensure!(meta.is_file() || meta.is_dir(), INVALID);
     #[cfg(windows)]
     {
@@ -203,7 +212,7 @@ pub enum LocalAction {
     Reveal,
 }
 
-fn document(path: &Path, meta: &fs::Metadata) -> bool {
+fn nonexecutable(meta: &fs::Metadata) -> bool {
     if !meta.is_file() {
         return false;
     }
@@ -213,6 +222,13 @@ fn document(path: &Path, meta: &fs::Metadata) -> bool {
         if meta.permissions().mode() & 0o111 != 0 {
             return false;
         }
+    }
+    true
+}
+
+fn document(path: &Path, meta: &fs::Metadata) -> bool {
+    if !nonexecutable(meta) {
+        return false;
     }
     // A shell's default verb may run a script, an installer or a shortcut.
     // Keep unrecognized types available via Reveal, never dispatch them here.
@@ -230,20 +246,136 @@ fn document(path: &Path, meta: &fs::Metadata) -> bool {
     DOCUMENTS.contains(&extension.as_str())
 }
 
+fn source_document(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::io::Read;
+    if !nonexecutable(meta) || meta.len() > 16 * 1024 * 1024 {
+        return false;
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "" | "xml"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "js"
+            | "css"
+            | "cpp"
+            | "c"
+            | "h"
+            | "go"
+            | "rs"
+            | "swift"
+            | "py"
+            | "java"
+            | "sql"
+            | "env"
+            | "properties"
+    ) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let Ok(file) = crate::files::read_local_document(path) else {
+        return false;
+    };
+    file.take(8192).read_to_end(&mut bytes).is_ok()
+        && !bytes.contains(&0)
+        && !std::str::from_utf8(&bytes).is_err_and(|error| error.error_len().is_some())
+}
+
+fn open_source(path: &Path) -> Result<()> {
+    // Never hand source code or extensionless files to the shell's default
+    // action. Use a text editor selected by the OS or a fixed executable.
+    #[cfg(target_os = "macos")]
+    let opened = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "/System/Applications/TextEdit.app"])
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success());
+    #[cfg(target_os = "linux")]
+    let opened = [
+        "/usr/bin/gnome-text-editor",
+        "/usr/bin/gedit",
+        "/usr/bin/kate",
+        "/usr/bin/mousepad",
+    ]
+    .iter()
+    .any(|editor| {
+        Path::new(editor).is_file() && tauri_plugin_opener::open_path(path, Some(editor)).is_ok()
+    });
+    #[cfg(windows)]
+    let opened = std::env::var_os("SystemRoot").is_some_and(|root| {
+        let editor = PathBuf::from(root).join("System32").join("notepad.exe");
+        editor.is_absolute()
+            && editor.is_file()
+            && tauri_plugin_opener::open_path(path, Some(editor.to_string_lossy())).is_ok()
+    });
+    ensure!(opened, "Could not open this file in a text editor.");
+    Ok(())
+}
+
+fn reveal(path: &Path) -> Result<()> {
+    let meta = reveal_metadata(path)?;
+    const ERROR: &str = "Could not show this item in the file manager.";
+    // The opener plugin canonicalizes Unix paths and would select the link's
+    // target. Pass the original path to the file manager, even for broken links.
+    #[cfg(target_os = "macos")]
+    if meta.is_symlink() {
+        ensure!(
+            std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path)
+                .status()
+                .is_ok_and(|status| status.success()),
+            ERROR
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if meta.is_symlink() {
+        let url = tauri::Url::from_file_path(path).map_err(|_| anyhow::anyhow!(INVALID))?;
+        let shown = std::process::Command::new("/usr/bin/dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+            ])
+            .arg(format!("array:string:{}", url.as_str().replace(',', "%2C")))
+            .arg("string:")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if shown {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!(INVALID))?;
+        return tauri_plugin_opener::open_path(parent, None::<&str>)
+            .map_err(|_| anyhow::anyhow!(ERROR));
+    }
+    #[cfg(windows)]
+    let _ = meta;
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|_| anyhow::anyhow!(ERROR))
+}
+
 #[tauri::command]
 pub async fn local_file_action(path: PathBuf, action: LocalAction) -> Reply<()> {
-    blocking(move || {
-        let meta = local_metadata(&path)?;
-        match action {
-            LocalAction::Open => {
-                ensure!(document(&path, &meta), UNSAFE_OPEN);
-                tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| {
-                    anyhow::anyhow!("Could not open this file with its default application.")
-                })
+    blocking(move || match action {
+        LocalAction::Open => {
+            let meta = local_metadata(&path)?;
+            if source_document(&path, &meta) {
+                return open_source(&path);
             }
-            LocalAction::Reveal => tauri_plugin_opener::reveal_item_in_dir(path)
-                .map_err(|_| anyhow::anyhow!("Could not show this item in the file manager.")),
+            ensure!(document(&path, &meta), UNSAFE_OPEN);
+            tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| {
+                anyhow::anyhow!("Could not open this file with its default application.")
+            })
         }
+        LocalAction::Reveal => reveal(&path),
     })
     .await
 }
@@ -257,6 +389,7 @@ pub enum TransferNotice {
     Download,
     Transfer,
     Failed,
+    Warning,
 }
 
 impl TransferNotice {
@@ -266,6 +399,7 @@ impl TransferNotice {
             Self::Download => ("Download complete", "下载完成"),
             Self::Transfer => ("File transfer complete", "文件传输完成"),
             Self::Failed => ("File transfer failed", "文件传输失败"),
+            Self::Warning => ("Check file transfer warnings", "请查看文件传输警告"),
         };
         if chinese {
             zh
@@ -299,7 +433,7 @@ mod tests {
     fn notifications_accept_only_fixed_outcomes_in_both_languages() {
         let labels: serde_json::Value =
             serde_json::from_str(include_str!("../../src/i18n/file_native.json")).unwrap();
-        for code in ["upload", "download", "transfer", "failed"] {
+        for code in ["upload", "download", "transfer", "failed", "warning"] {
             let status: TransferNotice = serde_json::from_value(serde_json::json!(code)).unwrap();
             assert_eq!(labels[status.message(false)], status.message(true));
         }
@@ -359,6 +493,20 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_source_documents_can_only_use_a_text_editor() {
+        let (_dir, root) = export_folder().unwrap();
+        for name in ["notes.ts", "chart.XML", "LICENSE", ".env"] {
+            let file = root.join(name);
+            fs::write(&file, b"example").unwrap();
+            let meta = local_metadata(&file).unwrap();
+            assert!(source_document(&file, &meta));
+            assert!(!document(&file, &meta));
+            fs::write(&file, b"a\0b").unwrap();
+            assert!(!source_document(&file, &meta));
+        }
+    }
+
+    #[test]
     fn only_regular_documents_can_be_opened() {
         let (_dir, root) = export_folder().unwrap();
         assert!(!document(
@@ -390,8 +538,12 @@ mod tests {
             let link = root.join("link.txt");
             symlink(&file, &link).unwrap();
             assert!(local_metadata(&link).is_err());
+            assert!(reveal_metadata(&link).unwrap().is_symlink());
             fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(!document(&file, &local_metadata(&file).unwrap()));
+            assert!(!source_document(&file, &local_metadata(&file).unwrap()));
+            fs::remove_file(file).unwrap();
+            assert!(reveal_metadata(&link).unwrap().is_symlink());
         }
     }
 

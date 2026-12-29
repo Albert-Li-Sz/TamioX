@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react"
+import { call, desktop } from "./api"
 import {
   Bug,
   ChartColumn,
@@ -58,7 +60,57 @@ export const snippetSymbols = [...icons.keys()]
 export function snippetSymbolName(symbol: string) {
   return icons.get(symbol)?.[1] ?? symbol
 }
-export function SnippetIcon({ symbol }: { symbol?: string }) {
-  const Icon = icons.get(symbol ?? "terminal")?.[0] ?? SquareTerminal
-  return <Icon aria-hidden="true" />
+
+// Share the lookup across the editor, cards and all open terminal panes.
+const images = new Map<string, Promise<string | null>>()
+function systemImage(name: string) {
+  let result = images.get(name)
+  if (!result) {
+    if (images.size >= 256) images.delete(images.keys().next().value!)
+    result = call<string | null>("snippet_symbol", { name }).catch(() => {
+      images.delete(name)
+      return null
+    })
+    images.set(name, result)
+  }
+  return result
+}
+
+export function SnippetIcon({
+  symbol,
+  fallback = SquareTerminal,
+  size = 16,
+}: {
+  symbol?: string
+  fallback?: LucideIcon
+  size?: number
+}) {
+  const name = symbol || "terminal"
+  const [image, setImage] = useState<{ name: string; mask: string }>()
+  useEffect(() => {
+    if (!desktop || !navigator.platform.startsWith("Mac") || name.length > 128) return
+    let live = true
+    void systemImage(name).then((png) => {
+      if (png && live) setImage({ name, mask: "url(data:image/png;base64," + png + ") center/contain no-repeat" })
+    })
+    return () => {
+      live = false
+    }
+  }, [name])
+  if (image?.name === name)
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          display: "block",
+          width: size,
+          height: size,
+          background: "currentColor",
+          WebkitMask: image.mask,
+          mask: image.mask,
+        }}
+      />
+    )
+  const Icon = icons.get(name)?.[0] ?? fallback
+  return <Icon aria-hidden="true" style={{ width: size, height: size }} />
 }

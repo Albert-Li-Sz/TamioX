@@ -2,6 +2,11 @@ name: Desktop
 
 on:
   workflow_dispatch:
+    inputs:
+      distribution:
+        description: Require signed release artifacts for the selected version tag
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**']
@@ -32,6 +37,28 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Validate the distribution tag and pin the update verification key
+        if: inputs.distribution
+        shell: bash
+        env:
+          UPDATE_KEY: ${{ vars.TAMIOX_UPDATE_PUBLIC_KEY }}
+          TEAM_ID: ${{ vars.TAMIOX_APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          [[ "$GITHUB_REF" == "refs/tags/v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+          node <<'JS'
+          const { createPublicKey } = require('node:crypto')
+          const encoded = process.env.UPDATE_KEY
+          const key = createPublicKey({ key: Buffer.from(encoded, 'base64'), type: 'spki', format: 'der' })
+          if (key.asymmetricKeyType !== 'ed25519' ||
+              key.export({ type: 'spki', format: 'der' }).toString('base64') !== encoded) {
+            throw Error('Expected a base64 DER Ed25519 public key')
+          }
+          JS
+          echo "TAMIOX_UPDATE_PUBLIC_KEY=$UPDATE_KEY" >> "$GITHUB_ENV"
+          echo "TAMIOX_APPLE_TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -51,10 +78,24 @@ jobs:
         if: runner.os != 'macOS'
         run: npm run package
       - name: Build DMG with an ad hoc app signature
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.distribution
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri -- build --bundles dmg
+      - name: Build macOS distribution app
+        if: runner.os == 'macOS' && inputs.distribution
+        run: npm run tauri -- build --bundles app --no-sign
+      - name: Sign with Developer ID and notarize the app and disk image
+        if: runner.os == 'macOS' && inputs.distribution
+        shell: bash
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bash .github/workflows/updates-macos.sh
       - name: Verify DMG and bundled app signature
         if: runner.os == 'macOS'
         env:
@@ -112,13 +153,71 @@ jobs:
           export WEBKIT_DISABLE_DMABUF_RENDERER=1
           dbus-run-session -- xvfb-run -a python3 "$GITHUB_WORKSPACE/scripts/test-packaged-mcp.py"
       - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.distribution }}
         with:
           path: src-tauri/target/release/bundle/${{ matrix.package }}
           archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.distribution
         with:
           path: src-tauri/target/release/bundle/appimage/*.AppImage
           archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.distribution
+        with:
+          name: candidate-${{ runner.os }}
+          path: |
+            src-tauri/target/release/bundle/${{ matrix.package }}
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 1
+
+  distribution:
+    name: Sign the checksums for all four verified packages
+    if: inputs.distribution
+    needs: desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*
+          path: candidates
+      - name: Assemble and sign the update manifest
+        env:
+          UPDATE_KEY: ${{ vars.TAMIOX_UPDATE_PUBLIC_KEY }}
+          SIGNING_KEY: ${{ secrets.TAMIOX_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir distribution
+          for suffix in aarch64.dmg x64_en-US.msi amd64.deb amd64.AppImage; do
+            name="TamioX_${GITHUB_REF_NAME#v}_$suffix"
+            mapfile -t paths < <(find candidates -type f -name "$name")
+            test "${#paths[@]}" -eq 1
+            cp "${paths[0]}" "distribution/$name"
+          done
+          cd distribution
+          sha256sum TamioX_* > SHA256SUMS
+          node <<'JS'
+          const { createPrivateKey, createPublicKey, sign, verify } = require('node:crypto')
+          const { readFileSync, writeFileSync } = require('node:fs')
+          const publicKey = createPublicKey({
+            key: Buffer.from(process.env.UPDATE_KEY, 'base64'), type: 'spki', format: 'der',
+          })
+          const privateKey = createPrivateKey(process.env.SIGNING_KEY)
+          const checksums = readFileSync('SHA256SUMS')
+          const signature = sign(null, checksums, privateKey)
+          if (publicKey.asymmetricKeyType !== 'ed25519' || !verify(null, checksums, publicKey, signature)) {
+            throw Error('Update signature did not match the pinned public key')
+          }
+          writeFileSync('SHA256SUMS.sig', signature)
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TamioX-${{ github.ref_name }}-signed
+          path: distribution/*
           if-no-files-found: error

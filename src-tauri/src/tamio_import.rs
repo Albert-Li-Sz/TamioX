@@ -101,9 +101,32 @@ impl From<Command> for Snippet {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ImportOptions {
     pub(crate) allow_legacy: bool,
+    pub(crate) hosts: Option<bool>,
+    pub(crate) identities: Option<bool>,
+    pub(crate) snippets: Option<bool>,
+    pub(crate) forwards: Option<bool>,
+    pub(crate) list_records: bool,
+    pub(crate) selected: Option<HashSet<String>>,
+    pub(crate) refresh_existing: bool,
+    pub(crate) review_startup: bool,
+    pub(crate) startup: HashMap<String, String>,
+    pub(crate) remove: HashSet<String>,
     pub(crate) known_hosts: bool,
+    pub(crate) unpaired_keys: bool,
     pub(crate) preferences: bool,
+    pub(crate) replace_preferences: bool,
     pub(crate) activity: bool,
+    pub(crate) activity_details: bool,
+}
+
+impl ImportOptions {
+    pub(crate) fn groups(&self) -> [bool; 4] {
+        [self.hosts, self.identities, self.snippets, self.forwards].map(|v| v != Some(false))
+    }
+
+    fn selected(&self, id: &str) -> bool {
+        self.selected.as_ref().is_none_or(|ids| ids.contains(id))
+    }
 }
 
 pub(crate) fn swift_ms(value: &Value) -> u64 {
@@ -127,9 +150,10 @@ pub(crate) struct TamioData {
     identities: Vec<Login>,
     snippets: Vec<Command>,
     forwards: Vec<Rule>,
-    extras: Extras,
+    pub(crate) extras: Extras,
+    deleted: Vec<(Kind, String)>,
     pub(crate) legacy: bool,
-    pub(crate) pinned: HashSet<String>,
+    pub(crate) pinned: Vec<String>,
 }
 
 // A missing group is normal if the user never saved that type of record.
@@ -172,6 +196,8 @@ pub(crate) fn decode_groups(
 #[derive(Deserialize)]
 struct Entry<T> {
     value: Option<T>,
+    #[serde(default)]
+    modified: Value,
 }
 
 #[derive(Deserialize, Default)]
@@ -193,27 +219,67 @@ pub(crate) fn normalized(id: &str) -> Option<String> {
 }
 
 pub(crate) fn decode_sync(plain: &[u8]) -> Result<TamioData> {
-    fn live<T>(entries: BTreeMap<String, Entry<T>>, id: impl Fn(&T) -> &str) -> Result<Vec<T>> {
+    fn live<T>(
+        entries: BTreeMap<String, Entry<T>>,
+        id: impl Fn(&T) -> &str,
+        kind: Kind,
+        deleted: &mut Vec<(Kind, String)>,
+    ) -> Result<Vec<T>> {
         let mut items = Vec::new();
         for (key, entry) in entries {
-            // Deletion markers must never delete or recreate a local item.
             if let Some(value) = entry.value {
                 let key = normalized(&key).ok_or_else(|| anyhow!(INVALID))?;
                 ensure!(normalized(id(&value)).as_ref() == Some(&key), INVALID);
                 items.push(value);
+            } else if swift_ms(&entry.modified) != 0 {
+                deleted.push((kind, normalized(&key).ok_or_else(|| anyhow!(INVALID))?));
             }
         }
         Ok(items)
     }
     let d: SyncDocument = serde_json::from_slice(plain).map_err(|_| anyhow!(INVALID))?;
+    let mut deleted = Vec::new();
     Ok(TamioData {
-        machines: live(d.machines, |v| &v.id)?,
-        identities: live(d.identities, |v| &v.id)?,
-        snippets: live(d.snippets, |v| &v.id)?,
-        forwards: live(d.port_forwards, |v| &v.id)?,
+        machines: live(d.machines, |v| &v.id, Kind::Host, &mut deleted)?,
+        identities: live(d.identities, |v| &v.id, Kind::Identity, &mut deleted)?,
+        snippets: live(d.snippets, |v| &v.id, Kind::Snippet, &mut deleted)?,
+        forwards: live(d.port_forwards, |v| &v.id, Kind::Forward, &mut deleted)?,
+        deleted,
         extras: d.extras,
         ..Default::default()
     })
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq)]
+enum Kind {
+    #[serde(rename = "Servers")]
+    Host,
+    #[serde(rename = "Identities")]
+    Identity,
+    #[serde(rename = "Snippets")]
+    Snippet,
+    #[serde(rename = "Port forwards")]
+    Forward,
+}
+
+#[derive(Serialize)]
+struct Record {
+    id: String,
+    kind: Kind,
+    name: String,
+    status: &'static str,
+    selected: bool,
+    deletion: bool,
+}
+
+#[derive(Serialize)]
+struct Startup {
+    host: String,
+    label: String,
+    endpoint: String,
+    code: String,
+    revision: String,
+    enabled: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -236,10 +302,20 @@ pub(crate) struct Summary {
     pub(crate) auto_auth: usize,
     disabled_automatic: usize,
     pinned: usize,
+    skipped_pins: usize,
     pub(crate) legacy: bool,
     pub(crate) known_hosts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) conflicting_keys: BTreeMap<String, (String, String)>,
     pub(crate) preferences: BTreeMap<String, Value>,
     pub(crate) activity: usize,
+    pub(crate) activity_limited: bool,
+    refreshed: usize,
+    removed: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    records: Vec<Record>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    startup: Vec<Startup>,
 }
 
 impl Summary {
@@ -252,6 +328,8 @@ impl Summary {
             + self.known_hosts.len()
             + self.preferences.len()
             + self.activity
+            + self.refreshed
+            + self.removed
     }
     pub(crate) fn requires_review(&self) -> bool {
         self.legacy
@@ -262,6 +340,63 @@ impl Summary {
             || !self.known_hosts.is_empty()
             || !self.preferences.is_empty()
             || self.activity > 0
+            || self.refreshed > 0
+            || self.removed > 0
+            || self.startup.iter().any(|item| item.enabled)
+    }
+
+    fn record(
+        &mut self,
+        options: &ImportOptions,
+        kind: Kind,
+        id: &str,
+        name: &str,
+        group: &str,
+        deletion: bool,
+    ) -> bool {
+        let selected = if deletion {
+            options.remove.contains(id)
+        } else {
+            options.selected(id)
+        };
+        if options.list_records {
+            // Only user-facing labels belong here. Never include login, proxy,
+            // command, or credential fields in an import preview.
+            let label = if group.trim().is_empty() {
+                name.to_owned()
+            } else {
+                format!("{group} / {name}")
+            };
+            let name = if label.len() > 1024
+                || label.contains("PRIVATE KEY-----")
+                || label.chars().any(char::is_control)
+            {
+                String::new()
+            } else {
+                label
+            };
+            self.records.push(Record {
+                id: id.into(),
+                kind,
+                name,
+                selected,
+                deletion,
+                status: if selected {
+                    "Skipped"
+                } else if deletion {
+                    "Deleted in source"
+                } else {
+                    "Excluded"
+                },
+            });
+        }
+        selected
+    }
+
+    fn status(&mut self, status: &'static str) {
+        if let Some(record) = self.records.last_mut() {
+            record.status = status;
+        }
     }
     fn unsupported_auth(&mut self) {
         self.skipped += 1;
@@ -414,14 +549,40 @@ impl Login {
 }
 
 impl TamioData {
+    fn select_groups(&mut self, options: &ImportOptions) {
+        let [hosts, identities, snippets, forwards] = options.groups();
+        if !hosts {
+            self.machines.clear();
+        }
+        if !identities {
+            self.identities.clear();
+        }
+        if !snippets {
+            self.snippets.clear();
+        }
+        if !forwards {
+            self.forwards.clear();
+        }
+        self.deleted.retain(|(kind, _)| match kind {
+            Kind::Host => hosts,
+            Kind::Identity => identities,
+            Kind::Snippet => snippets,
+            Kind::Forward => forwards,
+        });
+    }
+
     fn validate(&mut self) -> Result<()> {
         let total = self.identities.len()
             + self.machines.len()
             + self.snippets.len()
             + self.forwards.len()
+            + self.deleted.len()
             + self.extras.len();
         ensure!(total > 0, "No Tamio records found.");
-        ensure!(total <= 10_000, "Tamio data is too large to import.");
+        ensure!(
+            total <= 50_000,
+            "Tamio data is too large to import. Select fewer categories."
+        );
         let mut ids = HashSet::new();
         for id in self
             .identities
@@ -432,6 +593,9 @@ impl TamioData {
             .chain(self.forwards.iter_mut().map(|r| &mut r.id))
         {
             *id = normalized(id).ok_or_else(|| anyhow!(INVALID))?;
+            ensure!(ids.insert(id.as_str()), INVALID);
+        }
+        for (_, id) in &self.deleted {
             ensure!(ids.insert(id.as_str()), INVALID);
         }
         Ok(())
@@ -447,6 +611,28 @@ impl TamioData {
         dest: &mut Vault,
         options: &ImportOptions,
     ) -> Result<Summary> {
+        // Also filter credentials from skipped or replaced identities. Neither
+        // a preview label nor an old command should expose a login just because
+        // that particular identity will not be in the destination vault.
+        let mut redactions = Vault::default();
+        if options.list_records || options.activity {
+            redactions.credentials.clone_from(&dest.credentials);
+            if let Some(sync) = dest.local.get("sync") {
+                redactions.local.insert("sync".into(), sync.clone());
+            }
+            for (index, login) in self.identities.iter().enumerate() {
+                if !login.password.is_empty() || !login.private_key.is_empty() {
+                    redactions.credentials.insert(
+                        format!("source:{index}"),
+                        Credential {
+                            value: login.private_key.clone(),
+                            passphrase: login.password.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        self.select_groups(options);
         self.validate()?;
         let mut counts = Summary {
             legacy: self.legacy,
@@ -457,7 +643,9 @@ impl TamioData {
             "This Tamio data format is unsupported."
         );
         let has_automatic = self.identities.iter().any(|i| {
-            i.authentic_automatically && !i.attachment.get("private").is_some_and(|s| s == "1")
+            options.selected(&i.id)
+                && i.authentic_automatically
+                && !i.attachment.get("private").is_some_and(|s| s == "1")
         });
         let private: HashSet<_> = self
             .identities
@@ -486,27 +674,132 @@ impl TamioData {
             .chain(c.forwards.iter().map(|f| &f.id))
             .filter_map(|id| normalized(id))
             .collect();
-        let mut endpoints: HashSet<_> = c
-            .hosts
-            .iter()
-            .map(|h| (h.username.clone(), h.endpoint()))
-            .collect();
+        let refresh = options.refresh_existing && !self.legacy;
         let mut logins = HashMap::new();
         for login in self.identities {
-            logins.insert(login.id.clone(), login.import(dest, &ids, &mut counts)?);
+            let private = login.attachment.get("private").is_some_and(|s| s == "1");
+            if !private
+                && !counts.record(
+                    options,
+                    Kind::Identity,
+                    &login.id,
+                    login.attachment.get("name").map_or("", String::as_str),
+                    &login.group,
+                    false,
+                )
+            {
+                logins.insert(
+                    login.id.clone(),
+                    ImportedLogin {
+                        username: login.username.clone(),
+                        method: Method::Unsupported,
+                    },
+                );
+                continue;
+            }
+            let id = login.id.clone();
+            let imported = login.import(dest, &ids, &mut counts)?;
+            if !private {
+                counts.status(if ids.contains(&id) {
+                    "Kept local"
+                } else if matches!(imported.method, Method::Unsupported) {
+                    "Unsupported authentication"
+                } else {
+                    "Add"
+                });
+            }
+            logins.insert(id, imported);
         }
+        let review_startup = options.review_startup && options.list_records && !self.legacy;
+        let mut commands = HashMap::new();
         for item in self.snippets {
-            if ids.contains(&item.id) {
+            if !counts.record(
+                options,
+                Kind::Snippet,
+                &item.id,
+                &item.name,
+                &item.group,
+                false,
+            ) {
+                continue;
+            }
+            let snippet: Snippet = item.into();
+            if review_startup
+                && !snippet.code.trim().is_empty()
+                && snippet.code.len() <= 4096
+                && !snippet.code.chars().any(|c| {
+                    (c.is_control() && !matches!(c, '\n' | '\t'))
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                })
+            {
+                let mut review = crate::agent::Step {
+                    detail: snippet.code.clone(),
+                    ..Default::default()
+                };
+                crate::agent::scrub_activity(&redactions, &mut review);
+                if review.detail == snippet.code && review.detail != "[redacted]" {
+                    commands.insert(snippet.id.clone(), review.detail);
+                }
+            }
+            if snippet.name.trim().is_empty() {
+                counts.skipped += 1;
+            } else if refresh
+                && dest
+                    .catalog
+                    .snippets
+                    .iter()
+                    .any(|s| s.id == snippet.id && s != &snippet)
+            {
+                // A command replacement must never grant permission to run the new text.
+                let changed = dest
+                    .catalog
+                    .snippets
+                    .iter()
+                    .any(|s| s.id == snippet.id && s.code != snippet.code);
+                let id = snippet.id.clone();
+                if dest.edit(Edit::Snippet(snippet), None).is_ok() {
+                    if changed {
+                        for h in dest.catalog.hosts.iter_mut().filter(|h| h.startup == id) {
+                            h.startup.clear();
+                            counts.disabled_startup += 1;
+                        }
+                    }
+                    counts.refreshed += 1;
+                    counts.status("Update");
+                } else {
+                    counts.skipped += 1;
+                }
+            } else if ids.contains(&snippet.id) {
                 counts.duplicates += 1;
-            } else if item.name.trim().is_empty() || item.code.trim().is_empty() {
+                counts.status("Kept local");
+            } else if dest.edit(Edit::Snippet(snippet), None).is_err() {
                 counts.skipped += 1;
             } else {
-                dest.edit(Edit::Snippet(item.into()), None)?;
                 counts.snippets += 1;
+                counts.status("Add");
             }
         }
         let mut allowed_hosts = HashMap::new();
+        // A local snippet with the same UUID but different text is not the
+        // reviewed command, even if the imported server refers to its ID.
+        commands.retain(|id, code| {
+            dest.catalog
+                .snippets
+                .iter()
+                .any(|s| s.id == *id && s.code == *code)
+        });
+        let mut startup_budget = 1024 * 1024usize;
+        let pins: HashSet<_> = self.pinned.iter().collect();
+        let mut ready_to_pin = HashSet::new();
         for machine in self.machines {
+            let selected = counts.record(
+                options,
+                Kind::Host,
+                &machine.id,
+                &machine.name,
+                &machine.group,
+                false,
+            );
             let attr = &machine.attachment;
             let no_auth = attr.get("auth").is_some_and(|s| s == "none");
             let login = machine
@@ -530,7 +823,7 @@ impl TamioData {
                 });
             let addr = machine.remote_address.trim();
             let mut host = Host {
-                pinned: !self.legacy && self.pinned.contains(&machine.id),
+                pinned: !self.legacy && pins.contains(&machine.id),
                 id: machine.id,
                 integration: attr.get("shell.integration").is_some_and(|v| v == "1"),
                 banner: machine.last_banner,
@@ -557,29 +850,57 @@ impl TamioData {
                     .unwrap_or_default(),
                 ..Host::default()
             };
-            if !host.proxy.is_empty() && !openssh::valid_proxy(&host.proxy, &host.address) {
-                counts.skipped += 1;
-                counts.skipped_proxy += 1;
+            if !selected && !ids.contains(&host.id) {
                 continue;
             }
-            let endpoint = (host.username.clone(), host.endpoint());
-            if ids.contains(&host.id) || endpoints.contains(&endpoint) {
-                counts.duplicates += 1;
-                if let Some(existing) = dest.catalog.hosts.iter().find(|h| {
+            if !host.proxy.is_empty() && !openssh::valid_proxy(&host.proxy, &host.address) {
+                if !selected {
+                    continue;
+                }
+                counts.skipped += 1;
+                counts.skipped_proxy += 1;
+                counts.status("Unsupported proxy routes");
+                continue;
+            }
+            let endpoint = host.endpoint();
+            // Tamio permits independent profiles for the same user and endpoint.
+            // Only reuse a matching UUID, and only on an unchanged route.
+            if ids.contains(&host.id) {
+                if let Some(existing) = dest.catalog.hosts.iter_mut().find(|h| {
                     h.id.eq_ignore_ascii_case(&host.id)
                         && h.username == host.username
-                        && h.endpoint() == endpoint.1
+                        && h.endpoint() == endpoint
                         && h.proxy == host.proxy
                 }) {
                     allowed_hosts.insert(host.id, existing.id.clone());
+                    if selected && refresh {
+                        let old = existing.clone();
+                        if !host.name.trim().is_empty() {
+                            existing.name = host.name;
+                        }
+                        existing.group = host.group;
+                        existing.tags = host.tags;
+                        existing.comment = host.comment;
+                        existing.folder = host.folder;
+                        if *existing != old {
+                            counts.refreshed += 1;
+                            counts.status("Update");
+                            continue;
+                        }
+                    }
+                }
+                if selected {
+                    counts.duplicates += 1;
+                    counts.status("Kept local");
                 }
                 continue;
             }
             // Host keys are shared across usernames. A legacy record without
             // integrity protection must not inherit trust for another login.
-            if self.legacy && dest.catalog.known.contains_key(&endpoint.1) {
+            if self.legacy && dest.catalog.known.contains_key(&endpoint) {
                 counts.skipped += 1;
                 counts.skipped_legacy_trust += 1;
+                counts.status("Legacy servers skipped because the address is already trusted");
                 continue;
             }
             let mut secret = None;
@@ -612,6 +933,38 @@ impl TamioData {
                 host.name = host.address.clone();
             }
             let id = host.id.clone();
+            let mut startup_review = None;
+            if let Some(snippet) = attr.get("startup.snippet").and_then(|v| normalized(v)) {
+                if let Some(code) = commands
+                    .get(&snippet)
+                    .filter(|code| code.len() <= startup_budget)
+                {
+                    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+                    use sha2::{Digest, Sha256};
+                    // Re-reading a file after the user makes a selection must
+                    // not transfer consent to changed commands or login targets.
+                    let revision = STANDARD_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&(
+                        &id,
+                        &host.username,
+                        &endpoint,
+                        &host.proxy,
+                        &snippet,
+                        code,
+                    ))?));
+                    let enabled = options.startup.get(&id) == Some(&revision);
+                    if enabled {
+                        host.startup = snippet;
+                    }
+                    startup_review = Some(Startup {
+                        host: id.clone(),
+                        label: String::new(),
+                        endpoint: endpoint.clone(),
+                        code: code.clone(),
+                        revision,
+                        enabled,
+                    });
+                }
+            }
             let (proxy, custom, automatic, pinned) = (
                 !host.proxy.is_empty(),
                 !host.agent_socket.is_empty(),
@@ -624,16 +977,10 @@ impl TamioData {
                 counts.skipped += 1;
                 continue;
             }
-            if pinned {
-                // Only the authenticated local Mac source can provide pins.
-                // This preview needs separate confirmation before commit.
-                dest.edit(
-                    Edit::Pin {
-                        id: id.clone(),
-                        pinned: true,
-                    },
-                    None,
-                )?;
+            if pinned && !pending && dest.login(&id).is_ok() {
+                ready_to_pin.insert(id.clone());
+            } else if pinned {
+                counts.skipped_pins += 1;
             }
             if let (Some(source), Some(alias)) = (
                 attr.get("openssh.config.path"),
@@ -649,19 +996,44 @@ impl TamioData {
                         .unwrap_or_default(),
                 );
             }
-            endpoints.insert(endpoint);
             allowed_hosts.insert(id.clone(), id);
+            counts.status(if pending {
+                "Set up authentication"
+            } else {
+                "Add"
+            });
             counts.proxies += usize::from(proxy);
             counts.custom_agents += usize::from(custom);
             counts.auto_auth += usize::from(automatic);
-            counts.pinned += usize::from(pinned);
             counts.hosts += 1;
             counts.pending_auth += usize::from(pending);
-            counts.disabled_startup += usize::from(startup);
+            counts.disabled_startup +=
+                usize::from(startup && !startup_review.as_ref().is_some_and(|v| v.enabled));
+            if let Some(review) = startup_review {
+                startup_budget -= review.code.len();
+                counts.startup.push(review);
+            }
+        }
+        // Recreate eligible Mac pins in the original menu order, after existing
+        // local pins. This preview needs separate confirmation before commit.
+        for id in self.pinned.into_iter().filter(|id| ready_to_pin.remove(id)) {
+            dest.edit(Edit::Pin { id, pinned: true }, None)?;
+            counts.pinned += 1;
         }
         for rule in self.forwards {
-            if ids.contains(&rule.id) {
+            if !counts.record(
+                options,
+                Kind::Forward,
+                &rule.id,
+                &format!("{} → {}", rule.bind_port, rule.target_port),
+                "",
+                false,
+            ) {
+                continue;
+            }
+            if !refresh && ids.contains(&rule.id) {
                 counts.duplicates += 1;
+                counts.status("Kept local");
                 continue;
             }
             let Some(host) = rule
@@ -671,6 +1043,7 @@ impl TamioData {
                 .and_then(|id| allowed_hosts.get(&id).cloned())
             else {
                 counts.skipped += 1;
+                counts.status("No matching server");
                 continue;
             };
             let remote = match rule.forward_orientation.as_str() {
@@ -700,18 +1073,107 @@ impl TamioData {
                 destination: rule.target_host,
                 port,
             };
+            let existing = ids.contains(&item.id);
+            if existing
+                && !dest
+                    .catalog
+                    .forwards
+                    .iter()
+                    .any(|f| f.id == item.id && f.host == item.host && f != &item)
+            {
+                counts.duplicates += 1;
+                counts.status("Kept local");
+                continue;
+            }
             if item.destination.chars().any(char::is_whitespace)
                 || item.destination.contains('\0')
-                || dest.edit(Edit::Forward(item), None).is_err()
+                || dest.edit(item.into_saved_edit(), None).is_err()
             {
                 counts.skipped += 1;
+            } else if existing {
+                counts.refreshed += 1;
+                counts.status(if port == 0 {
+                    "Update as draft"
+                } else {
+                    "Update"
+                });
             } else {
                 counts.forwards += 1;
+                counts.status(if port == 0 { "Add as draft" } else { "Add" });
             }
         }
         if !self.legacy {
+            // A tombstone only proposes a deletion. The user must select it
+            // individually and confirm the resulting preview before commit.
+            self.deleted.sort_by_key(|(kind, _)| match kind {
+                Kind::Forward => 0,
+                Kind::Host => 1,
+                _ => 2,
+            });
+            for (kind, id) in self.deleted {
+                let c = &dest.catalog;
+                let name = match kind {
+                    Kind::Host => c.hosts.iter().find(|h| h.id == id).map(|h| &h.name),
+                    Kind::Identity => c.identities.iter().find(|i| i.id == id).map(|i| &i.name),
+                    Kind::Snippet => c.snippets.iter().find(|s| s.id == id).map(|s| &s.name),
+                    Kind::Forward => c.forwards.iter().find(|f| f.id == id).map(|f| &f.name),
+                };
+                let Some(name) = name else {
+                    continue;
+                };
+                if !counts.record(options, kind, &id, name, "", true) {
+                    continue;
+                }
+                // Do not detach any forward that the user did not review.
+                if c.forwards.iter().any(|f| f.host == id)
+                    || c.hosts.iter().any(|h| h.startup == id)
+                    || dest.edit(Edit::Delete(id), None).is_err()
+                {
+                    counts.skipped += 1;
+                    counts.status("Still in use");
+                } else {
+                    counts.removed += 1;
+                    counts.status("Delete");
+                }
+            }
+            if options.activity && options.hosts == Some(false) {
+                // Activity is display-only. Match its original UUID even when
+                // reading the machine group is disabled for this batch.
+                allowed_hosts.extend(
+                    dest.catalog
+                        .hosts
+                        .iter()
+                        .map(|h| (h.id.to_ascii_lowercase(), h.id.clone())),
+                );
+            }
             self.extras
-                .apply(dest, options, &mut counts, &allowed_hosts)?;
+                .apply(dest, options, &mut counts, &allowed_hosts, &redactions)?;
+        }
+        if !counts.records.is_empty() {
+            let mut labels = crate::agent::Step {
+                host_names: counts
+                    .records
+                    .iter_mut()
+                    .map(|r| std::mem::take(&mut r.name))
+                    .chain(
+                        counts
+                            .startup
+                            .iter_mut()
+                            .map(|s| std::mem::take(&mut s.endpoint)),
+                    )
+                    .collect(),
+                ..Default::default()
+            };
+            crate::agent::scrub_activity(&redactions, &mut labels);
+            let mut names = labels.host_names.into_iter();
+            for (record, name) in counts.records.iter_mut().zip(&mut names) {
+                record.name = name;
+            }
+            let labels: HashMap<_, _> = counts.records.iter().map(|r| (&r.id, &r.name)).collect();
+            for (review, endpoint) in counts.startup.iter_mut().zip(names) {
+                review.label.clone_from(labels[&review.host]);
+                review.endpoint = endpoint;
+            }
         }
         Ok(counts)
     }
@@ -727,6 +1189,249 @@ mod tests {
     }
     fn read(doc: &Value) -> Result<TamioData> {
         decode_sync(&serde_json::to_vec(doc)?)
+    }
+
+    #[test]
+    fn same_endpoint_profiles_keep_distinct_routes_forwards_and_pin_order() -> Result<()> {
+        let (a, b, c, f) = (id(), id(), id(), id());
+        let doc = json!({
+            "machines":{
+                &a:{"value":{"id":a,"name":"First","remoteAddress":"same.test","remotePort":"22","attachment":{"auth":"none"}}},
+                &b:{"value":{"id":b,"name":"Relay","remoteAddress":"same.test","remotePort":"22","attachment":{"auth":"none","proxy.command":"nc %h %p"}}},
+                &c:{"value":{"id":c,"name":"Second","remoteAddress":"same.test","remotePort":"22","attachment":{"auth":"none"}}}
+            },
+            "portForwards":{&f:{"value":{"id":f,"forwardOrientation":"Local","bindPort":8080,"targetHost":"localhost","targetPort":80,"usingMachine":b}}}
+        });
+        let mut vault = Vault::default();
+        let mut data = read(&doc)?;
+        let order = vec![c.to_lowercase(), a.to_lowercase()];
+        data.pinned.clone_from(&order);
+        let summary = data.merge(&mut vault)?;
+        assert_eq!((summary.hosts, summary.forwards, summary.pinned), (3, 1, 2));
+        assert_eq!(vault.catalog.forwards[0].host, b.to_lowercase());
+        assert_eq!(vault.local["pinOrder"], json!(order));
+        assert_eq!(read(&doc)?.merge(&mut vault)?.duplicates, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn selective_preview_hides_logins_and_keeps_empty_drafts() -> Result<()> {
+        let (a, b, i, s, secret) = (id(), id(), id(), id(), id());
+        let doc = json!({
+            "machines":{
+                &a:{"value":{"id":a,"name":"Included","remoteAddress":"a.test","remotePort":"22","associatedIdentity":i}},
+                &b:{"value":{"id":b,"name":"Other","remoteAddress":"b.test","remotePort":"22"}}
+            },
+            "identities":{&i:{"value":{"id":i,"attachment":{"name":secret},"password":secret}}},
+            "snippets":{&s:{"value":{"id":s,"name":"Draft","code":""}}}
+        });
+        let options = ImportOptions {
+            list_records: true,
+            selected: Some(HashSet::from([a.to_lowercase(), s.to_lowercase()])),
+            ..Default::default()
+        };
+        let mut vault = Vault::default();
+        let summary = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!(
+            (summary.hosts, summary.pending_auth, summary.snippets),
+            (1, 1, 1)
+        );
+        assert!(vault.credentials.is_empty() && vault.catalog.identities.is_empty());
+        assert!(vault.catalog.snippets[0].code.is_empty());
+        assert!(vault.host(&b.to_lowercase()).is_err());
+        assert_eq!(summary.records.len(), 4);
+        let preview = serde_json::to_string(&summary)?;
+        assert!(!preview.contains(&secret));
+        assert!(!preview.contains("a.test"));
+        assert!(preview.contains("Excluded"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_startup_approval_binds_to_the_reviewed_command_and_target() -> Result<()> {
+        let (h, s, i, secret) = (id(), id(), id(), id());
+        let mut doc = json!({
+            "machines":{&h:{"value":{"id":h,"name":"New","remoteAddress":"first.test","remotePort":"22","attachment":{"startup.snippet":s}}}},
+            "identities":{&i:{"value":{"id":i,"password":secret}}},
+            "snippets":{&s:{"value":{"id":s,"name":"Setup","code":"echo demo"}}}
+        });
+        let mut options = ImportOptions {
+            list_records: true,
+            review_startup: true,
+            ..Default::default()
+        };
+        let mut vault = Vault::default();
+        let review = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!(review.startup.len(), 1);
+        assert_eq!(review.startup[0].code, "echo demo");
+        assert!(vault.catalog.hosts[0].startup.is_empty());
+        options
+            .startup
+            .insert(h.to_lowercase(), review.startup[0].revision.clone());
+        let mut vault = Vault::default();
+        let confirmed = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert!(confirmed.requires_review());
+        assert_eq!(vault.catalog.hosts[0].startup, s.to_lowercase());
+        assert_eq!(confirmed.disabled_startup, 0);
+        doc["machines"][&h]["value"]["remoteAddress"] = json!("second.test");
+        let mut changed = Vault::default();
+        assert_eq!(
+            read(&doc)?
+                .merge_selected(&mut changed, &options)?
+                .disabled_startup,
+            1
+        );
+        assert!(changed.catalog.hosts[0].startup.is_empty());
+        doc["machines"][&h]["value"]["remoteAddress"] = json!("first.test");
+        doc["snippets"][&s]["value"]["code"] = json!("echo changed");
+        let mut changed = Vault::default();
+        assert_eq!(
+            read(&doc)?
+                .merge_selected(&mut changed, &options)?
+                .disabled_startup,
+            1
+        );
+        assert!(changed.catalog.hosts[0].startup.is_empty());
+        doc["snippets"][&s]["value"]["code"] = json!(secret);
+        let review = read(&doc)?.merge_selected(&mut Vault::default(), &options)?;
+        assert!(review.startup.is_empty());
+        assert!(!serde_json::to_string(&review)?.contains(&secret));
+        Ok(())
+    }
+
+    #[test]
+    fn reimport_changes_only_reviewed_records_and_protects_startup_and_routes() -> Result<()> {
+        let (h, s, f, i) = (id(), id(), id(), id());
+        let mut doc = json!({
+            "machines":{&h:{"value":{"id":h,"name":"First","remoteAddress":"same.test","remotePort":"22","associatedIdentity":i}}},
+            "identities":{&i:{"value":{"id":i,"password":id()}}},
+            "snippets":{&s:{"value":{"id":s,"name":"First","code":"echo old"}}},
+            "portForwards":{&f:{"value":{"id":f,"forwardOrientation":"Local","bindPort":8888,"targetHost":"localhost","targetPort":80,"usingMachine":h}}}
+        });
+        let mut vault = Vault::default();
+        read(&doc)?.merge(&mut vault)?;
+        vault.catalog.hosts[0].startup = s.to_lowercase();
+        let original = vault.credentials.clone();
+        doc["machines"][&h]["value"]["name"] = json!("Second");
+        doc["identities"][&i]["value"]["password"] = json!(id());
+        doc["snippets"][&s]["value"]["code"] = json!("echo new");
+        doc["portForwards"][&f]["value"]["targetPort"] = json!(443);
+        assert_eq!(read(&doc)?.merge(&mut vault)?.additions(), 0);
+        let mut options = ImportOptions {
+            list_records: true,
+            refresh_existing: true,
+            ..Default::default()
+        };
+        let summary = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!((summary.refreshed, summary.disabled_startup), (3, 1));
+        assert!(summary.requires_review() && vault.credentials == original);
+        assert_eq!(vault.catalog.hosts[0].name, "Second");
+        assert!(vault.catalog.hosts[0].startup.is_empty());
+        assert_eq!(vault.catalog.forwards[0].port, 443);
+        assert_eq!(vault.catalog.snippets[0].code, "echo new");
+        doc["machines"][&h] = json!({"modified": 600000000});
+        doc["portForwards"][&f] = json!({"modified": 600000000});
+        assert_eq!(read(&doc)?.merge_selected(&mut vault, &options)?.removed, 0);
+        options.remove.insert(h.to_lowercase());
+        assert_eq!(read(&doc)?.merge_selected(&mut vault, &options)?.removed, 0);
+        assert_eq!(vault.catalog.forwards[0].host, h.to_lowercase());
+        options.remove.insert(f.to_lowercase());
+        let changes = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert!(changes.requires_review());
+        assert_eq!(changes.removed, 2);
+        assert!(vault.catalog.hosts.is_empty() && vault.catalog.forwards.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_keys_and_overriding_settings_require_explicit_review() -> Result<()> {
+        let (k, bad, a, b, c) = (id(), id(), id(), id(), id());
+        let (_, public) = keys::generate_ed25519(String::new())?;
+        let doc = json!({
+            "knownHosts":{
+                &k:{"value":{"id":k,"name":"[orphan.test]:22","line":public}},
+                &bad:{"value":{"id":bad,"name":"[orphan.test]:0","line":public}}
+            },
+            "preferences":{
+                &a:{"value":{"id":a,"key":"sb.moe.tamio.disableConformation","value":{"bool":{"_0":true}}}},
+                &b:{"value":{"id":b,"key":"sb.moe.tamio.liveStatus","value":{"bool":{"_0":true}}}},
+                &c:{"value":{"id":c,"key":"sb.moe.tamio.appearance","value":{"string":{"_0":"dark"}}}}
+            }
+        });
+        let mut vault = Vault::default();
+        vault.local.insert(
+            "preferences".into(),
+            json!({"theme":"light","monitor":false}),
+        );
+        let mut options = ImportOptions {
+            preferences: true,
+            known_hosts: true,
+            ..Default::default()
+        };
+        let first = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!(first.preferences.len(), 1);
+        assert_eq!(first.preferences["confirmClose"], false);
+        assert!(first.known_hosts.is_empty() && first.requires_review());
+        options.replace_preferences = true;
+        options.unpaired_keys = true;
+        let reviewed = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!(reviewed.known_hosts.len(), 1);
+        assert_eq!(reviewed.preferences["theme"], "dark");
+        assert_eq!(reviewed.preferences["monitor"], true);
+        assert!(reviewed.requires_review());
+        let existing = keys::fingerprint(b"preserve this");
+        vault
+            .catalog
+            .known
+            .insert("[orphan.test]:22".into(), existing.clone());
+        assert_eq!(
+            read(&doc)?
+                .merge_selected(&mut vault, &options)?
+                .additions(),
+            0
+        );
+        assert_eq!(vault.catalog.known["[orphan.test]:22"], existing);
+        let conflicts = read(&doc)?.merge_selected(&mut vault, &options)?;
+        let (local, imported) = &conflicts.conflicting_keys["[orphan.test]:22"];
+        assert_eq!(local, &existing);
+        assert_eq!(imported, &reviewed.known_hosts["[orphan.test]:22"]);
+        Ok(())
+    }
+
+    #[test]
+    fn activity_details_are_opt_in_redacted_and_bounded_by_character() -> Result<()> {
+        let (a, i, h, secret) = (id(), id(), id(), id());
+        let doc = json!({
+            "machines":{&h:{"value":{"id":h,"remoteAddress":"example.test","remotePort":"22"}}},
+            "identities":{&i:{"value":{"id":i,"password":secret}}},
+            "activity":[{"id":a,"date":"2025-04-05T14:00:00Z","device":"mac","client":"cli","hosts":[h],"hostNames":["example"],"task":"demo",
+                "steps":[{"date":"2025-04-05T14:00:01Z","tool":"run_command","summary":"one","outcome":"ok","detail":"echo demo",
+                    "results":[{"host":"example","exitCode":0,"tail":"好".repeat(701)}]},
+                {"date":"2025-04-05T14:00:02Z","tool":"run_command","summary":"two","detail":secret,"outcome":"ok",
+                    "results":[{"host":"example","exitCode":0,"tail":secret}]}]}]
+        });
+        let mut vault = Vault::default();
+        let options = ImportOptions {
+            activity: true,
+            activity_details: true,
+            selected: Some(HashSet::from([h.to_lowercase()])),
+            ..Default::default()
+        };
+        let summary = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!(summary.activity, 2);
+        assert!(vault.credentials.is_empty() && summary.requires_review());
+        assert!(!serde_json::to_string(&vault.catalog)?.contains(&secret));
+        let step = &vault.catalog.activity[0];
+        assert_eq!(step.detail, "echo demo");
+        assert_eq!(step.results[0].tail.chars().count(), 600);
+        assert_eq!(step.results[0].host, h.to_lowercase());
+        assert_eq!(step.task_id, a.to_lowercase());
+        assert!(step.task_time < step.time);
+        assert_eq!(
+            read(&doc)?.merge_selected(&mut vault, &options)?.activity,
+            0
+        );
+        Ok(())
     }
 
     #[test]
@@ -815,7 +1520,7 @@ mod tests {
             .insert("[known.test]:22".into(), keys::fingerprint(b"known"));
         let mut imported = read(&doc)?;
         imported.legacy = true;
-        imported.pinned.insert(h.to_lowercase());
+        imported.pinned.push(h.to_lowercase());
         let counts = imported.merge_selected(
             &mut v,
             &ImportOptions {
@@ -826,6 +1531,37 @@ mod tests {
         assert_eq!((counts.additions(), counts.skipped_legacy_trust), (0, 1));
         assert!(v.catalog.hosts.is_empty() && v.credentials.is_empty());
         assert!(counts.requires_review());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_target_port_imports_as_a_draft_but_invalid_targets_are_skipped() -> Result<()> {
+        let (h, f, bad, overflow) = (id(), id(), id(), id());
+        let doc = json!({
+            "machines":{&h:{"value":{"id":h,"remoteAddress":"example.test","remotePort":"22"}}},
+            "portForwards":{
+                &f:{"value":{"id":f,"forwardOrientation":"Remote","bindPort":0,"targetHost":"[::1]","targetPort":0,"usingMachine":h}},
+                &bad:{"value":{"id":bad,"forwardOrientation":"Local","bindPort":123,"targetHost":"bad host","targetPort":0,"usingMachine":h}},
+                &overflow:{"value":{"id":overflow,"forwardOrientation":"Local","bindPort":123,"targetHost":"localhost","targetPort":65536,"usingMachine":h}}
+            }
+        });
+        let mut vault = Vault::default();
+        let options = ImportOptions {
+            list_records: true,
+            ..Default::default()
+        };
+        let summary = read(&doc)?.merge_selected(&mut vault, &options)?;
+        assert_eq!((summary.forwards, summary.skipped), (1, 2));
+        let draft = &vault.catalog.forwards[0];
+        assert_eq!(draft.id, f.to_lowercase());
+        assert_eq!(draft.host, h.to_lowercase());
+        assert!(draft.remote && draft.listen == 0 && draft.port == 0);
+        assert_eq!(draft.stored_address(), Some("::1"));
+        assert!(draft.target_address().is_none());
+        assert!(summary
+            .records
+            .iter()
+            .any(|r| r.id == draft.id && r.status == "Add as draft"));
         Ok(())
     }
 
@@ -924,7 +1660,7 @@ mod tests {
         });
         let mut v = Vault::default();
         let mut data = read(&doc)?;
-        data.pinned.insert(a.to_lowercase());
+        data.pinned.push(a.to_lowercase());
         let counts = data.merge(&mut v)?;
         assert_eq!(
             (
@@ -937,7 +1673,8 @@ mod tests {
         assert_eq!((counts.forwards, counts.skipped), (1, 1));
         assert_eq!(v.catalog.forwards[0].listen, 0);
         let auto = v.host(&a.to_lowercase())?;
-        assert!(auto.integration && auto.auth == Auth::Auto && auto.pinned);
+        assert!(auto.integration && auto.auth == Auth::Auto && !auto.pinned);
+        assert_eq!(counts.skipped_pins, 1);
         assert_eq!(auto.last_used, 1578307200250);
         assert_eq!(auto.banner, "OpenSSH");
         assert_eq!(v.local[&format!("openssh:{}", auto.id)]["alias"], "a");
@@ -1052,7 +1789,11 @@ mod tests {
                 && step.detail.is_empty()));
         let runs = &v.catalog.activity[0].results;
         assert_eq!(runs.len(), 1);
-        assert!(runs[0].host == "web" && runs[0].exit_code == Some(42) && runs[0].tail.is_empty());
+        assert!(
+            runs[0].host == h.to_lowercase()
+                && runs[0].exit_code == Some(42)
+                && runs[0].tail.is_empty()
+        );
         assert!(v.catalog.activity[1].results.is_empty());
         assert!(!serde_json::to_string(&v.catalog)?.contains(&secret));
         assert!(!serde_json::to_string(&counts)?.contains(&secret));

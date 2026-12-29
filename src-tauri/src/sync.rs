@@ -13,11 +13,11 @@ use crate::{
     store::{Store, Vault},
     Reply,
 };
-use aes_gcm::{aead::OsRng, Aes256Gcm, KeyInit};
+use aes_gcm::aead::{rand_core::RngCore, OsRng};
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use file::{Change, Folder, Key, Marker, Remote};
-use merge::{Changes, Document, State};
+pub(crate) use merge::allowed_setting;
+use merge::{Changes, Choice, Document, Pending, Review, State};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -41,6 +41,9 @@ enum Issue {
     Passphrase,
     Disabled,
     HostKey,
+    Conflict,
+    Temporary,
+    Sensitive,
     Failed,
 }
 
@@ -71,6 +74,9 @@ impl Issue {
             Self::HostKey => {
                 "Different host keys were found. Review Known Hosts or disable host key sync."
             }
+            Self::Conflict => "Possible sync conflict. Check the extra TamioX files in this folder before syncing.",
+            Self::Temporary => "Sync is unavailable in a temporary vault.",
+            Self::Sensitive => "This change contains a saved credential. Remove it before reviewing the change.",
             Self::Failed => "Could not sync data. Check the vault and try again.",
         }
     }
@@ -91,6 +97,8 @@ struct Kinds {
     forwards: bool,
     known: bool,
     settings: bool,
+    #[serde(default, rename = "terminalInput")]
+    terminal_input: bool,
     activity: bool,
 }
 
@@ -103,6 +111,7 @@ impl Default for Kinds {
             forwards: true,
             known: true,
             settings: true,
+            terminal_input: false,
             activity: true,
         }
     }
@@ -148,7 +157,8 @@ impl Profile {
         self.state = State::default();
     }
 
-    fn configure(&mut self, kinds: Kinds) {
+    fn configure(&mut self, mut kinds: Kinds) {
+        kinds.terminal_input &= kinds.settings;
         self.state.configure(self.kinds, kinds);
         self.kinds = kinds;
     }
@@ -172,6 +182,12 @@ impl Profile {
             exists: false,
             status: if enabled { "syncing" } else { "off" },
             error: "",
+            pending: if enabled {
+                self.state.pending.clone()
+            } else {
+                vec![]
+            },
+            review: None,
         }
     }
 }
@@ -189,9 +205,20 @@ pub(crate) struct SyncStatus {
     status: &'static str,
     last_sync: u64,
     error: &'static str,
+    pending: Vec<Pending>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<Review>,
 }
 
 impl SyncStatus {
+    fn finish(&mut self) {
+        self.status = if self.pending.is_empty() {
+            "synced"
+        } else {
+            "pending"
+        };
+    }
+
     fn record(&mut self, remote: &Remote) {
         self.exists = remote.exists();
         self.revision.clone_from(&remote.revision);
@@ -219,6 +246,7 @@ enum Action {
     Replace,
     Change,
     Delete,
+    Approve,
     #[default]
     Now,
 }
@@ -233,6 +261,19 @@ pub(crate) struct Request {
     revision: String,
     #[serde(default)]
     passphrase: String,
+    approval: Option<Approval>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    choice: Choice,
+    revision: String,
+}
+
+fn review_revision(db: &Store, choice: &Choice) -> Result<String> {
+    let nonce = db.revision()?.context(Issue::Changed)?;
+    Ok(file::digest(&serde_json::to_vec(&(nonce, choice))?))
 }
 
 impl Drop for Request {
@@ -333,7 +374,13 @@ impl<'a> Round<'a> {
         }
         let fresh = rotate.then(|| Key::fresh(&next.passphrase));
         let key = fresh.as_ref().or(cache.as_ref()).context(Issue::Failed)?;
-        let changes = self.commit(document, &mut next, key, rotate)?;
+        let approval = if request.action == Action::Approve {
+            ensure!(request.revision == self.previous.revision, Issue::Changed);
+            Some(request.approval.as_ref().context(Issue::Changed)?)
+        } else {
+            None
+        };
+        let changes = self.commit(document, &mut next, key, rotate, approval)?;
         if fresh.is_some() {
             *cache = fresh;
         }
@@ -346,11 +393,22 @@ impl<'a> Round<'a> {
         next: &mut Profile,
         key: &Key,
         rotate: bool,
+        approval: Option<&Approval>,
     ) -> Result<Changes> {
         let timestamp = now();
         let ((changes, upload, commit), prepared) = self.db.prepare(|vault| {
             ensure!(Profile::load(vault)? == *self.previous, Issue::Changed);
-            let changes = document.merge(vault, &mut next.state, next.kinds, timestamp)?;
+            if let Some(approval) = approval {
+                next.state.approve(vault, &approval.choice)?;
+            }
+            let mut changes = document.merge(vault, &mut next.state, next.kinds, timestamp)?;
+            if let Some(approval) = approval {
+                if matches!(approval.choice, Choice::Terminal(_)) {
+                    changes.preferences = vault.local.get("preferences").cloned();
+                } else {
+                    changes.catalog = true;
+                }
+            }
             let upload = (rotate || changes.upload)
                 .then(|| key.seal(&document))
                 .transpose()?;
@@ -363,12 +421,22 @@ impl<'a> Round<'a> {
                 || changes.catalog
                 || changes.preferences.is_some()
                 || upload.is_some();
-            next.last_sync = timestamp;
+            if next.state.pending.is_empty() {
+                next.last_sync = timestamp;
+            }
             if commit {
                 next.save(vault)?;
             }
             Ok((changes, upload, commit))
         })?;
+        if let Some(approval) = approval {
+            // Prepared updates compare the original ciphertext again at
+            // commit, so both this preview and subsequent edits are covered.
+            ensure!(
+                review_revision(self.db, &approval.choice)? == approval.revision,
+                Issue::Changed
+            );
+        }
         if commit {
             let staged = upload
                 .as_deref()
@@ -430,7 +498,7 @@ impl Engine {
                         status.error = last.error;
                         status.last_sync = status.last_sync.max(last.last_sync);
                     } else if profile.revision == remote.revision {
-                        status.status = "synced";
+                        status.finish();
                     }
                 }
             }
@@ -494,7 +562,7 @@ impl Engine {
             status = next.status(None, default);
             status.revision.clone_from(&next.revision);
             status.exists = true;
-            status.status = "synced";
+            status.finish();
             Ok(changes)
         };
         match attempt() {
@@ -519,7 +587,7 @@ impl Engine {
                 return Ok(false);
             };
             // Periodically recheck even if a cloud provider preserves mtimes.
-            if last.checked.elapsed() < Duration::from_secs(180)
+            if last.checked.elapsed() < Duration::from_secs(30)
                 && folder.marker().is_ok_and(|marker| marker == last.marker)
             {
                 return Ok(false);
@@ -565,6 +633,7 @@ fn default_folder(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn drive(app: &AppHandle, db: &Store, request: Option<Request>) -> Result<Option<SyncStatus>> {
+    ensure!(!db.is_temporary(), Issue::Temporary);
     let service = app.state::<SyncService>();
     let mut engine = service.0.lock().map_err(|_| Issue::Failed)?;
     let default = default_folder(app);
@@ -598,6 +667,10 @@ fn drive(app: &AppHandle, db: &Store, request: Option<Request>) -> Result<Option
             app.state::<crate::monitor::LiveMetrics>()
                 .disable_background(&db.catalog()?);
         }
+        if let Some(seconds) = preferences["interval"].as_u64() {
+            app.state::<crate::monitor::LiveMetrics>()
+                .set_interval(seconds);
+        }
         let _ = app.emit("preferences-changed", preferences);
     }
     let _ = app.emit("sync-status", &status);
@@ -606,34 +679,92 @@ fn drive(app: &AppHandle, db: &Store, request: Option<Request>) -> Result<Option
 }
 
 pub(crate) fn start(app: AppHandle) {
+    let window = app.get_webview_window("main");
+    let (wake, focused) = std::sync::mpsc::sync_channel(1);
+    if let Some(window) = window {
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                let _ = wake.try_send(());
+            }
+        });
+    }
     std::thread::spawn(move || loop {
         // Let normal startup unlock the vault. A disabled background service
         // must never trigger a keyring prompt on its own.
         if let Some(db) = app.state::<OnceLock<Store>>().get() {
             let _ = drive(&app, db, None);
         }
-        std::thread::sleep(Duration::from_secs(5));
+        match focused.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => {
+                // A folder provider may replace a file while preserving its
+                // timestamp. Re-read it once when the window regains focus.
+                if let Ok(mut engine) = app.state::<SyncService>().0.lock() {
+                    engine.observed = None;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     });
 }
 
 #[tauri::command]
-pub(crate) async fn sync_status(app: AppHandle, directory: Option<String>) -> Reply<SyncStatus> {
+pub(crate) async fn sync_status(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    directory: Option<String>,
+    review: Option<Choice>,
+) -> Reply<SyncStatus> {
     blocking(move || {
         let service = app.state::<SyncService>();
         let engine = service.0.lock().map_err(|_| Issue::Failed)?;
-        let profile = Profile::load(&crate::snapshot(&app)?)?;
-        Ok(engine.preview(
+        let db = crate::store(&app)?;
+        ensure!(!db.is_temporary(), Issue::Temporary);
+        let revision = review
+            .as_ref()
+            .map(|choice| review_revision(db, choice))
+            .transpose()?;
+        let vault = db.snapshot()?;
+        let profile = Profile::load(&vault)?;
+        let mut status = engine.preview(
             &profile,
             directory.as_deref(),
             default_folder(&app).as_deref(),
-        ))
+        );
+        if let (Some(choice), Some(revision)) = (review, revision) {
+            ensure!(
+                window.label() == "main"
+                    && window.is_focused().unwrap_or(false)
+                    && status.enabled
+                    && status.status == "pending"
+                    && status.revision == profile.revision
+                    && review_revision(db, &choice)? == revision,
+                Issue::Changed
+            );
+            // Command text is returned only for this focused review request,
+            // never via a broadcast status update.
+            status.review = Some(profile.state.review(&vault, choice, revision)?);
+        }
+        Ok(status)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn sync_action(app: AppHandle, request: Request) -> Reply<SyncStatus> {
+pub(crate) async fn sync_action(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: Request,
+) -> Reply<SyncStatus> {
     blocking(move || {
+        if request.action == Action::Approve {
+            ensure!(
+                window.label() == "main" && window.is_focused().unwrap_or(false),
+                Issue::Changed
+            );
+        }
         drive(&app, crate::store(&app)?, Some(request))
             .map_err(|error| Issue::from(&error))?
             .context(Issue::Failed)
@@ -643,9 +774,23 @@ pub(crate) async fn sync_action(app: AppHandle, request: Request) -> Reply<SyncS
 
 #[tauri::command]
 pub(crate) fn sync_generate() -> String {
-    let mut bytes = Aes256Gcm::generate_key(&mut OsRng);
-    let generated = URL_SAFE_NO_PAD.encode(bytes.as_slice());
-    bytes.as_mut_slice().zeroize();
+    // Four-character groups are easier to type on a second device. Use
+    // enough groups to preserve the previous generator's 256 bits of entropy.
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut generated = String::with_capacity(64);
+    let mut rng = OsRng;
+    for i in 0..52 {
+        if i > 0 && i % 4 == 0 {
+            generated.push('-');
+        }
+        loop {
+            let index = (rng.next_u32() & 31) as usize;
+            if let Some(&letter) = ALPHABET.get(index) {
+                generated.push(letter as char);
+                break;
+            }
+        }
+    }
     generated
 }
 
@@ -656,7 +801,9 @@ pub(crate) async fn sync_reveal(window: tauri::WebviewWindow, app: AppHandle) ->
             window.label() == "main" && window.is_focused().unwrap_or(false),
             Issue::Failed
         );
-        let mut profile = Profile::load(&crate::snapshot(&app)?)?;
+        let db = crate::store(&app)?;
+        ensure!(!db.is_temporary(), Issue::Temporary);
+        let mut profile = Profile::load(&db.snapshot()?)?;
         ensure!(profile.enabled(), Issue::Disabled);
         Ok(std::mem::take(&mut profile.passphrase))
     })

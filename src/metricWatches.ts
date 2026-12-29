@@ -6,7 +6,7 @@ export type MetricSample = { reading: Metric; signature: string }
 
 export interface MetricWatch {
   signature: string
-  update: (host: Host) => void
+  update: (host: Host, handlers: Handlers) => void
   stop: () => void
 }
 
@@ -20,14 +20,18 @@ interface Handlers {
 export function metricTargets(
   catalog: Catalog,
   overview: boolean,
-  interval: number,
+  _interval: number,
   endpoint: (host: Host) => string,
 ) {
   const desired: Targets = new Map()
   const identities = new Map(
     catalog.identities.map((i) => [i.id, [i.id, i.auth, i.username, i.publicKey, i.agentSocket, i.agentKey]]),
   )
-  const automatic = catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
+  // Use the native ordering when available. The list excludes identities
+  // whose credentials or device permissions are missing.
+  const automatic = catalog.automaticIdentities
+    ? catalog.automaticIdentities.map((id) => identities.get(id)).filter(Boolean)
+    : catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
   for (const host of catalog.hosts) {
     if (!overview && !host.pinned) continue
     const address = endpoint(host)
@@ -46,7 +50,6 @@ export function metricTargets(
       host.agentSocket,
       host.agentKey,
       host.proxy,
-      interval,
       host.auth === "auto" ? automatic : identities.get(host.identity),
     ])
     desired.set(host.id, { host, signature })
@@ -77,7 +80,7 @@ export function syncMetricWatches(watches: Map<string, MetricWatch>, desired: Ta
   }
   for (const [id, { host, signature }] of desired) {
     const current = watches.get(id)
-    if (current) current.update(host)
+    if (current) current.update(host, handlers)
     else watches.set(id, openWatch(host, signature, handlers))
   }
   return removed
@@ -86,11 +89,14 @@ export function syncMetricWatches(watches: Map<string, MetricWatch>, desired: Ta
 function openWatch(host: Host, signature: string, handlers: Handlers): MetricWatch {
   let stopped = false
   let recorded = false
+  let failures = 0
+  let emptyRounds = 0
   let retry: ReturnType<typeof setTimeout> | undefined
   let cancel: () => void
   function connect() {
     if (stopped) return
     let ended = false
+    let empty = false
     let banner: string | undefined
     recorded = false
     cancel = handlers.open(host.id, (event) => {
@@ -98,25 +104,40 @@ function openWatch(host: Host, signature: string, handlers: Handlers): MetricWat
       if (event.type === "end") {
         ended = true
         handlers.ended(host.id, event.value)
-        retry = setTimeout(connect, 30000)
+        const seconds = empty ? Math.max(1, 5 * emptyRounds++) : 5 * ++failures
+        retry = setTimeout(connect, Math.min(seconds, 30) * 1000)
         return
       }
       if (event.type !== "banner" && event.type !== "status") return
-      if (event.type === "banner") banner = event.value || undefined
+      if (event.type === "status" && event.value === "sample-error") {
+        empty = true
+        return
+      }
+      if (event.type === "banner") {
+        banner = event.value || undefined
+        failures = 0
+      }
       // A banner is emitted after authentication. A server pinned while
       // its overview stream is already running gets its next sample here.
       if (host.pinned && !recorded) {
         recorded = true
         handlers.touch(host, banner)
       }
-      if (event.type === "status") handlers.status(host.id, event.value)
+      if (event.type === "status") {
+        failures = 0
+        emptyRounds = 0
+        handlers.status(host.id, event.value)
+      }
     })
   }
   connect()
   return {
     signature,
-    update(next) {
+    update(next, latest) {
       host = next
+      // The backend adjusts the current timer in place. A future reconnect
+      // must use the latest interval as well.
+      handlers = latest
       if (!host.pinned) recorded = false
     },
     stop() {

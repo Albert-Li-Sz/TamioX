@@ -38,6 +38,20 @@
   width: 22px;
 }
 
+.termSetting button.termTextToggle {
+  display: inline-flex;
+  vertical-align: middle;
+  width: 22px;
+  min-height: 20px;
+  height: 20px;
+  margin-left: 3px;
+}
+
+.termTextToggle[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--sunken);
+}
+
 .termSetting button.icon svg,
 .termShortcutRow button svg {
   width: 13px;
@@ -70,13 +84,21 @@
 }
 
 .termValue {
-  width: 178px;
+  width: 210px;
 }
 
+.termNumber input,
 .termValue input,
 .termValue-ranges,
-.termValue-ranges textarea {
+.termMultiValue,
+.termValue textarea {
   width: 100%;
+}
+
+.termValue textarea {
+  resize: vertical;
+  min-height: 64px;
+  line-height: 1.5;
 }
 
 .termSetting input[type="range"] {
@@ -90,9 +112,21 @@
   opacity: 0.52;
 }
 
-.termNumber,
-.termValue-offset {
-  width: 76px;
+.termNumber {
+  width: 90px;
+}
+
+.termSetting:is([data-setting="image-storage-limit"], [data-setting="scrollback-limit"]) .termNumber {
+  width: 132px;
+}
+
+.termPair .termNumber {
+  width: 98px;
+}
+
+.termNumber input,
+.termValue-offset input,
+.termValue textarea {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -129,9 +163,15 @@
 }
 
 .termHex {
-  display: flex;
+  display: grid;
+  grid-template-columns: 29px minmax(0, 1fr);
   gap: 6px;
   align-items: center;
+  max-width: 154px;
+}
+
+.termHex small {
+  grid-column: 1/-1;
 }
 
 .termSetting .termHex input[type="color"] {
@@ -151,7 +191,8 @@
   border: 0;
 }
 .termHexInput {
-  width: 84px;
+  width: 116px;
+  max-width: 100%;
   font-family: var(--mono);
 }
 
@@ -166,8 +207,7 @@
   padding: 4px 0 12px;
 }
 
-.termSlot,
-.termThemePages {
+.termSlot {
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
@@ -297,9 +337,21 @@
 }
 
 .termSwatches {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
   gap: 3px;
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 2px;
+}
+
+.termSwatches button,
+.termThemeTrigger strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .termSwatches button[aria-pressed="true"] {
@@ -309,13 +361,6 @@
   margin-left: auto;
   color: var(--accent);
 }
-.termThemePages {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-}
-
 .termShortcutRow {
   display: flex;
   gap: 8px;
@@ -329,6 +374,9 @@
 }
 
 .termShortcutKey kbd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font: 12px/1.45 var(--mono);
   background: var(--sunken);
   border: 1px solid var(--line);
@@ -381,7 +429,10 @@
 
 .termRecord .border {
   flex: 1;
+  min-width: 0;
   min-height: 42px;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .termRecord button[aria-pressed="true"] {
@@ -389,6 +440,11 @@
 }
 .termSettingsGroup [role="alert"] {
   color: var(--danger);
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.4;
+  margin-top: 3px;
 }
 .termResetText strong {
   font-size: 16px;
@@ -418,11 +474,11 @@
   }
 }
 
-@container terminal-controls (max-width:350px) {
-  .termSetting:has(.termPair, .termHex, .termValue, .termSynthesis, input[type="range"]) {
+@container terminal-controls (max-width:385px) {
+  .termSetting:has(.termNumber, .termHex, .termValue, .termSynthesis, input[type="range"]) {
     grid-template-columns: minmax(0, 1fr) auto;
   }
-  .termSetting:has(.termPair, .termHex, .termValue, .termSynthesis, input[type="range"]) > .settingsActions {
+  .termSetting:has(.termNumber, .termHex, .termValue, .termSynthesis, input[type="range"]) > .settingsActions {
     grid-column: 1/-1;
     width: 100%;
     max-width: 100%;
@@ -430,13 +486,13 @@
   .termSetting input[type="range"] {
     flex: 1;
   }
-  .termValue:not(.termValue-offset) {
+  .termValue {
     width: 100%;
   }
   .termPair {
     flex: 1;
   }
-  .termPair input {
+  .termPair .termNumber {
     width: 100%;
   }
   .termPaletteGrid {

@@ -15,6 +15,7 @@ mod menu;
 mod monitor;
 mod openssh;
 mod session;
+mod snippet_symbol;
 mod ssh;
 mod store;
 mod sync;
@@ -22,6 +23,7 @@ mod tamio_commands;
 mod tamio_import;
 mod tamio_source;
 mod tamio_sync;
+mod terminal_paste;
 mod tray;
 mod updates;
 
@@ -36,13 +38,14 @@ type Reply<T> = Result<T, String>;
 fn message(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
+static OPEN: Mutex<()> = Mutex::new(());
+
 fn store(app: &AppHandle) -> Result<&Store> {
     let slot = app.state::<OnceLock<Store>>().inner();
     if let Some(db) = slot.get() {
         return Ok(db);
     }
     // All services share one master key, including during the first concurrent launch.
-    static OPEN: Mutex<()> = Mutex::new(());
     let _guard = OPEN.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(db) = slot.get() {
         return Ok(db);
@@ -67,6 +70,7 @@ fn reconcile_connections(app: &AppHandle, catalog: &Catalog) {
         *last = generation;
     }
     forward::reconcile(app, catalog);
+    app.state::<monitor::LiveMetrics>().reconcile(app);
     app.state::<files::Browsers>().reconcile(catalog);
 }
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
@@ -138,7 +142,7 @@ fn watch(
         .start(id, events, move |rx, events| {
             session::monitor(
                 snapshot(&app)?.login(&host)?,
-                interval.unwrap_or(5),
+                interval.unwrap_or(3),
                 rx,
                 events,
                 app.state::<monitor::LiveMetrics>().inner(),
@@ -205,16 +209,9 @@ fn main() {
     if let Some(code) = agent_setup::install_cli() {
         std::process::exit(code);
     }
-    let mut context = tauri::generate_context!();
+    let context = tauri::generate_context!();
     if agent::stdio(&context.config().identifier) {
         return;
-    }
-    let background = std::env::args_os().any(|v| v == "--mcp-host");
-    if background {
-        if let Some(window) = context.config_mut().app.windows.first_mut() {
-            window.visible = false;
-            window.focus = false;
-        }
     }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -224,7 +221,11 @@ fn main() {
         }))
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED)
+                .with_state_flags(if cfg!(target_os = "macos") {
+                    StateFlags::SIZE
+                } else {
+                    StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED
+                })
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -248,9 +249,6 @@ fn main() {
             menu::setup(app)?;
             if let Err(error) = tray::setup(app) {
                 eprintln!("Tray is unavailable: {error}");
-                if background {
-                    desktop::show(app.handle());
-                }
             }
             Ok(())
         })
@@ -298,13 +296,22 @@ fn main() {
             desktop::clipboard_write,
             desktop::clipboard_read,
             desktop::set_glass,
+            desktop::native_alert,
+            desktop::build_number,
+            terminal_paste::cancel_terminal_paste,
             store::local_permissions,
             ssh::verify_host,
+            ssh::cancel_verify_host,
             keys::generate_identity,
+            keys::ssh_key_directory,
+            keys::draft_private_key,
+            keys::discard_private_key,
             keys::inspect_private_key,
             keys::load_public_key,
             keys::list_agent_keys,
             batch::batch_snippet,
+            snippet_symbol::snippet_symbol,
+            snippet_symbol::snippet_menu,
             monitor::monitor_stream,
             monitor::monitor_action,
             monitor::monitor_shell,
@@ -326,8 +333,11 @@ fn main() {
             agent::agent_set_enabled,
             agent::agent_revoke,
             agent::agent_clear_activity,
+            agent_setup::agent_skill_status,
             agent_setup::agent_install_skill,
             backup::backup,
+            backup::restore_backup,
+            backup::temporary_vault,
             sync::sync_status,
             sync::sync_action,
             sync::sync_generate,
@@ -335,14 +345,17 @@ fn main() {
             updates::check_for_updates,
             updates::download_update,
             updates::open_update,
+            updates::install_update_on_quit,
             updates::update_status,
             updates::cancel_update,
             tray::update_tray,
+            tray::native_sidebar,
             tray::hide_main_window,
             tamio_commands::tamio_local_available,
             tamio_commands::tamio_preview,
             tamio_commands::tamio_commit,
             tamio_commands::tamio_cancel,
+            tamio_commands::openssh_sources,
             tamio_commands::openssh_scan,
             tamio_commands::openssh_resolve,
             tamio_commands::openssh_public_key,

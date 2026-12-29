@@ -9,8 +9,10 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
+use ssh2::Session;
 use std::{
     collections::BTreeMap,
+    io,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
@@ -63,12 +65,11 @@ fn identities<'a>(catalog: &'a Catalog, host: &'a Host) -> impl Iterator<Item = 
 impl Route {
     fn new(vault: &Vault, rule: Forward, login: &ssh::Login) -> Result<Self> {
         ensure!(
-            rule.port != 0
-                && !rule.destination.is_empty()
-                && !rule
-                    .destination
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control()),
+            rule.port != 0,
+            "Set a target port before starting this forward."
+        );
+        ensure!(
+            rule.target_address().is_some(),
             "Check forwarding ports and destination"
         );
         let pin = login.pin.clone().context("Verify the host key first")?;
@@ -105,6 +106,9 @@ impl Route {
 struct Entry {
     route: Arc<Route>,
     status: Status,
+    // A dynamic port is no longer advertised while stopping, but cannot be
+    // assigned to another rule until the worker has released the socket.
+    bound_port: Option<u16>,
     // Dropping this sender permanently cancels the worker, even during a retry.
     cancel: Option<Sender<()>>,
     waiters: Vec<Sender<()>>,
@@ -117,7 +121,39 @@ struct Registry {
     closing: bool,
 }
 
+enum Reservation {
+    Existing(Status),
+    New(Receiver<()>),
+}
+
 impl Registry {
+    fn start(&mut self, route: Arc<Route>, approved: Option<&Catalog>) -> Result<Reservation> {
+        // Reserve and check for an existing MCP request under the same lock.
+        // A rule ID alone does not identify the approved destination or login.
+        if let Some(catalog) = approved {
+            ensure!(
+                route.current(catalog),
+                "Port forwarding settings changed. Try again."
+            );
+            if let Some(entry) = self
+                .entries
+                .get(&route.rule.id)
+                .filter(|e| e.status.active())
+            {
+                ensure!(
+                    entry.status.state != Stage::Stopping,
+                    "Port forward is still stopping"
+                );
+                ensure!(
+                    entry.route.rule == route.rule && entry.route.current(catalog),
+                    "Port forwarding settings changed. Try again."
+                );
+                return Ok(Reservation::Existing(entry.status.clone()));
+            }
+        }
+        self.reserve(route).map(Reservation::New)
+    }
+
     fn reserve(&mut self, route: Arc<Route>) -> Result<Receiver<()>> {
         ensure!(!self.closing, "Application is closing.");
         let rule = &route.rule;
@@ -127,7 +163,7 @@ impl Registry {
                 rule.listen == 0
                     || !route.same_listener(&entry.route)
                     || (entry.route.rule.listen != rule.listen
-                        && entry.status.port != Some(rule.listen)),
+                        && entry.bound_port != Some(rule.listen)),
                 "Forwarding port already in use"
             );
         }
@@ -144,6 +180,7 @@ impl Registry {
             Entry {
                 route,
                 status,
+                bound_port: None,
                 cancel: Some(cancel),
                 waiters: Vec::new(),
             },
@@ -167,6 +204,7 @@ impl Registry {
             error,
         };
         if entry.status != status {
+            entry.bound_port = port;
             entry.status = status.clone();
             self.updates.push(status.clone());
         }
@@ -178,6 +216,7 @@ impl Registry {
             return;
         };
         let failed = entry.cancel.take().is_some() && error.is_some();
+        entry.bound_port = None;
         entry.status.port = None;
         entry.status.error = if failed { error } else { None };
         entry.status.state = if failed {
@@ -274,13 +313,33 @@ pub fn stop(app: &AppHandle, id: &str) -> Result<()> {
     }))
 }
 
-pub fn start(app: &AppHandle, rule: Forward, login: ssh::Login) -> Result<Status> {
-    launch(app, Route::new(&snapshot(app)?, rule, &login)?, login)
+pub fn start_mcp(app: &AppHandle, rule: Forward, login: ssh::Login) -> Result<Status> {
+    let (route, catalog) = {
+        let vault = snapshot(app)?;
+        let route = Route::new(&vault, rule, &login)?;
+        ensure!(
+            vault.login(&route.rule.host)? == login,
+            "Port forwarding settings changed. Try again."
+        );
+        (route, vault.catalog)
+    };
+    launch(app, route, login, Some(catalog))
 }
 
-fn launch(app: &AppHandle, route: Route, login: ssh::Login) -> Result<Status> {
+fn launch(
+    app: &AppHandle,
+    route: Route,
+    login: ssh::Login,
+    approved: Option<Catalog>,
+) -> Result<Status> {
     let route = Arc::new(route);
-    let cancel = change(app, |registry| registry.reserve(route.clone()))?;
+    let cancel = match change(app, |registry| {
+        registry.start(route.clone(), approved.as_ref())
+    })? {
+        Reservation::Existing(status) => return Ok(status),
+        Reservation::New(cancel) => cancel,
+    };
+    drop(approved);
     let (ready, wait) = mpsc::channel();
     let handle = app.clone();
     let id = route.rule.id.clone();
@@ -311,6 +370,46 @@ fn launch(app: &AppHandle, route: Route, login: ssh::Login) -> Result<Status> {
     wait.recv().context("Port forward ended unexpectedly")?
 }
 
+enum Round {
+    Bound(Session, transport::Listener),
+    Retry(anyhow::Error),
+    Cancelled,
+}
+
+fn open_round(session: Result<Session>, rule: &Forward, cancel: &Receiver<()>) -> Result<Round> {
+    if transport::cancelled(cancel) {
+        return Ok(Round::Cancelled);
+    }
+    let session = match session {
+        Ok(session) => session,
+        Err(error) if ssh::retryable(&error) => return Ok(Round::Retry(error)),
+        // An unattended retry must never repeat a rejected login or bypass a changed pin.
+        Err(error) => return Err(error),
+    };
+    match transport::Listener::bind(&session, rule) {
+        Ok(listener) => Ok(Round::Bound(session, listener)),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            Err(error)
+        }
+        Err(error) => Ok(Round::Retry(error)),
+    }
+}
+
+fn notify_start(ready: &mut Option<Sender<Result<Status>>>, status: Status) -> Result<()> {
+    // Report the first outcome even if a retry is pending. Desktop and MCP callers
+    // must be able to see and cancel a reconnect without waiting for it to succeed.
+    if let Some(reply) = ready.take() {
+        reply
+            .send(Ok(status))
+            .map_err(|_| anyhow!("Port forward stopped"))?;
+    }
+    Ok(())
+}
+
 fn serve(
     app: &AppHandle,
     route: &Route,
@@ -318,9 +417,8 @@ fn serve(
     cancel: &Receiver<()>,
     ready: &mut Option<Sender<Result<Status>>>,
 ) -> Result<()> {
-    let id = &route.rule.id;
     let mut initial = Some(login);
-    while !transport::cancelled(cancel) {
+    let open = || {
         // Check again after reservation, closing the race with edits and host-key removal.
         let vault = snapshot(app)?;
         ensure!(
@@ -336,38 +434,50 @@ fn serve(
         }
         drop(vault);
         if transport::cancelled(cancel) {
-            return Ok(());
+            return Ok(Round::Cancelled);
         }
-        let session = login.connect();
-        drop(login);
-        let result = match session {
-            Ok(session) if !transport::cancelled(cancel) => {
-                let listener = transport::Listener::bind(&session, &route.rule)?;
+        open_round(login.connect(), &route.rule, cancel)
+    };
+    run_rounds(
+        &route.rule,
+        cancel,
+        ready,
+        Duration::from_secs(3),
+        open,
+        |state, port, error| {
+            change(app, |registry| {
+                registry.update(&route.rule.id, state, port, error)
+            })
+        },
+    )
+}
+
+fn run_rounds(
+    rule: &Forward,
+    cancel: &Receiver<()>,
+    ready: &mut Option<Sender<Result<Status>>>,
+    retry_delay: Duration,
+    mut open: impl FnMut() -> Result<Round>,
+    mut update: impl FnMut(Stage, Option<u16>, Option<String>) -> Result<Status>,
+) -> Result<()> {
+    while !transport::cancelled(cancel) {
+        let result = match open()? {
+            Round::Bound(session, listener) => {
                 let port = listener.port();
-                let status = change(app, |registry| {
-                    registry.update(id, Stage::Running, Some(port), None)
-                })?;
-                if let Some(reply) = ready.take() {
-                    reply
-                        .send(Ok(status))
-                        .map_err(|_| anyhow!("Port forward stopped"))?;
-                }
-                listener.run(&session, &route.rule, cancel, |error| {
-                    let _ = change(app, |registry| {
-                        registry.update(id, Stage::Running, Some(port), error)
-                    });
+                let status = update(Stage::Running, Some(port), None)?;
+                notify_start(ready, status)?;
+                listener.run(&session, rule, cancel, |error| {
+                    let _ = update(Stage::Running, Some(port), error);
                 })
             }
-            Ok(_) => return Ok(()),
-            Err(error) if ready.is_some() || !ssh::retryable(&error) => return Err(error),
-            Err(error) => Err(error),
+            Round::Cancelled => return Ok(()),
+            Round::Retry(error) => Err(error),
         };
         let Err(error) = result else { return Ok(()) };
-        change(app, |registry| {
-            registry.update(id, Stage::Reconnecting, None, Some(error.to_string()))
-        })?;
+        let status = update(Stage::Reconnecting, None, Some(error.to_string()))?;
+        notify_start(ready, status)?;
         if !matches!(
-            cancel.recv_timeout(Duration::from_secs(3)),
+            cancel.recv_timeout(retry_delay),
             Err(RecvTimeoutError::Timeout)
         ) {
             break;
@@ -390,7 +500,7 @@ pub async fn start_forward(app: AppHandle, rule: String) -> Reply<Status> {
         let login = vault.login(&rule.host)?;
         let route = Route::new(&vault, rule, &login)?;
         drop(vault);
-        launch(&app, route, login)
+        launch(&app, route, login, None)
     })
     .await
 }
@@ -411,7 +521,10 @@ pub fn forward_status(app: AppHandle) -> Vec<Status> {
 }
 
 #[cfg(test)]
-pub use transport::check_loopback;
+pub fn check_loopback(login: &ssh::Login) {
+    tests::check_rebind(login).unwrap();
+    transport::check_loopback(login);
+}
 
 #[cfg(test)]
 mod tests;

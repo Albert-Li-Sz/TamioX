@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createUpdateCenter, selectedPackage } from "../src/updateState.ts"
+import { createUpdateCenter, relativeCheckTime, selectedPackage } from "../src/updateState.ts"
 
 function fixture(preferences = {}, overrides = {}) {
   let time = Date.UTC(2026, 10, 15)
-  let disk = JSON.stringify(preferences)
+  let disk = preferences === null ? null : JSON.stringify(preferences)
   const storage = {
     getItem: () => disk,
     setItem: (_, value) => {
@@ -14,6 +14,8 @@ function fixture(preferences = {}, overrides = {}) {
   const calls = []
   const release = {
     version: "0.10.0",
+    signed: false,
+    canInstallOnQuit: false,
     notes: "Synthetic test release",
     packages: ["deb", "appimage"].map((format) => ({
       format,
@@ -37,6 +39,7 @@ function fixture(preferences = {}, overrides = {}) {
       calls.push("open " + name + " " + reveal)
     },
     cancel: async () => calls.push("cancel"),
+    installOnQuit: async (name) => calls.push("install " + name),
     ...overrides,
   }
   const restart = () => createUpdateCenter(backend, storage, () => time)
@@ -46,6 +49,7 @@ function fixture(preferences = {}, overrides = {}) {
     calls,
     release,
     backend,
+    storage,
     advance: (ms) => {
       time += ms
     },
@@ -53,8 +57,18 @@ function fixture(preferences = {}, overrides = {}) {
   }
 }
 
-test("background operations require opt-in and an eligible build", async () => {
-  const { center, calls } = fixture()
+test("fresh release installs check daily by default but never download without consent", async () => {
+  for (const saved of [null, {}]) {
+    const { center, calls } = fixture(saved)
+    await center.check(true)
+    await center.check(true)
+    assert.equal(center.snapshot().prefs.downloads, false)
+    assert.deepEqual(calls, ["check"])
+  }
+})
+
+test("background checks respect opt-out and require an eligible build", async () => {
+  const { center, calls } = fixture({ checks: false, downloads: true })
   await center.check(true)
   await center.open(false)
   assert.deepEqual(calls, [])
@@ -220,12 +234,108 @@ test("a failed refresh invalidates an old offer until native metadata is availab
   assert.deepEqual(calls, ["check", "download package.deb"])
 })
 
-test("re-enabling daily checks alone does not restart automatic downloads", async () => {
-  const { center, calls } = fixture({ checks: true, downloads: true })
+test("disabling checks pauses downloads and preserves the user's choice across restart", async () => {
+  const { center, calls, restart, disk } = fixture({ checks: true, downloads: true })
   await center.start()
   center.setChecks(false)
-  center.setChecks(true)
+  center.setDownloads(false)
+  const resumed = restart()
+  await resumed.check(true)
+  assert.equal(disk().downloads, true)
+  assert.deepEqual(calls, [])
+  resumed.setChecks(true)
+  await resumed.check(true)
+  assert.equal(resumed.snapshot().prefs.downloads, true)
+  assert.deepEqual(calls, ["check", "download package.deb"])
+})
+
+test("menu and sidebar open the independent dialog and recheck even with a cached offer", async () => {
+  const { center, calls, backend } = fixture()
   await center.check(true)
-  assert.equal(center.snapshot().prefs.downloads, false)
+  assert.equal(center.snapshot().dialog, false)
+  await center.showDialog(true)
+  assert.equal(center.snapshot().dialog, true)
+  assert.deepEqual(calls, ["check", "check"])
+  center.closeDialog()
+  backend.check = async () => { throw new Error("offline") }
+  await center.showDialog(true)
+  assert.equal(center.snapshot().dialog, true)
+  assert.match(center.snapshot().error, /offline/)
+})
+
+test("a failed package preference save remains visible until a successful save", async () => {
+  const { center, storage, disk } = fixture()
+  await center.check()
+  const write = storage.setItem
+  storage.setItem = () => { throw new Error("no storage") }
+  center.choose("appimage")
+  assert.equal(selectedPackage(center.snapshot()).format, "appimage")
+  assert.equal(center.snapshot().error, "Update preferences could not be saved.")
+  assert.equal(disk().format, "")
+  await center.download()
+  assert.equal(center.snapshot().error, "Update preferences could not be saved.")
+  storage.setItem = write
+  center.choose("deb")
+  assert.equal(center.snapshot().error, "")
+  assert.equal(disk().format, "deb")
+})
+
+test("relative check times cover recent and older dates in both languages", () => {
+  const now = Date.UTC(2026, 1, 16)
+  assert.equal(relativeCheckTime(now, "en", now), "now")
+  assert.equal(relativeCheckTime(now - 180_000, "en", now), "3 minutes ago")
+  assert.equal(relativeCheckTime(now - 7_200_000, "zh-CN", now), "2小时前")
+  assert.equal(relativeCheckTime(now - 86_400_000, "en", now), "yesterday")
+})
+
+function macRelease() {
+  const state = fixture()
+  const [dmg] = state.release.packages
+  Object.assign(dmg, { name: "package.dmg", format: "dmg", ready: true })
+  Object.assign(state.release, { packages: [dmg], signed: true, canInstallOnQuit: true })
+  return state
+}
+
+test("quit installs only a ready, signed Mac update after a separate one-time choice", async () => {
+  for (const invalid of [{ signed: false }, { canInstallOnQuit: false }, { packages: [] }]) {
+    const { center, calls, release } = macRelease()
+    Object.assign(release, invalid)
+    await center.check()
+    center.setInstallOnQuit(true)
+    await center.prepareQuit()
+    assert.deepEqual(calls, ["check"])
+  }
+  const { center, calls, disk } = macRelease()
+  await center.check()
+  await center.prepareQuit()
   assert.deepEqual(calls, ["check"])
+  center.setInstallOnQuit(true)
+  assert.equal(disk().installOnQuit, undefined)
+  await center.prepareQuit()
+  await center.prepareQuit()
+  assert.deepEqual(calls, ["check", "install package.dmg"])
+})
+
+test("refresh cannot transfer installation consent to a changed update", async () => {
+  const { center, calls, release, backend } = macRelease()
+  await center.check()
+  center.setInstallOnQuit(true)
+  backend.check = async () => ({
+    ...release, packages: [{ ...release.packages[0], sha256: "1".repeat(64) }],
+  })
+  await center.check()
+  assert.equal(center.snapshot().installOnQuit, false)
+  await center.prepareQuit()
+  assert.deepEqual(calls, ["check"])
+})
+
+test("failed installation reports the error and permits quitting again without retrying", async () => {
+  const { center, backend } = macRelease()
+  await center.check()
+  center.setInstallOnQuit(true)
+  backend.installOnQuit = async () => { throw new Error("changed") }
+  await assert.rejects(center.prepareQuit(), /changed/)
+  assert.match(center.snapshot().error, /changed/)
+  assert.equal(center.snapshot().installOnQuit, false)
+  await center.prepareQuit()
 })

@@ -1,5 +1,5 @@
-//! Change stamps stay on the device. Only explicitly selected records enter
-//! this document, so granting a local permission can never upload it.
+//! Change stamps and approvals stay on the device. An incoming startup
+//! reference or keyboard shortcut is not permission to run a command.
 use super::{file::digest, Issue, Kinds};
 use crate::{
     agent::Step,
@@ -64,6 +64,7 @@ struct Stamp {
 type Stamps = BTreeMap<String, Stamp>;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub(super) struct State {
     servers: Stamps,
     logins: Stamps,
@@ -72,6 +73,50 @@ pub(super) struct State {
     forwards: Stamps,
     known: Stamps,
     settings: Stamps,
+    links: BTreeMap<String, Links>,
+    input: BTreeMap<String, Input>,
+    pub(super) pending: Vec<Pending>,
+}
+
+// Keep an unapproved reference intact when publishing an unrelated edit,
+// such as renaming a server. A deliberate local edit supersedes the hint.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Links {
+    target: String,
+    startup: String,
+    identity: String,
+    local_startup: String,
+    local_identity: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Input {
+    local: Option<String>,
+    remote: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Pending {
+    pub(super) kind: String,
+    pub(super) item: String,
+    pub(super) review: Option<Choice>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Choice {
+    Startup(String),
+    Identity(String),
+    Terminal(String),
+}
+
+#[derive(Serialize, Clone)]
+pub(super) struct Review {
+    pub(super) choice: Choice,
+    pub(super) revision: String,
+    title: String,
+    detail: Option<String>,
 }
 
 impl State {
@@ -80,6 +125,7 @@ impl State {
         // A local absence while opted out must never become a deletion.
         if before.servers != after.servers {
             self.servers.clear();
+            self.links.clear();
         }
         if before.identities != after.identities {
             self.identities.clear();
@@ -99,6 +145,113 @@ impl State {
         if before.settings != after.settings {
             self.settings.clear();
         }
+        if before.settings != after.settings || before.terminal_input != after.terminal_input {
+            self.settings.retain(|key, _| !review_setting(key));
+            self.input.clear();
+        }
+        self.pending.clear();
+    }
+
+    fn defer(&mut self, kind: &str, item: &str, review: Option<Choice>) {
+        self.pending.push(Pending {
+            kind: kind.into(),
+            item: item.into(),
+            review,
+        });
+    }
+
+    pub(super) fn review(&self, vault: &Vault, choice: Choice, revision: String) -> Result<Review> {
+        ensure!(
+            self.pending
+                .iter()
+                .any(|p| p.review.as_ref() == Some(&choice)),
+            Issue::Changed
+        );
+        let (title, detail) = match &choice {
+            Choice::Terminal(key) => {
+                let input = self.input.get(key).context(Issue::Changed)?;
+                (key.clone(), input.remote.clone())
+            }
+            Choice::Startup(id) | Choice::Identity(id) => {
+                let host = vault.host(id)?;
+                let links = self.links.get(id).context(Issue::Changed)?;
+                ensure!(
+                    links.target == target(host)?
+                        && links.local_startup == host.startup
+                        && links.local_identity == host.identity,
+                    Issue::Changed
+                );
+                let title = format!("{} · {}@{}", host.name, host.username, host.endpoint());
+                if matches!(&choice, Choice::Startup(_)) {
+                    ensure!(host.auth != Auth::Pending, Issue::Changed);
+                    let snippet = vault
+                        .catalog
+                        .snippets
+                        .iter()
+                        .find(|s| s.id == links.startup)
+                        .context(Issue::Changed)?;
+                    (
+                        format!("{title} · {}", snippet.name),
+                        Some(snippet.code.clone()),
+                    )
+                } else {
+                    ensure!(host.auth == Auth::Pending, Issue::Changed);
+                    let identity = vault
+                        .catalog
+                        .identities
+                        .iter()
+                        .find(|i| i.id == links.identity)
+                        .context(Issue::Changed)?;
+                    let method = serde_json::to_value(&identity.auth)?;
+                    let detail = format!(
+                        "{} · {} · {}\n{}",
+                        identity.name,
+                        identity.username,
+                        method.as_str().context(Issue::Failed)?,
+                        identity.id
+                    );
+                    (title, Some(detail))
+                }
+            }
+        };
+        ensure!(
+            crate::agent::safe_field(vault, &Value::Null, &title)
+                && detail
+                    .as_deref()
+                    .is_none_or(|value| crate::agent::safe_field(vault, &Value::Null, value)),
+            Issue::Sensitive
+        );
+        Ok(Review {
+            choice,
+            revision,
+            title,
+            detail,
+        })
+    }
+
+    pub(super) fn approve(&mut self, vault: &mut Vault, choice: &Choice) -> Result<()> {
+        // Revalidate against the same vault revision that was reviewed. Never
+        // take the target, command text or identity from the frontend.
+        self.review(vault, choice.clone(), String::new())?;
+        match choice {
+            Choice::Terminal(key) => {
+                let input = self.input.remove(key).context(Issue::Changed)?;
+                apply_setting(vault, key, input.remote.map(Value::String).as_ref())?;
+            }
+            Choice::Startup(id) | Choice::Identity(id) => {
+                let mut host = vault.host(id)?.clone();
+                let links = self.links.get(id).context(Issue::Changed)?;
+                if matches!(choice, Choice::Startup(_)) {
+                    host.startup.clone_from(&links.startup);
+                } else {
+                    host.auth = Auth::Identity;
+                    host.identity.clone_from(&links.identity);
+                    host.startup.clear();
+                }
+                vault.edit(Edit::Host(host), None)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -158,7 +311,12 @@ fn reconcile<T: Serialize>(
                 if digest != theirs.digest {
                     incoming.insert(id.clone());
                 }
-                if theirs.digest.is_none() && now.saturating_sub(theirs.modified) > TOMBSTONE_MS {
+                // A blocked deletion still needs its tombstone on the next
+                // round, even when this device was offline for six months.
+                if item.is_none()
+                    && theirs.digest.is_none()
+                    && now.saturating_sub(theirs.modified) > TOMBSTONE_MS
+                {
                     state.remove(&id);
                     remote.remove(&id);
                     *dirty = true;
@@ -230,6 +388,23 @@ fn server(host: &Host) -> Host {
     copy
 }
 
+fn outgoing(host: &Host, state: &State) -> Result<Host> {
+    let mut copy = server(host);
+    copy.startup.clone_from(&host.startup);
+    copy.identity.clone_from(&host.identity);
+    if let Some(links) = state.links.get(&host.id) {
+        if links.target == target(host)? {
+            if links.local_startup == host.startup {
+                copy.startup.clone_from(&links.startup);
+            }
+            if links.local_identity == host.identity && !links.identity.is_empty() {
+                copy.identity.clone_from(&links.identity);
+            }
+        }
+    }
+    Ok(copy)
+}
+
 fn logins(vault: &Vault) -> Result<BTreeMap<String, Login>> {
     vault
         .catalog
@@ -281,17 +456,24 @@ fn identities(vault: &Vault) -> BTreeMap<String, (Identity, Option<Credential>)>
         .collect()
 }
 
+fn route_target(vault: &Vault, route: &Forward) -> Result<String> {
+    if route.host.is_empty() {
+        // A detached rule has no login target and cannot be started.
+        return Ok(String::new());
+    }
+    target(vault.host(&route.host)?)
+}
+
 fn routes(vault: &Vault) -> Result<BTreeMap<String, Route>> {
     vault
         .catalog
         .forwards
         .iter()
         .map(|item| {
-            let host = vault.host(&item.host)?;
             Ok((
                 item.id.clone(),
                 Route {
-                    target: target(host)?,
+                    target: route_target(vault, item)?,
                     forward: item.clone(),
                 },
             ))
@@ -331,6 +513,7 @@ impl Document {
     ) -> Result<Changes> {
         let mut changes = Changes::default();
         let dirty = &mut changes.upload;
+        state.pending.clear();
         // Pins authorize monitoring even when background monitoring is off.
         // Strip them before comparing, importing or re-sealing older documents.
         for host in self
@@ -349,8 +532,8 @@ impl Document {
                 .catalog
                 .hosts
                 .iter()
-                .map(|h| (h.id.clone(), server(h)))
-                .collect();
+                .map(|h| Ok((h.id.clone(), outgoing(h, state)?)))
+                .collect::<Result<_>>()?;
             hosts = reconcile(records, &mut state.servers, &mut self.servers, now, dirty)?;
             if kinds.identities {
                 hosts.extend(reconcile(
@@ -401,14 +584,14 @@ impl Document {
         for id in forwards {
             if let Some(route) = get(&self.forwards, &id) {
                 ensure!(route.forward.id == id, Issue::Unreadable);
-                let host = vault.host(&route.forward.host).ok();
-                if host.map(target).transpose()?.as_ref() != Some(&route.target) {
+                if !route_target(vault, &route.forward).is_ok_and(|target| target == route.target) {
                     // A UUID alone isn't enough to redirect a port forward.
                     // Retry when the matching server has reached this device.
                     state.forwards.remove(&id);
+                    state.defer("forward", &route.forward.name, None);
                     continue;
                 }
-                vault.edit(Edit::Forward(route.forward.clone()), None)?;
+                vault.edit(route.forward.clone().into_saved_edit(), None)?;
             } else if vault.catalog.forwards.iter().any(|f| f.id == id) {
                 vault.edit(Edit::Delete(id), None)?;
             }
@@ -421,6 +604,7 @@ impl Document {
                 if vault.catalog.forwards.iter().any(|f| f.host == id) {
                     state.servers.remove(&id);
                     state.logins.remove(&id);
+                    state.defer("server", &vault.host(&id)?.name, None);
                     continue;
                 }
                 vault.edit(Edit::Delete(id), None)?;
@@ -438,23 +622,101 @@ impl Document {
                     .any(|h| h.auth == Auth::Identity && h.identity == id)
                 {
                     state.identities.remove(&id);
+                    if let Some(identity) = vault.catalog.identities.iter().find(|i| i.id == id) {
+                        state.defer("identity", &identity.name, None);
+                    }
                     continue;
                 }
                 vault.edit(Edit::Delete(id), None)?;
                 changes.catalog = true;
             }
         }
+        if kinds.servers {
+            self.track_links(vault, state, kinds.identities)?;
+        }
         if kinds.known {
             changes.catalog |= self.merge_known(vault, &mut state.known, now, dirty)?;
         }
         if kinds.settings {
-            changes.preferences =
-                sync_preferences(vault, &mut state.settings, &mut self.settings, now, dirty)?;
+            changes.preferences = sync_preferences(
+                vault,
+                state,
+                &mut self.settings,
+                now,
+                dirty,
+                kinds.terminal_input,
+            )?;
         }
         if kinds.activity {
             changes.catalog |= sync_activity(vault, &mut self.activity, dirty)?;
         }
+        for pending in &mut state.pending {
+            pending.item = crate::agent::scrub(vault, std::mem::take(&mut pending.item));
+        }
         Ok(changes)
+    }
+
+    fn track_links(&self, vault: &Vault, state: &mut State, with_logins: bool) -> Result<()> {
+        state.links.clear();
+        for host in &vault.catalog.hosts {
+            let Some(remote) = get(&self.servers, &host.id) else {
+                continue;
+            };
+            let binding = target(host)?;
+            if binding != target(remote)? {
+                continue;
+            }
+            if !remote.startup.is_empty() && remote.startup != host.startup {
+                let available = host.auth != Auth::Pending
+                    && vault
+                        .catalog
+                        .snippets
+                        .iter()
+                        .any(|s| s.id == remote.startup);
+                state.defer(
+                    if available {
+                        "startup"
+                    } else {
+                        "snippetMissing"
+                    },
+                    &host.name,
+                    available.then(|| Choice::Startup(host.id.clone())),
+                );
+            }
+            if host.auth == Auth::Pending {
+                if !remote.identity.is_empty() {
+                    // When the credentials category is on, its stronger
+                    // binding check takes priority over the server hint.
+                    let login = get(&self.logins, &host.id);
+                    let available = (!with_logins || login.is_none())
+                        && vault
+                            .catalog
+                            .identities
+                            .iter()
+                            .any(|i| i.id == remote.identity);
+                    state.defer(
+                        if available { "login" } else { "loginMissing" },
+                        &host.name,
+                        available.then(|| Choice::Identity(host.id.clone())),
+                    );
+                } else if with_logins && get(&self.logins, &host.id).is_some() {
+                    state.defer("loginMissing", &host.name, None);
+                }
+            }
+            if !remote.startup.is_empty() || !remote.identity.is_empty() {
+                state.links.insert(
+                    host.id.clone(),
+                    Links {
+                        target: binding,
+                        startup: remote.startup.clone(),
+                        identity: remote.identity.clone(),
+                        local_startup: host.startup.clone(),
+                        local_identity: host.identity.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     fn merge_known(
@@ -575,7 +837,14 @@ impl Document {
                 if let Some(login) = get(&self.logins, &host.id) {
                     check_secret(&login.auth, login.credential.as_ref())?;
                     let previous = old.filter(|_| same_target);
-                    if login.target == binding && self.matches_login(vault, login, previous)? {
+                    // A server-only edit can point to a different identity
+                    // while the old login is still in the shared file.
+                    let same_identity = item.identity.is_empty()
+                        || (login.auth == Auth::Identity && login.identity == item.identity);
+                    if login.target == binding
+                        && same_identity
+                        && self.matches_login(vault, login, previous)?
+                    {
                         host.auth = login.auth.clone();
                         host.identity.clone_from(&login.identity);
                         secret.clone_from(&login.credential);
@@ -598,7 +867,13 @@ impl Document {
             let same_login = crate::ssh::same_connection(previous, &host)
                 && secret.as_ref() == vault.credentials.get(&host.id);
             if same_login {
-                host.startup.clone_from(&previous.startup);
+                let was_shared = state
+                    .links
+                    .get(&host.id)
+                    .is_some_and(|links| links.startup == previous.startup);
+                if !was_shared || item.startup == previous.startup {
+                    host.startup.clone_from(&previous.startup);
+                }
                 if previous == &host {
                     return Ok(false);
                 }
@@ -609,14 +884,30 @@ impl Document {
     }
 }
 
-// Use an allowlist in both directions. Future terminal commands, key bindings,
-// paste protections and other permissions must default to device-local.
-fn allowed_setting(key: &str, value: &Value) -> bool {
+// Inputs which could send text, write to a clipboard or suppress a warning
+// require separate sharing consent and local review of each incoming change.
+fn review_setting(key: &str) -> bool {
+    matches!(
+        key.strip_prefix("terminal."),
+        Some(
+            "copy-on-select"
+                | "keybind"
+                | "clipboard-paste-protection"
+                | "clipboard-paste-bracketed-safe"
+                | "enquiry-response"
+                | "vt-kam-allowed"
+        )
+    )
+}
+
+// This allowlist is shared with encrypted backups. Language and window
+// materials can be restored from a backup but stay local during ongoing sync.
+pub(crate) fn allowed_setting(key: &str, value: &Value) -> bool {
     match key {
         "theme" => matches!(value.as_str(), Some("light" | "dark" | "system")),
         "language" => matches!(value.as_str(), Some("system" | "zh" | "en")),
         "font" => value.as_f64().is_some_and(|v| (4.0..=144.0).contains(&v)),
-        "interval" => matches!(value.as_u64(), Some(3 | 5 | 10 | 15 | 30 | 60)),
+        "interval" => matches!(value.as_u64(), Some(3..=3600)),
         "timeout" => matches!(value.as_u64(), Some(2..=30)),
         "monitor" | "glass" | "openSession" | "confirmClose" | "hiddenFiles" => value.is_boolean(),
         _ => {
@@ -676,6 +967,8 @@ fn allowed_setting(key: &str, value: &Value) -> bool {
                             | "window-padding-color"
                             | "selection-clear-on-copy"
                             | "selection-clear-on-typing"
+                            | "clipboard-trim-trailing-spaces"
+                            | "title"
                             | "mouse-scroll-multiplier"
                             | "mouse-shift-capture"
                             | "cursor-click-to-move"
@@ -688,65 +981,165 @@ fn allowed_setting(key: &str, value: &Value) -> bool {
     }
 }
 
+fn shared_setting(key: &str, value: &Value, terminal_input: bool) -> bool {
+    if matches!(key, "language" | "glass") {
+        return false;
+    }
+    if review_setting(key) {
+        return terminal_input
+            && value.as_str().is_some_and(|text| match key {
+                "terminal.keybind" | "terminal.enquiry-response" => text.len() <= 131_072,
+                "terminal.copy-on-select" => matches!(text, "false" | "true" | "clipboard"),
+                _ => matches!(text, "false" | "true"),
+            });
+    }
+    allowed_setting(key, value)
+}
+
+fn apply_setting(vault: &mut Vault, key: &str, value: Option<&Value>) -> Result<()> {
+    let prefs = vault
+        .local
+        .entry("preferences".into())
+        .or_insert_with(|| serde_json::json!({}));
+    let prefs = prefs.as_object_mut().context(Issue::Failed)?;
+    let (map, field) = if let Some(field) = key.strip_prefix("terminal.") {
+        let terminal = prefs
+            .entry("terminal")
+            .or_insert_with(|| serde_json::json!({}));
+        (terminal.as_object_mut().context(Issue::Failed)?, field)
+    } else {
+        (prefs, key)
+    };
+    if let Some(value) = value {
+        map.insert(field.into(), value.clone());
+    } else {
+        map.remove(field);
+    }
+    Ok(())
+}
+
 fn sync_preferences(
     vault: &mut Vault,
-    stamps: &mut Stamps,
+    state: &mut State,
     settings: &mut Entries<Value>,
     now: u64,
     dirty: &mut bool,
+    terminal_input: bool,
 ) -> Result<Option<Value>> {
     let mut local = BTreeMap::new();
+    let mut blocked = BTreeSet::new();
     if let Some(prefs) = vault.local.get("preferences").and_then(Value::as_object) {
         for (key, value) in prefs {
             if key == "terminal" {
                 if let Some(terminal) = value.as_object() {
                     for (field, val) in terminal {
                         let key = format!("terminal.{field}");
-                        if allowed_setting(&key, val) {
+                        if shared_setting(&key, val, terminal_input) {
+                            if matches!(field.as_str(), "keybind" | "enquiry-response" | "title")
+                                && val.as_str().is_some_and(|text| {
+                                    !crate::agent::safe_field(vault, &Value::Null, text)
+                                })
+                            {
+                                blocked.insert(key);
+                                continue;
+                            }
                             local.insert(key, val.clone());
                         }
                     }
                 }
-            } else if !key.contains('.') && allowed_setting(key, value) {
+            } else if !key.contains('.') && shared_setting(key, value, terminal_input) {
                 local.insert(key.clone(), value.clone());
             }
         }
     }
-    let incoming = reconcile(local, stamps, settings, now, dirty)?;
+    state.settings.retain(|key, _| {
+        !blocked.contains(key)
+            && !matches!(key.as_str(), "language" | "glass")
+            && (terminal_input || !review_setting(key))
+    });
+    for key in &blocked {
+        // Do not turn a withheld local value into a deletion on other devices.
+        state.defer("sensitive", key, None);
+        state.input.remove(key);
+    }
+    let inputs: BTreeMap<_, _> = local
+        .iter()
+        .filter(|(key, _)| review_setting(key))
+        .filter_map(|(key, val)| Some((key.clone(), val.as_str()?.to_owned())))
+        .collect();
+    // A local value retained while awaiting approval is not a new edit.
+    for (key, pending) in &state.input {
+        if terminal_input && inputs.get(key) == pending.local.as_ref() {
+            if let Some(value) = &pending.remote {
+                local.insert(key.clone(), Value::String(value.clone()));
+            } else {
+                local.remove(key);
+            }
+        }
+    }
+    let incoming = reconcile(local, &mut state.settings, settings, now, dirty)?;
+    state.input.clear();
+    if terminal_input {
+        for (key, entry) in settings.iter().filter(|(key, _)| review_setting(key)) {
+            if blocked.contains(key) {
+                continue;
+            }
+            if entry
+                .value
+                .as_ref()
+                .is_some_and(|v| !shared_setting(key, v, true))
+            {
+                state.settings.remove(key);
+                continue;
+            }
+            let local = inputs.get(key).cloned();
+            let remote = entry
+                .value
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if local != remote {
+                state.input.insert(key.clone(), Input { local, remote });
+                state.defer("terminal", key, Some(Choice::Terminal(key.clone())));
+            }
+        }
+    }
     let mut changed = false;
     for key in incoming {
         let value = get(settings, &key);
         // On an older client an unsupported preference is neither applied nor
         // considered locally deleted when the next sync runs.
-        if value.is_some_and(|v| !allowed_setting(&key, v)) {
-            stamps.remove(&key);
+        if blocked.contains(&key) || value.is_some_and(|v| !shared_setting(&key, v, terminal_input))
+        {
+            state.settings.remove(&key);
             continue;
         }
-        let prefs = vault
-            .local
-            .entry("preferences".into())
-            .or_insert_with(|| serde_json::json!({}));
-        let prefs = prefs.as_object_mut().context(Issue::Failed)?;
-        let (map, field) = if let Some(field) = key.strip_prefix("terminal.") {
-            let terminal = prefs
-                .entry("terminal")
-                .or_insert_with(|| serde_json::json!({}));
-            (terminal.as_object_mut().context(Issue::Failed)?, field)
-        } else {
-            (prefs, key.as_str())
-        };
-        if let Some(value) = value {
-            map.insert(field.into(), value.clone());
-        } else {
-            map.remove(field);
+        if !review_setting(&key) && !matches!(key.as_str(), "language" | "glass") {
+            apply_setting(vault, &key, value)?;
+            changed = true;
         }
-        changed = true;
     }
     Ok(if changed {
         vault.local.get("preferences").cloned()
     } else {
         None
     })
+}
+
+fn recent_activity(steps: &[Step]) -> impl Iterator<Item = &Step> {
+    Step::groups(steps)
+        .into_iter()
+        .rev()
+        .filter(move |indices| indices.iter().any(|&i| steps[i].outcome != "Pending"))
+        .take(ACTIVITY_LIMIT)
+        .flat_map(move |indices| {
+            indices
+                .into_iter()
+                .rev()
+                .map(move |i| &steps[i])
+                .filter(|step| step.outcome != "Pending")
+                .take(Step::STEP_LIMIT)
+        })
 }
 
 fn sync_activity(vault: &mut Vault, remote: &mut Vec<Step>, dirty: &mut bool) -> Result<bool> {
@@ -758,13 +1151,7 @@ fn sync_activity(vault: &mut Vault, remote: &mut Vec<Step>, dirty: &mut bool) ->
         .unwrap_or(0);
     let local = &vault.catalog.activity;
     let ids: BTreeSet<_> = local.iter().map(|s| s.id.as_str()).collect();
-    for entry in remote.iter().chain(
-        local
-            .iter()
-            .rev()
-            .filter(|s| s.outcome != "Pending")
-            .take(ACTIVITY_LIMIT),
-    ) {
+    for entry in remote.iter().chain(recent_activity(local)) {
         if entry.outcome == "Pending" || all.contains_key(&entry.id) {
             continue;
         }
@@ -779,7 +1166,12 @@ fn sync_activity(vault: &mut Vault, remote: &mut Vec<Step>, dirty: &mut bool) ->
     }
     let mut entries: Vec<_> = all.into_values().collect();
     entries.sort_by(|a, b| (a.time, &a.id).cmp(&(b.time, &b.id)));
-    entries.drain(..entries.len().saturating_sub(ACTIVITY_LIMIT));
+    // Group after deduplication, since two devices may hold different steps
+    // of the same task. Keep stable chronological order in the v1 file.
+    let selected: BTreeSet<_> = recent_activity(&entries)
+        .map(|step| step.id.clone())
+        .collect();
+    entries.retain(|step| selected.contains(&step.id));
     *dirty |= fingerprint(&entries)? != fingerprint(remote)?;
     *remote = entries;
 

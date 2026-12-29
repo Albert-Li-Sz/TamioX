@@ -24,7 +24,7 @@
   "Change server": "修改服务器",
   "Remove server": "删除服务器",
   "Delete the server and any private login": "删除服务器及其专用登录凭据",
-  "Delete the server, its private login and these forwards:": "删除服务器、专用登录凭据及以下转发规则",
+  "Delete the server and its private login. Stop these forwards and keep their rules:": "删除服务器及其专用登录凭据。以下转发将停止，规则会保留",
   "Sign-in method": "登录方式",
   "Server ID": "服务器 ID",
   "Key type": "密钥类型",

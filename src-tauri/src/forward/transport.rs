@@ -12,6 +12,10 @@ use tokio::sync::oneshot;
 const AGAIN: ErrorCode = ErrorCode::Session(-37);
 const POLL: Duration = Duration::from_millis(8);
 const BACKLOG: usize = 64;
+// Pending remote requests and established streams have separate budgets. Keep
+// at most 2 MiB of application buffers per listener, including both directions.
+const BUFFER_SIZE: usize = 8192;
+const MAX_CHANNELS: usize = (2 * 1024 * 1024) / (2 * BUFFER_SIZE);
 
 pub(super) fn cancelled(cancel: &Receiver<()>) -> bool {
     !matches!(cancel.try_recv(), Err(TryRecvError::Empty))
@@ -31,7 +35,7 @@ impl Pipe {
             return Ok(false);
         }
         if self.offset == self.end {
-            self.bytes.resize(16384, 0);
+            self.bytes.resize(BUFFER_SIZE, 0);
             match src.read(&mut self.bytes) {
                 Ok(0) => {
                     self.closed = true;
@@ -137,13 +141,14 @@ impl Listener {
             })
         } else {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, rule.listen)).map_err(|e| {
-                match e.kind() {
-                    io::ErrorKind::AddrInUse => anyhow!("Forwarding port already in use"),
+                let message = match e.kind() {
+                    io::ErrorKind::AddrInUse => "Forwarding port already in use",
                     io::ErrorKind::PermissionDenied => {
-                        anyhow!("Permission denied for the local forwarding port")
+                        "Permission denied for the local forwarding port"
                     }
-                    _ => anyhow!("Could not open the local forwarding port"),
-                }
+                    _ => "Could not open the local forwarding port",
+                };
+                anyhow!(e).context(message)
             })?;
             listener.set_nonblocking(true)?;
             Ok(Self {
@@ -256,7 +261,7 @@ impl Listener {
                     keepalive = Instant::now();
                 }
                 let mut active = false;
-                if pipes.len() + closing.len() < BACKLOG {
+                if pipes.len() + closing.len() < MAX_CHANNELS {
                     match self.accept(session, rule)? {
                         Incoming::Connected(socket, channel) => {
                             socket.set_nonblocking(true)?;
@@ -355,13 +360,16 @@ pub fn check_loopback(login: &crate::ssh::Login) {
         drop(rejected);
         let destination = TcpListener::bind(target).unwrap();
         let (accepted, peer) = mpsc::channel();
+        // Keep earlier clients open until we have exceeded the old 64-channel
+        // cap. The remote request queue must not limit established connections.
+        let count = BACKLOG + 1;
         let acceptor = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..count {
                 let _ = accepted.send(destination.accept().unwrap().0);
             }
         });
         let mut clients = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..count {
             let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             client.set_read_timeout(Some(WAIT)).unwrap();
             assert_eq!(updates.recv_timeout(WAIT).unwrap(), None);

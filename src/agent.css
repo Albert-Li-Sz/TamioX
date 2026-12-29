@@ -137,6 +137,33 @@
   max-width: min(300px, 100%);
 }
 
+.empty.mcpServerEmpty {
+  min-height: 220px;
+}
+
+.mcpReads {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+  font-size: 12px;
+  padding-bottom: 8px;
+}
+
+.mcpActivity .mcpPreview {
+  max-height: 12em;
+  margin: 4px 0 0 18px;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.mcpRetention {
+  margin-block: 6px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .mcpActivity input.mcpSearch {
   width: 100%;
   margin: 6px 0 10px;
@@ -146,6 +173,7 @@
 .mcpEntry {
   border-top: 1px solid var(--line);
   padding-block: 9px;
+  overflow-wrap: anywhere;
 }
 
 .mcpEntry summary,
@@ -185,6 +213,11 @@
   width: 12px;
   height: 12px;
   color: var(--secondary);
+  flex: none;
+}
+
+.mcpEntry details[open] .mcpActivityLabel svg.lucide {
+  transform: rotate(90deg);
 }
 
 .mcpActivityLabel strong small {

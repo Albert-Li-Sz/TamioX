@@ -1,6 +1,9 @@
 {
   "Choose a single OpenSSH public key": "请选择一个只包含一把 OpenSSH 公钥的文件，或粘贴一行公钥。",
   "Check the private key format and passphrase": "请检查私钥格式和口令。",
+  "This private key draft expired. Select the file or generate a new key.": "私钥草稿已过期，请重新选择文件或生成新密钥。",
+  "Too many private key drafts. Close another editor and try again.": "私钥草稿过多，请关闭其他编辑窗口后重试。",
+  "This is a public key. Paste the private key instead.": "这是公钥，请在此处粘贴私钥。",
   "The public key does not match the private key": "公钥与私钥不匹配。",
   "Choose SSH key authentication": "请选择 SSH 密钥认证。",
   "Check the identity before replacing its key": "身份信息已变化，请重新核对后再替换密钥。",

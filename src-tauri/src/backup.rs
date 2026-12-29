@@ -1,17 +1,20 @@
 use crate::{
     blocking, store,
-    store::{Auth, Catalog, Edit, Vault},
+    store::{Auth, Catalog, Edit, Store, Vault},
     Reply,
 };
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use zeroize::Zeroizing;
 
 const FORMAT: &[u8] = b"TamioDesktop\x01";
@@ -26,6 +29,12 @@ fn derive(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Review {
+    added: usize,
+    replaced: usize,
+    settings: usize,
+    trusted: usize,
+    activity: usize,
+    skipped_activity: usize,
     pending_auth: usize,
     pending_local: usize,
     disabled_automatic: usize,
@@ -33,10 +42,126 @@ struct Review {
     skipped_forwards: usize,
 }
 
+impl Review {
+    fn changed(&self) -> bool {
+        self.added + self.replaced + self.settings + self.trusted + self.activity != 0
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Scope {
+    settings: bool,
+    known: bool,
+    activity: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Choices {
+    confirmed: bool,
+    new_vault: bool,
+    replace: HashSet<String>,
+    settings: bool,
+    trust: BTreeMap<String, String>,
+    activity: bool,
+    startup: bool,
+}
+
+#[derive(Serialize)]
+struct Conflict {
+    kind: &'static str,
+    id: String,
+    before: String,
+    after: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Preview {
+    token: String,
+    new_vault: bool,
+    added: usize,
+    conflicts: Vec<Conflict>,
+    known: BTreeMap<String, String>,
+    skipped_keys: usize,
+    settings: usize,
+    activity: usize,
+    startup: usize,
+}
+
 #[derive(Serialize)]
 pub(crate) struct BackupResult {
     catalog: Option<Catalog>,
     review: Review,
+    #[serde(skip)]
+    preferences: Option<Value>,
+}
+
+// Use the same allowlist on export and import. An encrypted file can still
+// come from another person, so never import arbitrary local preferences.
+fn portable_settings(vault: &Vault) -> Value {
+    let mut result = json!({});
+    if let Some(prefs) = vault.local.get("preferences").and_then(Value::as_object) {
+        for (key, value) in prefs {
+            if key == "terminal" {
+                if let Some(fields) = value.as_object() {
+                    for (field, setting) in fields {
+                        if crate::sync::allowed_setting(&format!("terminal.{field}"), setting) {
+                            result["terminal"][field] = setting.clone();
+                        }
+                    }
+                }
+            } else if (!key.contains('.') && crate::sync::allowed_setting(key, value))
+                || (key == "redact" && matches!(value.as_str(), Some("sensitive" | "all")))
+            {
+                result[key] = value.clone();
+            }
+        }
+    }
+    result
+}
+
+fn allowed_pin(endpoint: &str, pin: &str) -> bool {
+    endpoint
+        .strip_prefix('[')
+        .and_then(|s| s.rsplit_once("]:"))
+        .is_some_and(|(address, port)| {
+            !address.is_empty()
+                && address.len() <= 1024
+                && !address.contains(['[', ']', '/'])
+                && !address.chars().any(char::is_whitespace)
+                && crate::agent::readable(address)
+                && !address.contains("PRIVATE KEY-----")
+                && port
+                    .parse::<u16>()
+                    .is_ok_and(|p| p != 0 && p.to_string() == port)
+                && store::valid_fingerprint(pin)
+        })
+}
+
+fn selected_data(mut vault: Vault, scope: &Scope) -> Vault {
+    let preferences = scope.settings.then(|| portable_settings(&vault));
+    let mut known = std::mem::take(&mut vault.catalog.known);
+    let mut activity = std::mem::take(&mut vault.catalog.activity);
+    if scope.activity {
+        activity.retain(|step| step.outcome != "Pending");
+        for step in &mut activity {
+            crate::agent::scrub_activity(&vault, step);
+        }
+    }
+    let mut result = portable(vault);
+    if let Some(settings) = preferences.filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+        result.local.insert("preferences".into(), settings);
+    }
+    if scope.known {
+        known.retain(|endpoint, pin| allowed_pin(endpoint, pin));
+        result.catalog.known = known;
+    }
+    if scope.activity {
+        result.catalog.activity = activity;
+    }
+    result
 }
 
 fn portable(mut vault: Vault) -> Vault {
@@ -83,8 +208,8 @@ fn read_backup(path: &Path, password: &str) -> Result<Vault> {
     store::decode(&*key, bytes)
 }
 
-fn write_backup(path: &Path, password: &str, vault: Vault) -> Result<()> {
-    let vault = portable(vault);
+fn write_backup(path: &Path, password: &str, vault: Vault, scope: &Scope) -> Result<()> {
+    let vault = selected_data(vault, scope);
     let salt = uuid::Uuid::new_v4();
     let key = derive(password, salt.as_bytes());
     let data = store::encode(&*key, &vault)?;
@@ -103,10 +228,7 @@ fn write_backup(path: &Path, password: &str, vault: Vault) -> Result<()> {
     Ok(())
 }
 
-// The same UUID may have diverged on two devices. Only reuse a reference
-// when its meaning still matches the copy in the backup.
-fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
-    let mut review = Review::default();
+fn validate_ids(incoming: &Vault) -> Result<()> {
     let catalog = &incoming.catalog;
     let mut ids = HashSet::new();
     for id in catalog
@@ -117,13 +239,246 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
         .chain(catalog.snippets.iter().map(|s| &s.id))
         .chain(catalog.forwards.iter().map(|f| &f.id))
     {
-        ensure!(ids.insert(id), "Invalid desktop backup");
+        ensure!(
+            ids.insert(id) && uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()),
+            "Invalid desktop backup"
+        );
     }
+    Ok(())
+}
+
+fn identity_login_changed(
+    local: &Vault,
+    old: &store::Identity,
+    item: &store::Identity,
+    credential: Option<&store::Credential>,
+) -> bool {
+    old.auth != item.auth
+        || old.username != item.username
+        || old.agent_socket != item.agent_socket
+        || old.agent_key != item.agent_key
+        || old.public_key != item.public_key
+        || local.credentials.get(&old.id) != credential
+}
+
+fn preview(local: &Vault, incoming: &Vault, new_vault: bool) -> Result<Preview> {
+    validate_ids(incoming)?;
+    let mut conflicts = vec![];
+    let mut added = 0;
+    let mut inspect = |kind, id: &str, before: Option<String>, after: String, changed: bool| {
+        if let Some(before) = before {
+            if changed {
+                let label = |text: String| {
+                    crate::agent::scrub(local, crate::agent::scrub(incoming, text))
+                        .chars()
+                        .take(160)
+                        .collect()
+                };
+                conflicts.push(Conflict {
+                    kind,
+                    id: id.to_owned(),
+                    before: label(before),
+                    after: label(after),
+                });
+            }
+        } else {
+            added += 1;
+        }
+    };
+    let secret_changed = |id: &str| incoming.credentials.get(id) != local.credentials.get(id);
+    let mut dependencies = HashSet::new();
+    for item in &incoming.catalog.identities {
+        let old = local.catalog.identities.iter().find(|v| v.id == item.id);
+        if old.is_some_and(|v| {
+            identity_login_changed(local, v, item, incoming.credentials.get(&item.id))
+        }) {
+            dependencies.insert(&item.id);
+        }
+        inspect(
+            "Identity",
+            &item.id,
+            old.map(|v| v.name.clone()),
+            item.name.clone(),
+            old != Some(item) || secret_changed(&item.id),
+        );
+    }
+    for item in &incoming.catalog.snippets {
+        let old = local.catalog.snippets.iter().find(|v| v.id == item.id);
+        if old.is_some_and(|v| v.code != item.code) {
+            dependencies.insert(&item.id);
+        }
+        inspect(
+            "Snippet",
+            &item.id,
+            old.map(|v| v.name.clone()),
+            item.name.clone(),
+            old != Some(item),
+        );
+    }
+    for item in &incoming.catalog.hosts {
+        let old = local.catalog.hosts.iter().find(|v| v.id == item.id);
+        let label = |h: &store::Host| format!("{} · {}@{}", h.name, h.username, h.endpoint());
+        let mut comparable = item.clone();
+        comparable.pinned = old.is_some_and(|h| h.pinned);
+        inspect(
+            "Server",
+            &item.id,
+            old.map(label),
+            label(item),
+            old != Some(&comparable)
+                || secret_changed(&item.id)
+                || dependencies.contains(&item.identity)
+                || dependencies.contains(&item.startup),
+        );
+    }
+    for item in &incoming.catalog.forwards {
+        let old = local.catalog.forwards.iter().find(|v| v.id == item.id);
+        let label = |f: &store::Forward| {
+            let direction = if f.remote { "-R" } else { "-L" };
+            let ports = format!("{direction} :{} → :{}", f.listen, f.port);
+            if f.name.is_empty() {
+                ports
+            } else {
+                format!("{ports} · {}", f.name)
+            }
+        };
+        inspect(
+            "Port forward",
+            &item.id,
+            old.map(label),
+            label(item),
+            old != Some(item),
+        );
+    }
+    let known: BTreeMap<_, _> = incoming
+        .catalog
+        .known
+        .iter()
+        .filter(|(endpoint, pin)| {
+            allowed_pin(endpoint, pin) && !local.catalog.known.contains_key(*endpoint)
+        })
+        .map(|(address, pin)| (address.clone(), pin.clone()))
+        .collect();
+    Ok(Preview {
+        token: uuid::Uuid::new_v4().to_string(),
+        new_vault,
+        added,
+        conflicts,
+        skipped_keys: incoming.catalog.known.len() - known.len(),
+        known,
+        settings: portable_settings(incoming)
+            .as_object()
+            .map_or(0, |fields| fields.len()),
+        activity: incoming.catalog.activity.len(),
+        startup: incoming
+            .catalog
+            .hosts
+            .iter()
+            .filter(|h| !h.startup.is_empty())
+            .count(),
+    })
+}
+
+fn restore_extras(
+    vault: &mut Vault,
+    incoming: &mut Vault,
+    options: &Choices,
+    review: &mut Review,
+) -> Result<()> {
+    for (endpoint, pin) in &options.trust {
+        ensure!(
+            allowed_pin(endpoint, pin)
+                && incoming.catalog.known.get(endpoint) == Some(pin)
+                && !vault.catalog.known.contains_key(endpoint),
+            "Known hosts changed. Review them again."
+        );
+        vault.catalog.known.insert(endpoint.clone(), pin.clone());
+        review.trusted += 1;
+    }
+    if options.settings {
+        let settings = portable_settings(incoming);
+        let mut merged = vault
+            .local
+            .get("preferences")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        ensure!(merged.is_object(), "Invalid preferences.");
+        for (key, value) in settings.as_object().context("Invalid preferences.")? {
+            if key == "terminal" {
+                let terminal = merged
+                    .as_object_mut()
+                    .context("Invalid preferences.")?
+                    .entry("terminal")
+                    .or_insert_with(|| json!({}));
+                let fields = terminal.as_object_mut().context("Invalid preferences.")?;
+                for (field, setting) in value.as_object().context("Invalid preferences.")? {
+                    if fields.get(field) != Some(setting) {
+                        fields.insert(field.clone(), setting.clone());
+                        review.settings += 1;
+                    }
+                }
+            } else if merged.get(key) != Some(value) {
+                merged[key] = value.clone();
+                review.settings += 1;
+            }
+        }
+        ensure!(
+            serde_json::to_vec(&merged)?.len() <= 512 * 1024,
+            "Preferences are too large."
+        );
+        if review.settings > 0 {
+            vault.local.insert("preferences".into(), merged);
+        }
+    }
+    if options.activity {
+        let mut ids: HashSet<_> = vault
+            .catalog
+            .activity
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let mut combined = vault.catalog.activity.clone();
+        let steps = std::mem::take(&mut incoming.catalog.activity);
+        let count = steps.len();
+        for mut step in steps {
+            if !step.outcome.eq_ignore_ascii_case("pending")
+                && uuid::Uuid::parse_str(&step.id).is_ok()
+                && ids.insert(step.id.clone())
+            {
+                crate::agent::scrub_activity(incoming, &mut step);
+                crate::agent::scrub_activity(vault, &mut step);
+                combined.push(step);
+            }
+        }
+        combined.sort_by(|a, b| (a.time, &a.id).cmp(&(b.time, &b.id)));
+        crate::agent::retain_recent(&mut combined);
+        // Old audit entries on this device must not be displaced by a file.
+        let kept: HashSet<_> = combined.iter().map(|s| &s.id).collect();
+        ensure!(
+            vault.catalog.activity.iter().all(|s| kept.contains(&s.id)),
+            "There is not enough room for this activity. Restore without activity."
+        );
+        review.activity = combined.len().saturating_sub(vault.catalog.activity.len());
+        review.skipped_activity = count - review.activity;
+        if review.activity > 0 {
+            vault.catalog.activity = combined;
+        }
+    }
+    Ok(())
+}
+
+// The same UUID may have diverged on two devices. Only reuse a reference
+// when its meaning still matches the copy in the backup.
+fn restore_selected(vault: &mut Vault, mut incoming: Vault, options: &Choices) -> Result<Review> {
+    validate_ids(&incoming)?;
+    let mut review = Review::default();
+    restore_extras(vault, &mut incoming, options, &mut review)?;
     let mut identities = HashSet::new();
     let mut custom_agents = HashSet::new();
     for mut item in incoming.catalog.identities {
         let credential = incoming.credentials.remove(&item.id);
-        if let Some(local) = vault.catalog.identities.iter().find(|v| v.id == item.id) {
+        let local = vault.catalog.identities.iter().find(|v| v.id == item.id);
+        if let Some(local) = local.filter(|_| !options.replace.contains(&item.id)) {
             // Reusing an approved custom socket would authorize a restored
             // server to use a resource on this computer without confirmation.
             let same_login = match item.auth {
@@ -142,6 +497,27 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
                 identities.insert(item.id);
             }
         } else {
+            if let Some(old) = local {
+                review.replaced += 1;
+                // Existing bindings must not silently start using another
+                // credential. A selected server will be rebound below.
+                if identity_login_changed(vault, old, &item, credential.as_ref()) {
+                    for host in &mut vault.catalog.hosts {
+                        if host.auth == Auth::Identity
+                            && host.identity == item.id
+                            && !options.replace.contains(&host.id)
+                        {
+                            host.auth = Auth::Pending;
+                            host.identity.clear();
+                            host.pinned = false;
+                            review.pending_auth += 1;
+                        }
+                    }
+                }
+                vault.clear_record_data(&item.id);
+            } else {
+                review.added += 1;
+            }
             review.disabled_automatic += usize::from(item.automatic);
             item.automatic = false;
             if item.auth == Auth::Agent && !item.agent_socket.is_empty() {
@@ -153,11 +529,25 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
     }
     let mut snippets = HashSet::new();
     for item in incoming.catalog.snippets {
-        if let Some(local) = vault.catalog.snippets.iter().find(|v| v.id == item.id) {
+        let local = vault.catalog.snippets.iter().find(|v| v.id == item.id);
+        if let Some(local) = local.filter(|_| !options.replace.contains(&item.id)) {
             if local.code == item.code {
                 snippets.insert(item.id);
             }
         } else {
+            if let Some(old) = local {
+                review.replaced += 1;
+                if old.code != item.code {
+                    for host in &mut vault.catalog.hosts {
+                        if host.startup == item.id && !options.replace.contains(&host.id) {
+                            host.startup.clear();
+                            review.disabled_startup += 1;
+                        }
+                    }
+                }
+            } else {
+                review.added += 1;
+            }
             snippets.insert(item.id.clone());
             vault.edit(Edit::Snippet(item), None)?;
         }
@@ -166,7 +556,8 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
     for mut item in incoming.catalog.hosts {
         // A menu bar pin opts this device into background monitoring.
         item.pinned = false;
-        if let Some(local) = vault.catalog.hosts.iter().find(|v| v.id == item.id) {
+        let local = vault.catalog.hosts.iter().find(|v| v.id == item.id);
+        if let Some(local) = local.filter(|_| !options.replace.contains(&item.id)) {
             if local.endpoint() == item.endpoint()
                 && local.username == item.username
                 && local.proxy == item.proxy
@@ -174,6 +565,17 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
                 hosts.insert(item.id);
             }
             continue;
+        }
+        if let Some(old) = local {
+            ensure!(
+                crate::ssh::same_connection(old, &item)
+                    || !vault.catalog.forwards.iter().any(|f| f.host == item.id),
+                "Remove this server’s port forwards first"
+            );
+            vault.clear_record_data(&item.id);
+            review.replaced += 1;
+        } else {
+            review.added += 1;
         }
         if item.auth == Auth::Identity && !identities.contains(&item.identity) {
             item.auth = Auth::Pending;
@@ -186,7 +588,10 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
             || (item.auth == Auth::Identity && custom_agents.contains(&item.identity));
         review.pending_local += usize::from(pending_local);
         if !item.startup.is_empty()
-            && (item.auth == Auth::Pending || pending_local || !snippets.contains(&item.startup))
+            && (!options.startup
+                || item.auth == Auth::Pending
+                || pending_local
+                || !snippets.contains(&item.startup))
         {
             item.startup.clear();
             review.disabled_startup += 1;
@@ -196,56 +601,227 @@ fn restore(vault: &mut Vault, mut incoming: Vault) -> Result<Review> {
         vault.edit(Edit::Host(item), credential)?;
     }
     for item in incoming.catalog.forwards {
-        if vault.catalog.forwards.iter().any(|v| v.id == item.id) {
+        let existing = vault.catalog.forwards.iter().any(|v| v.id == item.id);
+        if existing && !options.replace.contains(&item.id) {
             continue;
         }
-        if hosts.contains(&item.host) && item.target_address().is_some() {
-            vault.edit(Edit::Forward(item), None)?;
+        if (item.host.is_empty() || hosts.contains(&item.host)) && item.stored_address().is_some() {
+            if existing {
+                review.replaced += 1;
+            } else {
+                review.added += 1;
+            }
+            vault.edit(item.into_saved_edit(), None)?;
         } else {
             // Earlier versions accepted any nonempty destination. Skip an
             // unusable rule without hiding an ID collision in another list.
-            vault.check_new_id(&item.id)?;
+            if !existing {
+                vault.check_new_id(&item.id)?;
+            }
             review.skipped_forwards += 1;
         }
     }
     Ok(review)
 }
+
+const EXPIRED: &str = "Backup preview expired. Review the backup again.";
+const CHANGED: &str = "Your vault changed. Review the backup again.";
+const LIFETIME: Duration = Duration::from_secs(300);
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+struct Pending {
+    token: String,
+    created: Instant,
+    revision: Option<Vec<u8>>,
+    new_vault: bool,
+    key: Zeroizing<[u8; 32]>,
+    bytes: Vec<u8>,
+}
+
+impl Pending {
+    fn new(preview: &Preview, incoming: &Vault, revision: Option<Vec<u8>>) -> Result<Self> {
+        use aes_gcm::{aead::OsRng, Aes256Gcm, KeyInit};
+        let key = Zeroizing::<[u8; 32]>::new(Aes256Gcm::generate_key(&mut OsRng).into());
+        Ok(Self {
+            token: preview.token.clone(),
+            new_vault: preview.new_vault,
+            created: Instant::now(),
+            revision,
+            bytes: store::encode(&*key, incoming)?,
+            key,
+        })
+    }
+
+    fn apply(&self, local: &mut Vault, choices: &Choices) -> Result<Review> {
+        ensure!(
+            choices.confirmed && self.new_vault == choices.new_vault,
+            "Confirm the restore first."
+        );
+        ensure!(self.created.elapsed() < LIFETIME, EXPIRED);
+        let incoming = store::decode(&*self.key, &self.bytes)?;
+        let reviewed = preview(local, &incoming, self.new_vault)?;
+        ensure!(
+            choices
+                .replace
+                .iter()
+                .all(|id| reviewed.conflicts.iter().any(|row| &row.id == id)),
+            CHANGED
+        );
+        restore_selected(local, incoming, choices)
+    }
+
+    fn merge(&self, db: &Store, choices: &Choices) -> Result<BackupResult> {
+        ensure!(!self.new_vault, CHANGED);
+        let ((review, preferences), update) = db.prepare(|local| {
+            let review = self.apply(local, choices)?;
+            Ok((review, local.local.get("preferences").cloned()))
+        })?;
+        ensure!(self.revision == db.revision()?, CHANGED);
+        let catalog = if review.changed() {
+            Some(db.commit(update)?)
+        } else {
+            None
+        };
+        Ok(BackupResult {
+            catalog,
+            review,
+            preferences,
+        })
+    }
+}
+
+fn desktop_only(window: &WebviewWindow) -> Reply<()> {
+    if window.label() != "main" || std::env::args_os().any(|s| s == "--mcp") {
+        return Err("Backups are only available in the desktop window.".into());
+    }
+    Ok(())
+}
+
+fn install_store(app: &AppHandle, create: impl FnOnce() -> Result<Store>) -> Result<Catalog> {
+    let _guard = crate::OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = app.state::<OnceLock<Store>>().inner();
+    ensure!(slot.get().is_none(), CHANGED);
+    let db = create()?;
+    let catalog = db.catalog()?;
+    ensure!(slot.set(db).is_ok(), CHANGED);
+    Ok(catalog)
+}
+
+#[tauri::command]
+pub(crate) async fn temporary_vault(
+    window: WebviewWindow,
+    app: AppHandle,
+    confirmed: bool,
+) -> Reply<()> {
+    desktop_only(&window)?;
+    blocking(move || {
+        ensure!(confirmed, "Confirm temporary mode first.");
+        install_store(&app, Store::temporary)?;
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn backup(
+    window: WebviewWindow,
     app: AppHandle,
     path: PathBuf,
     password: String,
     import: bool,
-) -> Reply<BackupResult> {
+    scope: Option<Scope>,
+    new_vault: Option<bool>,
+) -> Reply<Option<Preview>> {
     let password = Zeroizing::new(password);
+    desktop_only(&window)?;
     blocking(move || {
         ensure!(path.is_absolute(), "Enter an absolute backup file path");
         ensure!(
             password.chars().count() >= 12,
             "Use at least 12 characters."
         );
-        let db = store(&app)?;
         if import {
-            let incoming = read_backup(&path, &password)?;
-            let mut review = Review::default();
-            let catalog = db.update(|v| {
-                review = restore(v, incoming)?;
-                Ok(())
-            })?;
-            crate::reconcile_connections(&app, &catalog);
-            Ok(BackupResult {
-                catalog: Some(catalog),
-                review,
-            })
+            let incoming = selected_data(
+                read_backup(&path, &password)?,
+                &Scope {
+                    settings: true,
+                    known: true,
+                    activity: true,
+                },
+            );
+            let recovery = new_vault.unwrap_or(false);
+            let (local, revision) = if recovery {
+                ensure!(app.state::<OnceLock<Store>>().get().is_none(), CHANGED);
+                (Vault::default(), None)
+            } else {
+                let db = store(&app)?;
+                let revision = db.revision()?;
+                (db.snapshot()?, revision)
+            };
+            let preview = preview(&local, &incoming, recovery)?;
+            let pending = Pending::new(&preview, &incoming, revision)?;
+            *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+            let token = preview.token.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(LIFETIME).await;
+                let mut slot = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|p| p.token == token) {
+                    *slot = None;
+                }
+            });
+            Ok(Some(preview))
         } else {
-            write_backup(&path, &password, db.snapshot()?)?;
-            Ok(BackupResult {
-                catalog: None,
-                review: Review::default(),
-            })
+            write_backup(
+                &path,
+                &password,
+                store(&app)?.snapshot()?,
+                &scope.unwrap_or_default(),
+            )?;
+            Ok(None)
         }
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn restore_backup(
+    window: WebviewWindow,
+    app: AppHandle,
+    token: String,
+    choices: Option<Choices>,
+) -> Reply<Option<BackupResult>> {
+    desktop_only(&window)?;
+    blocking(move || {
+        let pending = {
+            let mut slot = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(slot.as_ref().is_some_and(|p| p.token == token), EXPIRED);
+            slot.take().context(EXPIRED)?
+        };
+        let Some(choices) = choices else { return Ok(None) };
+        let result = if pending.new_vault {
+            let mut vault = Vault::default();
+            let review = pending.apply(&mut vault, &choices)?;
+            ensure!(review.changed(), "Choose data to restore to the new vault.");
+            let preferences = vault.local.get("preferences").cloned();
+            let catalog = install_store(&app, || {
+                Store::recover(&app.path().app_data_dir()?, &app.config().identifier, vault)
+                    .map_err(|_| anyhow::anyhow!("Could not create a new vault. Check your system keyring and available disk space."))
+            })?;
+            BackupResult { catalog: Some(catalog), review, preferences }
+        } else {
+            pending.merge(store(&app)?, &choices)?
+        };
+        if let Some(catalog) = &result.catalog {
+            crate::reconcile_connections(&app, catalog);
+            if let Some(prefs) = result.preferences.as_ref().filter(|_| result.review.settings > 0) {
+                if prefs.get("monitor") == Some(&Value::Bool(false)) {
+                    app.state::<crate::monitor::LiveMetrics>().disable_background(catalog);
+                }
+                let _ = app.emit("preferences-changed", prefs);
+            }
+        }
+        Ok(Some(result))
+    }).await
 }
 
 #[cfg(test)]
@@ -256,6 +832,17 @@ mod tests {
 
     fn id() -> String {
         Uuid::new_v4().to_string()
+    }
+
+    fn restore(vault: &mut Vault, incoming: Vault) -> Result<Review> {
+        restore_selected(
+            vault,
+            incoming,
+            &Choices {
+                startup: true,
+                ..Default::default()
+            },
+        )
     }
 
     fn source() -> Result<Vault> {
@@ -338,6 +925,165 @@ mod tests {
     }
 
     #[test]
+    fn optional_backup_sections_require_explicit_restore_and_match_reviewed_pins() -> Result<()> {
+        let mut src = source()?;
+        let endpoint = src.catalog.hosts[0].endpoint();
+        let pin = format!("SHA256:{}", "A".repeat(43));
+        src.catalog.known.insert(endpoint.clone(), pin.clone());
+        src.catalog.known.insert("invalid".into(), pin.clone());
+        src.local.insert("sync".into(), json!({"passphrase": id()}));
+        src.local.insert(
+            "preferences".into(),
+            json!({
+                "theme": "dark", "clipboardWrite": true, "terminal": {
+                    "font-size": "17", "enquiry-response": "ignored", "keybind": "ignored"
+                }
+            }),
+        );
+        src.catalog.activity.push(crate::agent::Step {
+            id: id(),
+            time: 1,
+            outcome: "ok".into(),
+            detail: src.credentials.values().next().unwrap().value.clone(),
+            ..Default::default()
+        });
+        src.catalog.activity.push(crate::agent::Step {
+            id: id(),
+            time: 2,
+            outcome: "Pending".into(),
+            ..Default::default()
+        });
+        let scope = Scope {
+            settings: true,
+            known: true,
+            activity: true,
+        };
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("complete.backup");
+        let password = Zeroizing::new(id());
+        write_backup(&file, &password, src, &scope)?;
+        let data = read_backup(&file, &password)?;
+        assert_eq!(data.local.len(), 1);
+        assert_eq!(
+            data.local["preferences"],
+            json!({"theme":"dark","terminal":{"font-size":"17"}})
+        );
+        assert_eq!(data.catalog.known.len(), 1);
+        assert_eq!(data.catalog.activity.len(), 1);
+        assert_eq!(data.catalog.activity[0].detail, "[redacted]");
+
+        let db = Store::memory_store()?;
+        let plan = preview(&db.snapshot()?, &data, false)?;
+        assert_eq!((plan.added, plan.known.len()), (4, 1));
+        let pending = Pending::new(&plan, &data, db.revision()?)?;
+        let mut choices = Choices::default();
+        assert!(pending.merge(&db, &choices).is_err());
+        assert!(db.snapshot()?.catalog.hosts.is_empty());
+        choices.confirmed = true;
+        let result = pending.merge(&db, &choices)?;
+        assert_eq!(result.review.disabled_startup, 1);
+        let local = db.snapshot()?;
+        assert!(
+            local.catalog.known.is_empty()
+                && local.catalog.activity.is_empty()
+                && local.local.is_empty()
+        );
+
+        let pending = Pending::new(&preview(&local, &data, false)?, &data, db.revision()?)?;
+        choices.settings = true;
+        choices.activity = true;
+        choices.trust.insert(endpoint.clone(), id());
+        assert!(pending.merge(&db, &choices).is_err());
+        assert!(db.snapshot()?.catalog.known.is_empty());
+        choices.trust.insert(endpoint.clone(), pin.clone());
+        let review = pending.merge(&db, &choices)?.review;
+        assert_eq!(
+            (review.settings, review.activity, review.trusted),
+            (2, 1, 1)
+        );
+        let restored = db.snapshot()?;
+        assert_eq!(restored.catalog.known[&endpoint], pin);
+        assert!(preview(&restored, &data, false)?.known.is_empty());
+        let pending = Pending::new(&preview(&restored, &data, false)?, &data, db.revision()?)?;
+        assert!(pending.merge(&db, &choices).is_err());
+        choices.trust.clear();
+        let repeat = pending.merge(&db, &choices)?;
+        assert!(repeat.catalog.is_none());
+        assert_eq!(repeat.review.skipped_activity, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_selected_conflicts_cannot_reuse_local_approvals_or_stale_previews() -> Result<()> {
+        let db = Store::memory_store()?;
+        let original = source()?;
+        let host = original.catalog.hosts[0].clone();
+        db.update(|local| {
+            *local = original.clone();
+            local.catalog.hosts[0].name = "keep".into();
+            local.catalog.snippets[0].code = "echo changed".into();
+            local.credentials.get_mut(&host.identity).unwrap().value = id();
+            Ok(())
+        })?;
+        let plan = preview(&db.snapshot()?, &original, false)?;
+        assert_eq!(plan.conflicts.len(), 3);
+        let serialized = serde_json::to_string(&plan)?;
+        assert!(!serialized.contains("echo changed"));
+        assert!(!serialized.contains(&original.credentials[&host.identity].value));
+        let pending = Pending::new(&plan, &original, db.revision()?)?;
+        let mut choices = Choices {
+            confirmed: true,
+            ..Default::default()
+        };
+        assert!(pending.merge(&db, &choices)?.catalog.is_none());
+        choices.replace.insert(host.startup.clone());
+        choices.replace.insert(host.identity.clone());
+        let result = pending.merge(&db, &choices)?;
+        assert_eq!(result.review.replaced, 2);
+        let current = db.snapshot()?;
+        assert_eq!(current.host(&host.id)?.name, "keep");
+        assert!(current.host(&host.id)?.startup.is_empty());
+        assert!(current.host(&host.id)?.auth == Auth::Pending);
+        assert!(pending.merge(&db, &choices).is_err());
+        let mut expired = Pending::new(
+            &preview(&current, &original, false)?,
+            &original,
+            db.revision()?,
+        )?;
+        expired.created -= LIFETIME;
+        assert!(expired.merge(&db, &choices).is_err());
+        let mut replacement = original.clone();
+        replacement.catalog.hosts[0].address = "different.test".into();
+        let pending = Pending::new(
+            &preview(&current, &replacement, false)?,
+            &replacement,
+            db.revision()?,
+        )?;
+        choices.replace = HashSet::from([host.id.clone()]);
+        assert!(pending.merge(&db, &choices).is_err());
+        assert_eq!(db.snapshot()?.host(&host.id)?.address, host.address);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_requires_separate_confirmation_and_keeps_unbound_forwards_disabled() -> Result<()> {
+        let mut incoming = source()?;
+        incoming.catalog.forwards[0].host.clear();
+        let mut vault = Vault::default();
+        let pending = Pending::new(&preview(&vault, &incoming, true)?, &incoming, None)?;
+        let mut choices = Choices {
+            confirmed: true,
+            ..Default::default()
+        };
+        assert!(pending.apply(&mut vault, &choices).is_err());
+        assert!(vault.catalog.hosts.is_empty());
+        choices.new_vault = true;
+        assert_eq!(pending.apply(&mut vault, &choices)?.added, 4);
+        assert!(vault.catalog.forwards[0].host.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn restoring_servers_preserves_local_pins_and_ignores_incoming_pins() -> Result<()> {
         let mut src = source()?;
         src.catalog.hosts[0].pinned = true;
@@ -385,10 +1131,10 @@ mod tests {
         src.local
             .insert("sync".into(), serde_json::json!({"passphrase":id()}));
         let password = Zeroizing::new(id());
-        write_backup(&path, &password, src.clone())?;
+        write_backup(&path, &password, src.clone(), &Scope::default())?;
         let first = fs::read(&path)?;
         assert!(first.starts_with(b"TamioDesktop\x01"));
-        assert!(write_backup(&path, &password, Vault::default()).is_err());
+        assert!(write_backup(&path, &password, Vault::default(), &Scope::default()).is_err());
         assert!(fs::read(&path)? == first);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         assert!(read_backup(&path, &id()).is_err());
@@ -562,6 +1308,38 @@ mod tests {
         assert_eq!(review.skipped_forwards, 1);
         assert!(dest.catalog.forwards.is_empty());
         assert_eq!(dest.catalog.hosts[0].address, "other.test");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preserves_zero_port_drafts_without_permitting_invalid_hosts() -> Result<()> {
+        let mut incoming = source()?;
+        let local = incoming.clone();
+        let draft = &mut incoming.catalog.forwards[0];
+        draft.name.clear();
+        draft.port = 0;
+        draft.destination = "[::1]".into();
+        let mut invalid = draft.clone();
+        invalid.id = id();
+        invalid.destination = "invalid host".into();
+        incoming.catalog.forwards.push(invalid);
+        let review = preview(&local, &incoming, false)?;
+        let change = review
+            .conflicts
+            .iter()
+            .find(|c| c.kind == "Port forward")
+            .unwrap();
+        assert!(change.before.starts_with("-L :2345 → :80"));
+        assert_eq!(change.after, "-L :2345 → :0");
+        let mut restored = Vault::default();
+        let review = restore(&mut restored, incoming)?;
+        assert_eq!(review.skipped_forwards, 1);
+        assert_eq!(restored.catalog.forwards.len(), 1);
+        let draft = &restored.catalog.forwards[0];
+        assert_eq!(draft.port, 0);
+        assert_eq!(draft.host, restored.catalog.hosts[0].id);
+        assert_eq!(draft.stored_address(), Some("::1"));
+        assert!(draft.target_address().is_none());
         Ok(())
     }
 

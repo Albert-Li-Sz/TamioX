@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react"
 import {
   ArrowDown,
   ArrowUp,
@@ -14,18 +23,37 @@ import {
   Terminal,
   TriangleAlert,
 } from "lucide-react"
-import { call, stream, t, writeClipboard } from "./api"
-import { bytes, pct, type Host } from "./model"
+import { call, language, stream, t, writeClipboard } from "./api"
+import { endpoint, osLogo, pct, type Host, type Metric } from "./model"
+import { uptime } from "./managementModel"
+import { Ring } from "./MetricRing"
+import { useMenu, type MenuAction } from "./ManagementControls"
+import {
+  canSignal,
+  containerCpu,
+  containerPage,
+  fullContainerId,
+  operationError,
+  processLabel,
+} from "./monitorOperations"
 import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
 import {
   historyLength,
+  inspectorTrend,
+  loadRings,
+  metricBytes,
+  monitorSummary,
   plot,
   recordTrend,
+  retryDelay,
+  sortedInterfaces,
   sortProcesses,
+  usageColor,
   type ContainerRow,
   type MonitorMetrics,
   type ProcessRow,
   type ProcessSort,
+  type RetryKind,
   type Trend,
   type TrendPoint,
 } from "./monitorModel"
@@ -35,21 +63,82 @@ const tabs = ["Overview", "Processes", "Containers"] as const
 type Tab = (typeof tabs)[number]
 export type MonitorProps = {
   host: Host
+  active?: boolean
   onContainer: (host: Host, container: { id: string; mode: "shell" | "logs" }, source: Source) => void
 }
-type PanelProps = MonitorProps & { tab: Tab; dedicated?: boolean; onReady?: () => void }
-type Source = { host: string; address: string; port: number; username: string; account: string; pin: string }
+type PanelProps = MonitorProps & {
+  tab: Tab
+  dedicated?: boolean
+  background?: Metric
+  onReady?: (banner?: string) => void
+}
+type Source = {
+  host: string
+  transport: string
+  address: string
+  port: number
+  username: string
+  account: string
+  pin: string
+}
 type Reading = {
   source: Source
+  queryError?: string
+  warning?: string
   reading: MonitorMetrics | ProcessRow[] | ContainerRow[]
   time: number
+  banner?: string
 }
-type FeedState = { current?: Reading; points: TrendPoint[]; waiting: boolean; error?: string }
+type FeedState = {
+  current?: Reading
+  points: TrendPoint[]
+  waiting: boolean
+  retryingQuery?: boolean
+  error?: string
+}
 type Listener = (data: FeedState) => void
+
+// Home observes open monitors without subscribing to SSH. Closing the
+// dedicated window must immediately remove its readings from the cards.
+const observers = new Set<() => void>()
+let summaries = new Map<string, { pin?: string; metric: Metric }>()
+function observe(listener: () => void) {
+  observers.add(listener)
+  return () => {
+    observers.delete(listener)
+  }
+}
+function updateSummary(key: string, state?: FeedState) {
+  if (!state && !summaries.has(key)) return
+  summaries = new Map(summaries)
+  if (!state) summaries.delete(key)
+  else {
+    const { current, points, waiting, error } = state
+    const metric = current && !Array.isArray(current.reading)
+      ? { ...monitorSummary(current.reading, current.time, points), error: waiting ? "Connecting…" : error }
+      : { error }
+    summaries.set(key, { pin: current?.source.pin, metric })
+  }
+  for (const listener of observers) listener()
+}
+export function useDedicatedMetrics(hosts: Host[], known: Record<string, string>) {
+  const snapshot = useSyncExternalStore(observe, () => summaries)
+  return useMemo(() => {
+    const result = new Map<string, Metric>()
+    if (snapshot.size) {
+      for (const host of hosts) {
+        const summary = snapshot.get(connectionKey(host) + "Overview")
+        const pin = known[endpoint(host)]
+        if (summary && pin && (!summary.pin || summary.pin === pin)) result.set(host.id, summary.metric)
+      }
+    }
+    return result
+  }, [hosts, known, snapshot])
+}
 
 // The inspector and an open monitor may show the same server at once.
 // Share their detailed stream until the last subscriber leaves.
-function createFeed(host: string, view: Tab) {
+function createFeed(host: string, view: Tab, key: string) {
   const listeners = new Map<Listener, boolean>()
   const dedicated = () => [...listeners.values()].some(Boolean)
   let state: FeedState = { points: [], waiting: true }
@@ -57,10 +146,12 @@ function createFeed(host: string, view: Tab) {
     timer: number | undefined,
     generation = 0,
     retries = 0,
+    lastRetry: RetryKind | undefined,
     interval = 0
   function publish(next: FeedState) {
     state = next
     for (const listener of listeners.keys()) listener(state)
+    if (view === "Overview") updateSummary(key, dedicated() ? state : undefined)
   }
   function stop() {
     generation++
@@ -71,8 +162,9 @@ function createFeed(host: string, view: Tab) {
   function refresh() {
     stop()
     const active = generation
-    let retry = false
-    publish({ ...state, waiting: true, error: undefined })
+    let retry: RetryKind | undefined
+    let banner: string | undefined
+    publish({ ...state, waiting: true, retryingQuery: false, error: undefined })
     cancel = stream(
       "monitor_stream",
       crypto.randomUUID(),
@@ -80,35 +172,52 @@ function createFeed(host: string, view: Tab) {
       (event) => {
         if (active !== generation) return
         if (event.type === "end") {
+          generation++
           cancel = undefined
-          publish({ ...state, waiting: false, error: event.value || "Session closed" })
-          if (retry) timer = window.setTimeout(refresh, Math.min(++retries * 5000, 30000))
+          publish({ ...state, waiting: false, retryingQuery: false, error: event.value || "Session closed" })
+          if (retry) {
+            retries = retry === lastRetry ? retries + 1 : 1
+            lastRetry = retry
+            timer = window.setTimeout(refresh, retryDelay(retry, retries))
+          }
+          return
+        }
+        if (event.type === "banner") {
+          banner = event.value || undefined
           return
         }
         if (event.type !== "status") return
-        if (event.value === "network-error") {
-          retry = true
+        if (event.value === "network-error" || event.value === "sample-error") {
+          retry = event.value
           return
         }
         try {
           const sample: Reading = JSON.parse(event.value)
+          if (view !== "Overview" && sample.queryError && sample.source.host === host && sample.source.pin) {
+            // The backend retries on the same verified connection. Clear the
+            // old controls, including any outstanding confirmation.
+            publish({ points: [], waiting: false, retryingQuery: true, error: sample.queryError })
+            return
+          }
+          const data = sample.reading
           if (
             sample.source.host !== host ||
             !sample.source.pin ||
-            !sample.reading ||
-            (view === "Overview") === Array.isArray(sample.reading)
+            !data ||
+            (view === "Overview") === Array.isArray(data) ||
+            (!Array.isArray(data) && ![data.coreUsage, data.disks, data.gpus, data.interfaces].every(Array.isArray))
           )
             throw new Error()
           sample.time = Date.now()
-          const same = state.current?.source.pin === sample.source.pin
-          const points = Array.isArray(sample.reading)
-            ? []
-            : recordTrend(same ? state.points : [], sample.reading, sample.time)
+          sample.banner = banner
+          const same =
+            state.current?.source.pin === sample.source.pin && state.current.source.account === sample.source.account
+          const points = Array.isArray(data) ? [] : recordTrend(same ? state.points : [], data, sample.time)
           retries = 0
           publish({ current: sample, points, waiting: false })
         } catch {
           stop()
-          publish({ ...state, waiting: false, error: "Invalid monitoring data." })
+          publish({ ...state, waiting: false, retryingQuery: false, error: "Invalid monitoring data." })
         }
       },
     )
@@ -128,13 +237,15 @@ function createFeed(host: string, view: Tab) {
         return false
       }
       stop()
+      if (view === "Overview") updateSummary(key)
       return true
     },
     setInterval(seconds: number) {
-      if (seconds !== interval) {
-        interval = seconds
-        refresh()
-      }
+      // The backend reads current settings between samples. Only a new
+      // feed needs to connect here, preserving the existing rate baseline.
+      const initial = interval === 0
+      interval = seconds
+      if (initial) refresh()
     },
     refresh,
   }
@@ -154,11 +265,12 @@ function connectionKey(host: Host) {
   ])
 }
 function useFeed(host: Host, tab: Tab, dedicated: boolean) {
-  const { interval } = usePreferences()
+  const { interval: configured } = usePreferences()
+  const interval = tab === "Processes" ? 3 : tab === "Containers" ? 5 : configured
   const [state, set] = useState<FeedState>({ points: [], waiting: true })
   const key = connectionKey(host) + tab
   useEffect(() => {
-    const feed = feeds.get(key) ?? createFeed(host.id, tab)
+    const feed = feeds.get(key) ?? createFeed(host.id, tab, key)
     feeds.set(key, feed)
     feed.subscribe(set, dedicated)
     return () => {
@@ -171,21 +283,12 @@ function useFeed(host: Host, tab: Tab, dedicated: boolean) {
   return { ...state, refresh: () => feeds.get(key)?.refresh() }
 }
 
-const rate = (n?: number | null) => (n == null ? "—" : bytes(Math.round(n)) + "/s")
-const kib = (n?: number) => (n == null ? "—" : bytes(Math.round(n * 1024)))
+const rate = (n?: number | null) => (n == null ? "—" : metricBytes(n) + "/s")
+const memorySize = (n?: number) => (n == null ? "—" : metricBytes(n * 1000))
 const percent = (n?: number | null) => (n == null ? "—" : n.toFixed(1) + "%")
 const bounded = (n?: number | null) => Math.max(0, Math.min(100, n ?? 0))
 const stamp = (time: number) => new Date(time).toLocaleTimeString()
-function duration(n?: number) {
-  if (n == null) return "—"
-  if (n < 60) return Math.floor(n) + t("s")
-  const days = Math.floor(n / 86400),
-    hours = Math.floor(n / 3600) % 24,
-    minutes = Math.floor(n / 60) % 60
-  return [days && days + t("d"), (days || hours) && hours + t("h"), minutes + t("min")]
-    .filter((v) => v !== 0)
-    .join(" ")
-}
+const duration = (n?: number) => (n != null && n > 0 && Number.isFinite(n) ? uptime(n, language) : "—")
 
 function Facts({ items, className = "" }: { items: [string, ReactNode][]; className?: string }) {
   return (
@@ -214,7 +317,7 @@ function Bar({ value, cache }: { value?: number | null; cache?: number }) {
       <span
         style={{
           width: n + "%",
-          background: n >= 90 ? "var(--danger)" : n >= 75 ? "var(--warning)" : undefined,
+          background: usageColor(n, "var(--accent)"),
         }}
       />
       <span style={{ width: Math.min(bounded(cache), 100 - n) + "%" }} />
@@ -222,9 +325,15 @@ function Bar({ value, cache }: { value?: number | null; cache?: number }) {
   )
 }
 
-function Chart({ points, series, label }: { points: TrendPoint[]; series: Trend; label: string }) {
+function Chart({ points, series, label, mini = false }: {
+  points: TrendPoint[]
+  series: Trend
+  label: string
+  mini?: boolean
+}) {
+  const gradient = useId()
   const [selected, select] = useState<number>()
-  const { max, segments } = plot(points, series)
+  const { ticks, segments } = plot(points, series)
   const end = points.length - 1,
     index = Math.min(end, selected ?? end)
   const current = points[index]
@@ -234,11 +343,14 @@ function Chart({ points, series, label }: { points: TrendPoint[]; series: Trend;
   const x = end === 0 ? 100 : (index / end) * 100
   if (!latest) return null
   return (
-    <div className="monChart">
-      <div className="monAxis">
-        <small>{format(max)}</small>
-        <small>0</small>
-      </div>
+    <div className={mini ? "monChart monSpark" : "monChart"}>
+      {!mini && (
+        <div className="monAxis" aria-hidden="true">
+          {ticks.map(({ y, value }) => (
+            <small key={y}>{series === "cpu" || series === "memory" ? pct(value) : rate(value)}</small>
+          ))}
+        </div>
+      )}
       <div
         className="monPlot"
         role="slider"
@@ -265,12 +377,17 @@ function Chart({ points, series, label }: { points: TrendPoint[]; series: Trend;
         }}
       >
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          {[0, 50, 100].map((v) => (
+          <defs>
+            <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stopColor="currentColor" stopOpacity=".18" />
+              <stop offset="100%" stopColor="currentColor" stopOpacity=".01" />
+            </linearGradient>
+          </defs>
+          {!mini && ticks.map(({ y }) => (
             <path
-              key={v}
-              d={"M0 " + v + "H100"}
+              key={y}
+              d={"M0 " + y + "H100"}
               stroke="var(--line)"
-              strokeDasharray="3 3"
               vectorEffect="non-scaling-stroke"
             />
           ))}
@@ -280,8 +397,7 @@ function Chart({ points, series, label }: { points: TrendPoint[]; series: Trend;
               <g key={segment[0].index}>
                 <polygon
                   points={segment[0].x + ",100 " + line + " " + segment[segment.length - 1].x + ",100"}
-                  fill="currentColor"
-                  opacity=".1"
+                  fill={"url(#" + gradient + ")"}
                 />
                 <polyline
                   points={line}
@@ -311,42 +427,48 @@ function Chart({ points, series, label }: { points: TrendPoint[]; series: Trend;
   )
 }
 
+function LoadRings({ m }: { m: Metric }) {
+  if (!m.cores) return null
+  const rings = loadRings(m)
+  const label = rings.map(({ value }, i) =>
+    [1, 5, 15][i] + t("min") + " " + (value?.toFixed(2) ?? "—")
+  ).join(" · ")
+  return (
+    <svg className="monRings" viewBox="0 0 68 68" role="img" aria-label={label}>
+      <title>{label}</title>
+      {rings.map(({ value, percent, color }, i) => (
+        <g key={i} transform="rotate(-90 34 34)" fill="none" strokeWidth="5">
+          <circle cx="34" cy="34" r={30 - i * 8} stroke="var(--line)" />
+          {value != null && (
+            <circle
+              cx="34"
+              cy="34"
+              r={30 - i * 8}
+              stroke={color}
+              pathLength="100"
+              strokeLinecap="round"
+              strokeDasharray={Math.max(1.5, percent) + " 100"}
+            />
+          )}
+        </g>
+      ))}
+    </svg>
+  )
+}
+
 function Load({ m }: { m: MonitorMetrics }) {
-  const values = [m.load, m.load5, m.load15]
   return (
     <Card title="System Load">
       <div className="monRow">
         <div>
           <b className="monNumber">{m.load?.toFixed(2) ?? "—"}</b>
           <div className="monLegend">
-            {values.map((v, i) => (
-              <span key={i}>
-                <i /> {[1, 5, 15][i]}
-                {t("min")} {v?.toFixed(2) ?? "—"}
-              </span>
-            ))}
+            <span>5{t("min")} {m.load5?.toFixed(2) ?? "—"}</span>
+            <span>15{t("min")} {m.load15?.toFixed(2) ?? "—"}</span>
+            <span>{m.cores ?? "—"} {t("Cores")}</span>
           </div>
         </div>
-        {!!m.cores && (
-          <svg className="monRings" viewBox="0 0 68 68" aria-hidden="true">
-            {values.map((value, i) => (
-              <g key={i} transform="rotate(-90 34 34)" fill="none" strokeWidth="5">
-                <circle cx="34" cy="34" r={30 - i * 8} stroke="var(--line)" />
-                {value !== undefined && value > 0 && (
-                  <circle
-                    cx="34"
-                    cy="34"
-                    r={30 - i * 8}
-                    stroke="currentColor"
-                    pathLength="100"
-                    strokeLinecap="round"
-                    strokeDasharray={bounded((value / m.cores!) * 100) + " 100"}
-                  />
-                )}
-              </g>
-            ))}
-          </svg>
-        )}
+        <LoadRings m={m} />
       </div>
     </Card>
   )
@@ -381,10 +503,14 @@ function Processor({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
       {m.coreUsage.length > 0 && (
         <div className="monCores">
           {m.coreUsage.map((core) => (
-            <span key={core.id} title={"CPU " + core.id + " · " + percent(core.usage)}>
-              <small>#{core.id}</small>
-              <strong>{pct(core.usage)}</strong>
-              <Bar value={core.usage} />
+            <span
+              key={core.id}
+              title={"CPU " + core.id + " · " + percent(core.usage)}
+              style={{
+                background: `color-mix(in srgb, ${usageColor(core.usage, "var(--accent)")} ${Math.max(8, bounded(core.usage) * .45)}%, var(--sunken))`,
+              }}
+            >
+              {pct(core.usage)}
             </span>
           ))}
         </div>
@@ -399,30 +525,47 @@ function Memory({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
       <div className="monRow">
         <b className="monNumber">{pct(m.memory)}</b>
         <small>
-          {kib(m.ramUsed)} / {kib(m.ram)}
+          {memorySize(m.ramUsed)} / {memorySize(m.ram)}
         </small>
       </div>
       <Bar value={m.memory} cache={m.cache} />
       <Facts
         items={[
-          ["Used", kib(m.ramUsed)],
-          ["Cache", kib(m.ramCache)],
-          ["Free", kib(m.ramFree)],
+          ["Used", memorySize(m.ramUsed)],
+          ["Cache", memorySize(m.ramCache)],
+          ["Free", memorySize(m.ramFree)],
         ]}
       />
       <Chart points={points} series="memory" label="Memory" />
-      {m.swap != null && m.swap > 0 && (
-        <>
-          <div className="monRow">
-            <strong>{t("Swap")}</strong>
-            <small>
-              {kib(m.swapUsed)} / {kib(m.swap)}
-            </small>
-          </div>
-          <Bar value={m.swapUsed != null ? (100 * m.swapUsed) / m.swap : undefined} />
-        </>
-      )}
+      <Swap m={m} />
     </Card>
+  )
+}
+
+function Swap({ m }: { m: Partial<MonitorMetrics> }) {
+  if (m.swap == null || m.swap <= 0) return null
+  return (
+    <div className="monSwap">
+      <div className="monRow">
+        <strong>{t("Swap")}</strong>
+        <small>{memorySize(m.swapUsed)} / {memorySize(m.swap)}</small>
+      </div>
+      <Bar value={m.swapUsed != null ? (100 * m.swapUsed) / m.swap : undefined} />
+    </div>
+  )
+}
+
+function Disk({ disk }: { disk: MonitorMetrics["disks"][number] }) {
+  return (
+    <div className="monDisk">
+      <div className="monRow">
+        <strong>{disk.mount}</strong>
+        <small>
+          {metricBytes(disk.usedKiB * 1024)} / {metricBytes(disk.sizeKiB * 1024)} ({pct(disk.usedPercent)})
+        </small>
+      </div>
+      <Bar value={disk.usedPercent} />
+    </div>
   )
 }
 
@@ -445,22 +588,24 @@ function Network({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
       <Card title="Network">
         <Facts
           items={[
-            ["Received", bytes(m.rx)],
-            ["Sent", bytes(m.tx)],
+            ["Received", metricBytes(m.rx)],
+            ["Sent", metricBytes(m.tx)],
           ]}
         />
-        <small>{t("Totals exclude virtual interfaces and loopback.")}</small>
-        {m.interfaces.map((device) => (
+        <small>{t("Rates include all interfaces. Totals exclude virtual interfaces and loopback.")}</small>
+        {sortedInterfaces(m.interfaces).map((device) => (
           <div className="monDevice" key={device.name}>
             <code>{device.name}</code>
-            <span title={bytes(device.rx)}>
-              <ArrowDown />
-              {rate(device.down)}
-            </span>
-            <span title={bytes(device.tx)}>
-              <ArrowUp />
-              {rate(device.up)}
-            </span>
+            <div>
+              <span title={t("Received") + " · " + metricBytes(device.rx)}>
+                <ArrowDown aria-label={t("Receive")} />
+                {rate(device.down)}
+              </span>
+              <span title={t("Sent") + " · " + metricBytes(device.tx)}>
+                <ArrowUp aria-label={t("Transmit")} />
+                {rate(device.up)}
+              </span>
+            </div>
           </div>
         ))}
         {m.tcpRetrans != null && (
@@ -483,71 +628,143 @@ function Network({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
   )
 }
 
-function Dashboard({ host, m, points }: { host: Host; m: MonitorMetrics; points: TrendPoint[] }) {
+function SystemInfo({ host, m }: { host: Host; m?: MonitorMetrics }) {
   const { redact } = usePreferences()
   return (
-    <>
-      <Facts
-        className="monSystem"
-        items={[
-          ["Hostname", redact === "none" ? m.hostname : "••••••"],
-          ["OS", m.os],
-          ["Uptime", duration(m.uptime)],
-          ["Address", displayAddress(host, redact)],
-        ]}
-      />
-      <div className="monColumns">
-        <div className="monStack">
-          <Load m={m} />
-          <Processor m={m} points={points} />
-          <Memory m={m} points={points} />
-          {m.disks.length > 0 && (
-            <Card title="Disks">
-              {m.disks.map((d, i) => (
-                <div key={i} className="monDisk">
-                  <div className="monRow">
-                    <code>{d.mount}</code>
-                    <small>
-                      {kib(d.usedKiB)} / {kib(d.sizeKiB)} · {pct(d.usedPercent)}
-                    </small>
-                  </div>
-                  <Bar value={d.usedPercent} />
-                </div>
-              ))}
-            </Card>
-          )}
+    <Facts
+      className="monSystem"
+      items={[
+        ["Hostname", redact === "none" ? m?.hostname : "••••••"],
+        ["OS", m?.os],
+        ["Uptime", duration(m?.uptime)],
+        ["Address", displayAddress(host, redact)],
+      ]}
+    />
+  )
+}
+
+function InspectorOverview({ m, points }: { m: Partial<MonitorMetrics>; points: TrendPoint[] }) {
+  const logo = m.os && `url("/os/${osLogo(m.os)}.svg")`
+  return (
+    <div className="monCompact">
+      {logo && (
+        <div className="osBadge">
+          <i style={{ maskImage: logo, WebkitMaskImage: logo }} />
+          <span>{m.os}{m.uptime ? " · " + t("Uptime") + " " + duration(m.uptime) : ""}</span>
         </div>
-        <div className="monStack">
-          <Network m={m} points={points} />
-          {m.gpus.length > 0 && (
-            <Card title="Graphics">
-              {m.gpus.map((g, i) => (
-                <div key={i} className="monDisk">
-                  <div className="monRow">
-                    <strong>{g.name}</strong>
-                    <b>{percent(g.utilization)}</b>
-                  </div>
-                  {g.utilization != null && <Bar value={g.utilization} />}
-                  <div className="monRow">
-                    {g.memoryUsed != null && g.memoryTotal != null && (
-                      <small>
-                        {g.memoryUsed} / {g.memoryTotal} MiB
-                      </small>
-                    )}
-                    {g.temperature != null && <small>{g.temperature} °C</small>}
-                    {g.fan != null && (
-                      <small>
-                        {t("Fan")} {pct(g.fan)}
-                      </small>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </Card>
-          )}
+      )}
+      <section aria-label={t("Processor")}>
+        <div className="monCompactRow">
+          <b className="monNumber">{pct(m.cpu)}</b>
+          <Facts
+            items={[
+              ["Kernel", pct(m.cpuSystem)],
+              ["User", pct(m.cpuUser)],
+              ["I/O wait", pct(m.cpuWait)],
+              ["Nice", pct(m.cpuNice)],
+            ]}
+          />
         </div>
+        <Chart points={points} series="cpu" label="Processor" mini />
+        <div className="monCompactRow">
+          <Facts
+            items={[
+              ["Cores", m.cores],
+              ["Idle", pct(m.cpuIdle ?? (m.cpu == null ? undefined : bounded(100 - m.cpu)))],
+              ["Uptime", duration(m.uptime)],
+            ]}
+          />
+          <div className="monCompactLoad">
+            <small>{t("Load")}</small>
+            <LoadRings m={m} />
+          </div>
+        </div>
+      </section>
+      <section aria-label={t("Memory")}>
+        <div className="monCompactRow">
+          <Facts
+            items={[
+              ["Free", memorySize(m.ramFree)],
+              ["Used", memorySize(m.ramUsed)],
+              ["Cache", memorySize(m.ramCache)],
+            ]}
+          />
+          <Ring title="" value={m.memory} cache={m.cache} hint={t("Memory") + " · " + pct(m.memory)} />
+        </div>
+        <Swap m={m} />
+      </section>
+      <section aria-label={t("Network")}>
+        <Facts
+          items={[
+            ["Receive", rate(m.networkDownBytesPerSecond ?? m.down)],
+            ["Transmit", rate(m.networkUpBytesPerSecond ?? m.up)],
+            ["Received", metricBytes(m.rx)],
+            ["Sent", metricBytes(m.tx)],
+          ]}
+        />
+        {m.tcpRetrans != null && (
+          <Facts
+            items={[
+              ["TCP retransmissions", percent(m.tcpRetrans)],
+              ["Active opens", m.ActiveOpens],
+              ["Passive opens", m.PassiveOpens],
+              ["Failed attempts", m.AttemptFails],
+            ]}
+          />
+        )}
+      </section>
+      {m.disks?.map((disk, i) => (
+        <section key={i} aria-label={t("Disks")}>
+          <Disk disk={disk} />
+        </section>
+      ))}
+    </div>
+  )
+}
+
+function Dashboard({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
+  return (
+    <div className="monColumns">
+      <div className="monStack">
+        <Load m={m} />
+        <Processor m={m} points={points} />
+        <Memory m={m} points={points} />
+        {m.disks.length > 0 && (
+          <Card title="Disks">
+            {m.disks.map((d, i) => <Disk key={i} disk={d} />)}
+          </Card>
+        )}
       </div>
-    </>
+      <div className="monStack">
+        <Network m={m} points={points} />
+        {m.gpus.length > 0 && (
+          <Card title="Graphics">
+            {m.gpus.map((g, i) => (
+              <div key={i} className="monDisk">
+                <div className="monRow">
+                  <strong>{g.name}</strong>
+                  <b>{percent(g.utilization)}</b>
+                </div>
+                {g.utilization != null && <Bar value={g.utilization} />}
+                <div className="monRow">
+                  {g.memoryUsed != null && g.memoryTotal != null && (
+                    <small>
+                      {g.memoryUsed} / {g.memoryTotal} MiB
+                    </small>
+                  )}
+                  {g.temperature != null && <small>{g.temperature} °C</small>}
+                  {g.fan != null && (
+                    <small>
+                      {t("Fan")} {pct(g.fan)}
+                    </small>
+                  )}
+                </div>
+              </div>
+            ))}
+          </Card>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -612,7 +829,7 @@ function ConfirmAction({
         <p>
           {displayName(host, redact)} · {displayAddress(host, redact)}
         </p>
-        <strong>{name}</strong>
+        <strong>{"pid" in action ? processLabel(name, redact !== "none") : name}</strong>
         {"pid" in action ? (
           <code>
             PID {action.pid} · {action.started}
@@ -641,95 +858,86 @@ function Processes({ rows, ask, copy, disabled }: Controls & { rows: ProcessRow[
     key: "cpu",
     descending: true,
   })
-  const [open, setOpen] = useState<string>()
-  const keys: [ProcessSort, string][] = [
-    ["name", "Process"],
-    ["pid", "PID"],
-    ["cpu", "CPU"],
-    ["rss", "Memory"],
-  ]
+  const menu = useMenu()
+  const { redact } = usePreferences()
+  const keyFor = (row: ProcessRow) => row.pid + "/" + row.started
+  const selected = rows.find((row) => keyFor(row) === menu.id)
+  const entries: MenuAction[] = []
+  if (selected) {
+    const { pid, started, name } = selected
+    entries.push({ label: t("Copy PID"), icon: Copy, run: () => copy(String(pid)) })
+    for (const kind of ["terminate", "force"] as const) {
+      entries.push({
+        label: t(actionLabels[kind]) + "…",
+        danger: true,
+        disabled: disabled || !canSignal(selected),
+        title: !started ? t("Start time unavailable. This process is read-only.") : undefined,
+        run: () => ask({ kind, pid, started }, name),
+      })
+    }
+  }
   const Direction = order.descending ? ArrowDown : ArrowUp
+  function heading(key: ProcessSort, label: string) {
+    return (
+      <button
+        aria-pressed={order.key === key}
+        onClick={() =>
+          setOrder({ key, descending: order.key === key ? !order.descending : key === "cpu" || key === "rss" })
+        }
+      >
+        {t(label)} {order.key === key && <Direction />}
+      </button>
+    )
+  }
+  const sorted = order.descending ? "descending" : "ascending"
   return (
     <div className="monProcessList">
       <table>
         <thead>
           <tr>
-            {keys.map(([key, label]) => (
-              <th
-                key={key}
-                aria-sort={order.key === key ? (order.descending ? "descending" : "ascending") : "none"}
-              >
-                <button
-                  onClick={() =>
-                    setOrder({
-                      key,
-                      descending: order.key === key ? !order.descending : key === "cpu" || key === "rss",
-                    })
-                  }
-                >
-                  {t(label)} {order.key === key && <Direction />}
-                </button>
-              </th>
-            ))}
-            <th aria-label={t("Actions")} />
+            <th aria-sort={order.key === "name" || order.key === "pid" ? sorted : "none"}>
+              <div className="monProcessTitle">{heading("name", "Process")}{heading("pid", "PID")}</div>
+            </th>
+            <th aria-sort={order.key === "cpu" ? sorted : "none"}>{heading("cpu", "CPU")}</th>
+            <th aria-sort={order.key === "rss" ? sorted : "none"}>{heading("rss", "Memory")}</th>
           </tr>
         </thead>
-        {sortProcesses(rows, order.key, order.descending).map((row) => {
-          const id = row.pid + row.started
-          const expanded = open === id
-          const toggle = () => setOpen(expanded ? undefined : id)
-          return (
-            <tbody key={id} className={expanded ? "monSelected" : ""}>
+        <tbody>
+          {sortProcesses(rows, order.key, order.descending).map((row) => {
+            const id = keyFor(row)
+            const expanded = menu.id === id
+            const label = processLabel(row.name, redact !== "none")
+            const title = label + " · PID " + row.pid + (row.started ? " · " + row.started : "")
+            return (
               <tr
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  setOpen(id)
-                }}
+                key={id}
+                className={expanded ? "monSelected" : ""}
+                onContextMenu={(e) => menu.show(e, id)}
               >
                 <td>
-                  <code title={row.name}>{row.name}</code>
+                  <div className="monProcessTitle">
+                    <code title={title}>{label}</code>
+                    <small className={order.key === "pid" ? "monSortPid" : ""}>{row.pid}</small>
+                    <button
+                      className="icon"
+                      aria-haspopup="menu"
+                      aria-expanded={expanded}
+                      aria-label={t("Actions") + " · " + title}
+                      title={t("Actions")}
+                      onClick={(e) => menu.show(e, id)}
+                    >
+                      <Ellipsis />
+                    </button>
+                  </div>
                 </td>
-                <td>{row.pid}</td>
                 <td>{percent(row.cpu)}</td>
-                <td>{kib(row.rss)}</td>
-                <td>
-                  <button
-                    className="icon"
-                    aria-expanded={expanded}
-                    aria-label={t("Actions") + " · " + row.name + " · " + row.pid}
-                    title={t("Actions")}
-                    onClick={toggle}
-                  >
-                    <Ellipsis />
-                  </button>
-                </td>
+                <td>{metricBytes(row.rss * 1024)}</td>
               </tr>
-              {expanded && (
-                <tr>
-                  <td colSpan={5}>
-                    <div className="monCommands">
-                      <button className="border" onClick={() => copy(String(row.pid))}>
-                        <Copy />
-                        {t("Copy PID")}
-                      </button>
-                      {(["terminate", "force"] as const).map((kind) => (
-                        <button
-                          className="danger border"
-                          key={kind}
-                          disabled={disabled || row.pid <= 1}
-                          onClick={() => ask({ kind, pid: row.pid, started: row.started }, row.name)}
-                        >
-                          {t(actionLabels[kind])}…
-                        </button>
-                      ))}
-                    </div>
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          )
-        })}
+            )
+          })}
+        </tbody>
       </table>
+      {menu.render(entries)}
     </div>
   )
 }
@@ -743,93 +951,94 @@ function Containers({
   copy,
   disabled,
 }: Controls & MonitorProps & { rows: ContainerRow[]; source: Source }) {
-  if (rows.length === 0) return <p className="monNotice">{t("No containers on this server.")}</p>
+  const menu = useMenu()
+  const [page, setPage] = useState(0)
+  const { index, pages, visible } = containerPage(rows, page)
+  const selected = visible.find((row) => row.id === menu.id)
+  const entries: MenuAction[] = []
+  if (selected) {
+    const { id, name } = selected
+    const running = selected.state === "running"
+    const locked = disabled || !fullContainerId(id)
+    const actions = running ? (["restart", "stop"] as const) : (["start"] as const)
+    for (const kind of actions) {
+      entries.push({
+        label: t(actionLabels[kind]) + "…",
+        icon: kind === "stop" ? Square : kind === "restart" ? RotateCw : Play,
+        danger: kind === "stop",
+        disabled: locked,
+        run: () => ask({ kind, id }, name),
+      })
+    }
+    entries.push({
+      label: t("Logs"),
+      icon: FileText,
+      disabled: locked,
+      run: () => onContainer(host, { id, mode: "logs" }, source),
+    })
+    if (running) {
+      entries.push({
+        label: t("Shell"),
+        icon: Terminal,
+        disabled: locked,
+        run: () => onContainer(host, { id, mode: "shell" }, source),
+      })
+    }
+    entries.push({ label: t("Copy ID"), icon: Copy, title: id, run: () => copy(id) })
+  }
+  if (!rows.length) return <p className="monNotice">{t("No containers on this server.")}</p>
   return (
-    <div className="monContainers">
-      {rows.map((c) => {
-        const running = c.state === "running"
-        const warn = c.status.includes("unhealthy") || !running
-        return (
-          <article className="card monCard" key={c.id}>
-            <div className="monRow">
-              <strong>{c.name}</strong>
-              <small className={warn ? "danger" : ""}>{c.status || c.state}</small>
-            </div>
-            <div className="monRow">
-              <code>{c.image}</code>
-              <button
-                className="soft monCopy"
-                title={t("Copy ID") + " · " + c.id}
-                aria-label={t("Copy ID")}
-                onClick={() => copy(c.id)}
-              >
-                <Copy />
-                {c.id.slice(0, 12)}
-              </button>
-            </div>
-            {running && (
-              <Facts
-                items={[
-                  ["CPU", c.cpu],
-                  ["Memory", c.memory],
-                  ["Block R/W", c.block],
-                  ["Net ↓/↑", c.network],
-                ]}
-              />
-            )}
-            <div className="monCommands">
-              {running ? (
-                <>
-                  <button
-                    className="border"
-                    disabled={disabled}
-                    onClick={() => ask({ kind: "restart", id: c.id }, c.name)}
-                  >
-                    <RotateCw />
-                    {t("Restart")}
-                  </button>
-                  <button
-                    className="border danger"
-                    disabled={disabled}
-                    onClick={() => ask({ kind: "stop", id: c.id }, c.name)}
-                  >
-                    <Square />
-                    {t("Stop")}
-                  </button>
-                </>
-              ) : (
+    <>
+      {pages > 1 && (
+        <div className="monStatus">
+          <small>{index + 1} / {pages} · {rows.length} {t("Containers")}</small>
+          <button className="border" disabled={!index} onClick={() => setPage(index - 1)}>
+            {t("Previous containers")}
+          </button>
+          <button className="border" disabled={index + 1 >= pages} onClick={() => setPage(index + 1)}>
+            {t("Next containers")}
+          </button>
+        </div>
+      )}
+      <div className="monContainers">
+        {visible.map((c) => {
+          const running = c.state === "running"
+          const warn = c.status.includes("unhealthy") || !running
+          const details = [c.name, c.image, c.id].join("\n")
+          const status = c.status || c.state
+          return (
+            <article className="card monCard" key={c.id} onContextMenu={(e) => menu.show(e, c.id)}>
+              <div className="monContainerHead">
+                <strong title={details}>{c.name}</strong>
+                <small className={warn ? "danger" : ""} title={status}>{status}</small>
                 <button
-                  className="border"
-                  disabled={disabled}
-                  onClick={() => ask({ kind: "start", id: c.id }, c.name)}
+                  className="icon"
+                  title={t("Actions") + "\n" + details}
+                  aria-label={t("Actions") + " · " + c.name}
+                  aria-haspopup="menu"
+                  aria-expanded={menu.id === c.id}
+                  onClick={(e) => menu.show(e, c.id)}
                 >
-                  <Play />
-                  {t("Start")}
+                  <Ellipsis />
                 </button>
-              )}
-              <button
-                className="border"
-                disabled={disabled}
-                onClick={() => onContainer(host, { id: c.id, mode: "logs" }, source)}
-              >
-                <FileText />
-                {t("Logs")}
-              </button>
-              {running && (
-                <button
-                  className="border"
-                  disabled={disabled}
-                  onClick={() => onContainer(host, { id: c.id, mode: "shell" }, source)}
-                >
-                  <Terminal />
-                  {t("Shell")}
-                </button>
-              )}
-            </div>
-          </article>
-        )
-      })}
-    </div>
+              </div>
+              <div className="monContainerStats">
+                <Ring value={containerCpu(c)} title="" hint={t("CPU") + " · " + (c.cpu || "—")} />
+                <Facts
+                  items={[
+                    ["Mem", running && c.memory ? <span title={c.memory}>{c.memory.split("/")[0].trim()}</span> : "—"],
+                    ["Block R/W", running ? c.block : "—"],
+                    ["Net ↓/↑", running ? c.network : "—"],
+                  ]}
+                />
+              </div>
+              {!fullContainerId(c.id) && <small>{t("Short ID only. Container controls are disabled.")}</small>}
+            </article>
+          )
+        })}
+      </div>
+      {menu.render(entries)}
+    </>
   )
 }
 
@@ -846,6 +1055,9 @@ function Operations({
   const [notice, setNotice] = useState<{ error: boolean; value: string }>()
   const { redact } = usePreferences()
   useEffect(() => {
+    if (disabled) show(undefined)
+  }, [disabled])
+  useEffect(() => {
     if (!notice || notice.error) return
     const timer = window.setTimeout(() => setNotice(undefined), 3000)
     return () => clearTimeout(timer)
@@ -859,7 +1071,7 @@ function Operations({
     }
   }
   async function confirm() {
-    if (!pending || busy) return
+    if (!pending || busy || disabled) return
     show(undefined)
     setBusy(true)
     setNotice(undefined)
@@ -908,7 +1120,7 @@ function Operations({
           {...controls}
         />
       )}
-      {pending && (
+      {pending && !disabled && (
         <ConfirmAction pending={pending} host={host} cancel={() => show(undefined)} confirm={confirm} />
       )}
     </>
@@ -916,25 +1128,35 @@ function Operations({
 }
 
 function Panel(props: PanelProps) {
-  const { host, tab } = props
-  const { current, points, waiting, error, refresh } = useFeed(host, tab, props.dedicated === true)
-  const ready = useRef(false)
+  const { host, tab, background, dedicated } = props
+  const { current, points, waiting, retryingQuery, error, refresh } = useFeed(host, tab, props.dedicated === true)
+  const ready = useRef<Reading | undefined>(undefined)
   useEffect(() => {
-    if (props.dedicated && current && !waiting && !error && !ready.current) {
-      ready.current = true
-      props.onReady?.()
+    if (dedicated && current && !waiting && !error && ready.current !== current) {
+      ready.current = current
+      props.onReady?.(current.banner)
     }
-  }, [props.dedicated, props.onReady, current, waiting, error])
+  }, [dedicated, props.onReady, current, waiting, error])
   const { redact } = usePreferences()
+  const overview = tab === "Overview"
+  const live = !error && !waiting ? current : undefined
+  const reading = overview && live && !Array.isArray(live.reading) ? live.reading : undefined
+  const inspector = reading ?? (waiting && !current && background?.time && !background.error ? background : undefined)
+  const samples = overview && !dedicated ? inspectorTrend(background?.history, points) : points
+  let status = t("Offline")
+  if (live) status = t("Updated") + " " + stamp(live.time)
+  else if (retryingQuery) status = t("Retrying query…")
+  else if (waiting && tab === "Containers") status = t("Loading containers…")
+  else if (waiting && tab === "Processes") status = t("Loading processes…")
+  else if (waiting) status = t("Connecting…")
   return (
     <div className="monitorPanel">
-      <div className="monStatus">
-        <small>
-          {current ? t("Updated") + " " + stamp(current.time) : waiting ? t("Connecting…") : t("Offline")}
-        </small>
-        {current && tab === "Overview" && (
+      {overview && dedicated && <SystemInfo host={host} m={reading} />}
+      <div className={!current && tab === "Containers" && waiting ? "monStatus monLoading" : "monStatus"}>
+        <small>{status}</small>
+        {reading && (
           <small>
-            {t("Recent samples")} · {points.length}/{historyLength}
+            {t("Recent samples")} · {samples.length}/{historyLength}
           </small>
         )}
         <button
@@ -950,15 +1172,28 @@ function Panel(props: PanelProps) {
       {error && (
         <p className="monNotice danger" role="alert">
           <TriangleAlert />
-          {redact === "none" ? t(error) : t("Could not refresh monitoring data.")}
+          {t(operationError(error, redact !== "none"))}
         </p>
       )}
-      {current &&
-        (tab === "Overview" ? (
-          <Dashboard host={host} m={current.reading as MonitorMetrics} points={points} />
-        ) : (
-          <Operations {...props} current={current} disabled={waiting || !!error} refresh={refresh} />
-        ))}
+      {tab === "Containers" && live?.warning && (
+        <p className="monNotice" role="status">
+          <TriangleAlert />
+          {t(live.warning)}
+        </p>
+      )}
+      {overview && dedicated && reading && <Dashboard m={reading} points={points} />}
+      {overview && !dedicated && inspector && (
+        <InspectorOverview m={inspector} points={samples} />
+      )}
+      {!overview && current && (
+        <Operations
+          key={JSON.stringify([current.source.pin, current.source.account])}
+          {...props}
+          current={current}
+          disabled={waiting || !!error}
+          refresh={refresh}
+        />
+      )}
     </div>
   )
 }
@@ -967,7 +1202,7 @@ export function MonitorPanel(props: PanelProps) {
   return <Panel key={connectionKey(props.host) + props.tab} {...props} />
 }
 
-export function Monitor(props: MonitorProps & { onReady?: () => void }) {
+export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => void }) {
   const { redact, interval } = usePreferences()
   const [tab, select] = useState<Tab>("Overview")
   return (
@@ -986,25 +1221,27 @@ export function Monitor(props: MonitorProps & { onReady?: () => void }) {
             </button>
           ))}
         </div>
-        <label>
-          {t("Refresh")}
-          <select
-            value={interval}
-            onChange={(e) => setPreference("interval", Number(e.target.value))}
-            title={t("Refresh interval for servers and monitors")}
-          >
-            {[3, 5, 10, 15, 30, 60].map((s) => (
-              <option key={s} value={s}>
-                {s} {t("s")}
-              </option>
-            ))}
-          </select>
-        </label>
+        {tab === "Overview" && (
+          <label>
+            {t("Refresh")}
+            <select
+              value={interval}
+              onChange={(e) => setPreference("interval", Number(e.target.value))}
+              title={t("Refresh interval for servers and monitors")}
+            >
+              {[...new Set([3, 5, 10, 15, 30, 60, interval])].map((s) => (
+                <option key={s} value={s}>
+                  {s} {t("s")}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </div>
       <div hidden={tab !== "Overview"}>
         <MonitorPanel {...props} tab="Overview" dedicated />
       </div>
-      {tab !== "Overview" && <MonitorPanel {...props} tab={tab} />}
+      {props.active !== false && tab !== "Overview" && <MonitorPanel {...props} tab={tab} />}
     </div>
   )
 }

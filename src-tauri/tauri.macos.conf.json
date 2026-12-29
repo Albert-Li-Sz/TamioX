@@ -1,6 +1,9 @@
 {
   "bundle": {
-    "targets": ["dmg"]
+    "targets": ["dmg"],
+    "resources": {
+      "target/layered-icon": ""
+    }
   },
   "app": {
     "windows": [

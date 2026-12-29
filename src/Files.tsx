@@ -23,6 +23,8 @@ import {
   transfers,
 } from "./FileTransfers"
 import { activeTransfer } from "./fileQueue"
+import { arrivalPane } from "./filePaneModel"
+import { dropFolder } from "./fileTableModel"
 import {
   child,
   fileTargets,
@@ -53,8 +55,9 @@ export function reconcileFileTransfers({ hosts, known, identities }: Catalog) {
 type Prompt = ReturnType<typeof planTransfers> & {
   target: FileLocation
   move: boolean
-  retry?: string
+  retry?: string[]
   exported?: boolean
+  links: FileSource[]
 }
 
 function TransferPrompt({
@@ -65,15 +68,23 @@ function TransferPrompt({
 }: {
   prompt: Prompt
   title: string
-  submit: (choices: Collision[]) => void
+  submit: (choices: Collision[], skipLinks: boolean) => void
   close: () => void
 }) {
-  const { plan, conflicts, move, target, replace, merge } = prompt
+  const { plan, conflicts, move, target, replace, merge, links } = prompt
+  const [skipLinks, setSkipLinks] = useState(false)
+  const copiesFolders = !move && plan.some((row) => row.source.entry.dir)
+  const replacesTree = conflicts.some((row) => row.replaceTree)
+  const mergesOnReplace = conflicts.some((row) => row.mergeable && !row.replaceTree)
   const [individual, setIndividual] = useState(false)
   const [choices, setChoices] = useState<Collision[]>(() =>
     plan.map((row) => (row.conflict ? "keepBoth" : "fail")),
   )
-  const settle = (choice: Collision) => submit(plan.map(() => choice))
+  const settle = (choice: Collision) =>
+    submit(
+      plan.map(() => choice),
+      skipLinks,
+    )
   const verb = move ? "Move" : target.host === null ? "Copy" : "Upload"
   return (
     <Modal title={t(conflicts.length ? "Items already exist" : "Confirm transfer")} close={close} wide>
@@ -90,12 +101,15 @@ function TransferPrompt({
             : t("Copy these items to this folder?")}
         </p>
         <div className="fb-review">
-          {plan.map(({ source, conflict, mergeable, replaceable }, i) => {
+          {plan.map(({ source, conflict, mergeable, replaceable, replaceTree, taken }, i) => {
             const path = child(source.from, source.entry.name)
             return (
               <div key={i}>
                 {conflict && <AlertTriangle className="fb-warning" />}
-                <bdi title={path}>{path}</bdi>
+                <bdi title={path}>
+                  {path}
+                  {taken && taken.name !== source.entry.name && <small> → {taken.name}</small>}
+                </bdi>
                 {individual && conflict && (
                   <select
                     aria-label={source.entry.name}
@@ -109,23 +123,64 @@ function TransferPrompt({
                     <option value="keepBoth">{t("Keep Both")}</option>
                     <option value="skip">{t("Skip")}</option>
                     {mergeable && <option value="merge">{t("Merge")}</option>}
-                    {replaceable && <option value="replace">{t("Replace")}</option>}
+                    {replaceable && !(skipLinks && replaceTree) && (
+                      <option value="replace">{t("Replace")}</option>
+                    )}
                   </select>
                 )}
               </div>
             )
           })}
+          {links.map(({ from, entry }, i) => (
+            <div key={"link" + i} className="fb-warning">
+              <AlertTriangle />
+              <bdi>{child(from, entry.name)}</bdi>
+              {t("Skipped")}
+            </div>
+          ))}
         </div>
+        {!!links.length && (
+          <p>{t("Selected symbolic links will be skipped. Their targets will not be read.")}</p>
+        )}
+        {copiesFolders && (
+          <label className="inline">
+            <input
+              type="checkbox"
+              checked={skipLinks}
+              onChange={(event) => {
+                setSkipLinks(event.target.checked)
+                if (event.target.checked)
+                  setChoices((old) =>
+                    old.map((choice, i) =>
+                      choice === "replace" && plan[i].replaceTree ? "keepBoth" : choice,
+                    ),
+                  )
+              }}
+            />
+            {t("Skip symbolic links inside folders. Otherwise, copying stops at the first link.")}
+          </label>
+        )}
         {conflicts.length > 0 && (
           <>
             <p>{t("Keep Both gives incoming items new names. Skip leaves existing items unchanged.")}</p>
-            {conflicts.some((row) => row.replaceable) && (
+            {replacesTree && !skipLinks && (
               <p className="danger">
                 {t("Replace removes the existing item, including everything inside a replaced folder.")}
               </p>
             )}
-            {conflicts.some((row) => row.mergeable) && (
+            {mergesOnReplace && (
+              <p className="danger">
+                {t("Replace merges matching folders and overwrites matching files. Other files are kept.")}
+              </p>
+            )}
+            {!mergesOnReplace && !replacesTree && conflicts.some((row) => row.replaceable) && (
+              <p className="danger">{t("Replace overwrites files with matching names.")}</p>
+            )}
+            {!mergesOnReplace && conflicts.some((row) => row.mergeable) && (
               <p>{t("Merge keeps other files in the folder and replaces files with the same name.")}</p>
+            )}
+            {conflicts.some((row) => row.mergeable) && (
+              <p>{t("A file and a folder with the same name cannot be merged.")}</p>
             )}
             {conflicts.length > 1 && (
               <label className="inline">
@@ -147,7 +202,7 @@ function TransferPrompt({
             {t(verb)}
           </button>
         ) : individual ? (
-          <button className="primary" onClick={() => submit(choices)}>
+          <button className="primary" onClick={() => submit(choices, skipLinks)}>
             {t("Apply choices")}
           </button>
         ) : (
@@ -155,7 +210,7 @@ function TransferPrompt({
             <button className="border" onClick={() => settle("skip")}>
               {t("Skip")}
             </button>
-            {replace && (
+            {replace && !(skipLinks && replacesTree) && (
               <button className="danger border" onClick={() => settle("replace")}>
                 {t("Replace")}
               </button>
@@ -193,6 +248,9 @@ export function Files(props: FilesProps) {
   const [checking, setChecking] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [split, setSplit] = useState(50)
+  useLayoutEffect(() => {
+    if (active) setSplit(50)
+  }, [active])
   const [drop, setDrop] = useState<Drop>()
   const [label, setLabel] = useState<DragLabel>()
   const panes = useRef<HTMLDivElement>(null)
@@ -219,6 +277,7 @@ export function Files(props: FilesProps) {
   const canConfirm =
     !!prompt &&
     validLocation(prompt.target, targets) &&
+    prompt.links.every((link) => validLocation(link.from, targets)) &&
     prompt.plan.every((row) => validLocation(row.source.from, targets))
   useLayoutEffect(() => {
     latest.current = targets
@@ -237,7 +296,10 @@ export function Files(props: FilesProps) {
       if (
         pending.current?.some(matches) ||
         drag.current?.sources.some((item) => matches(item.from)) ||
-        (prompt && (matches(prompt.target) || prompt.plan.some((row) => matches(row.source.from))))
+        (prompt &&
+          (matches(prompt.target) ||
+            prompt.links.some((link) => matches(link.from)) ||
+            prompt.plan.some((row) => matches(row.source.from))))
       )
         abortTransfer()
     }
@@ -266,16 +328,16 @@ export function Files(props: FilesProps) {
   }, [stopDrag])
 
   const enqueue = useCallback(
-    (transfer: Prompt, choices: Collision[]) => {
+    (transfer: Prompt, choices: Collision[], skipLinks = false) => {
       const { plan, target, move, exported, retry } = transfer
-      const jobs = transferRequests(plan, target, host, move, choices, exported)
+      const jobs = transferRequests(plan, target, host, move, choices, exported, skipLinks)
       if (jobs.some((job) => !validTransfer(job, latest.current))) {
         abortTransfer()
         report(serverChanged)
         return
       }
       transfers.enqueue(jobs, retry)
-      if (exported || retry || jobs.length > 1) setExpanded(true)
+      if (exported) setExpanded(true)
       ask(undefined)
     },
     [host, abortTransfer, report],
@@ -296,14 +358,23 @@ export function Files(props: FilesProps) {
       setError("")
       try {
         let sources: FileSource[]
-        if ("paths" in intent) {
+        if ("paths" in intent && intent.paths === "mixed") {
+          sources = await call<FileSource[]>("file_sources", {
+            paths: [],
+            choose: true,
+            title: t("Upload files and folders…") + " · " + intent.to.path,
+          })
+        } else if ("paths" in intent) {
           const paths =
             intent.paths === "paste"
               ? await clipboardFiles()
               : Array.isArray(intent.paths)
                 ? intent.paths
-                : await choosePaths(intent.paths, {
-                    title: t(intent.paths === "file" ? "Upload files…" : "Upload folders…"),
+                : await choosePaths(intent.paths === "folder" ? "folder" : "file", {
+                    title:
+                      t(intent.paths === "file" ? "Upload files…" : "Upload folders…") +
+                      " · " +
+                      intent.to.path,
                   })
           if (seq !== request.current) return
           if (!paths.length) {
@@ -313,7 +384,11 @@ export function Files(props: FilesProps) {
           sources = await call<FileSource[]>("file_sources", { paths })
         } else sources = intent.sources
         if (seq !== request.current || !sources.length) return
-        if (sources.some((s) => s.entry.link)) throw t("Symbolic links cannot be transferred")
+        const inaccessible = sources.find((source) => source.entry.unavailable)
+        if (inaccessible) throw inaccessible.entry.unavailable
+        const links = sources.filter((s) => s.entry.link)
+        sources = sources.filter((s) => !s.entry.link)
+        if (!sources.length) throw t("Symbolic links cannot be transferred")
         let to: FileLocation
         if (intent.to === "download") {
           const path = await choosePath("folder", { title: t("Download to…") })
@@ -336,15 +411,23 @@ export function Files(props: FilesProps) {
             listing.entries,
             transfers.snapshot().filter((job) => activeTransfer(job) && !job.invalidated),
             move,
+            listing.caseSensitive,
           ),
           target,
           move,
+          links,
           exported: intent.to === "export" || ("exported" in intent && intent.exported),
           retry: "retry" in intent ? intent.retry : undefined,
         }
         // A paste or drop can contain local files outside either pane. Always
         // show the resolved paths and destination before sending them.
-        if (transfer.conflicts.length || "paths" in intent) ask(transfer)
+        if (
+          transfer.conflicts.length ||
+          "paths" in intent ||
+          links.length ||
+          (!move && sources.some((s) => s.entry.dir))
+        )
+          ask(transfer)
         else
           enqueue(
             transfer,
@@ -372,8 +455,8 @@ export function Files(props: FilesProps) {
       const index = Number(pane.dataset.fbPane)
       const folder = views[index]?.folder
       if (!folder || !validLocation(folder, latest.current)) return
-      const path = target.closest<HTMLElement>("[data-fb-folder]")?.dataset.fbFolder
-      return { index, folder: path ? { ...folder, path } : folder }
+      const destination = dropFolder(target, folder)
+      if (destination) return { index, folder: destination }
     },
     [views],
   )
@@ -436,7 +519,7 @@ export function Files(props: FilesProps) {
   }
   function resize(value: number) {
     const width = panes.current?.clientWidth || 1
-    const min = Math.min(50, Math.max(20, 26000 / width))
+    const min = Math.min(50, 24000 / width)
     setSplit(Math.max(min, Math.min(100 - min, value)))
   }
   const peers = views.map((view) =>
@@ -462,6 +545,7 @@ export function Files(props: FilesProps) {
             targets={targets}
             abortTransfer={abortTransfer}
             index={index}
+            focus={index === arrivalPane(host, views)}
             peer={peers[1 - index]}
             follow={active && (index === 1 || views[1].host !== host) ? directories?.[host] : undefined}
             viewChanged={viewChanged}
@@ -492,10 +576,10 @@ export function Files(props: FilesProps) {
           onDoubleClick={() => resize(50)}
         />
       </div>
-      {label && (
+      {label && drop && (
         <div className="fb-drag-label" style={{ left: label.x + 10, top: label.y + 10 }}>
           {label.move ? <Move /> : <Copy />}
-          {t(label.move ? "Move" : "Copy")} ({label.count})
+          {t(label.move ? "Move" : "Copy")} ({label.count})<bdi>{drop.folder.path}</bdi>
         </div>
       )}
       {(error || checking) && (
@@ -533,15 +617,17 @@ export function Files(props: FilesProps) {
           expanded={expanded}
           toggle={() => setExpanded((open) => !open)}
           report={report}
-          retry={(job) =>
+          retry={(jobs) => {
+            const [first] = jobs
+            if (!first) return
             void prepare({
-              sources: [job],
-              to: job.to,
-              move: job.moveItem,
-              retry: job.id,
-              exported: job.exported,
+              sources: jobs,
+              to: first.to,
+              move: first.moveItem,
+              retry: jobs.map((job) => job.id),
+              exported: first.exported,
             })
-          }
+          }}
         />
       )}
       {active && prompt && canConfirm && (
@@ -549,7 +635,7 @@ export function Files(props: FilesProps) {
           prompt={prompt}
           title={folderTitle(hosts, prompt.target.host)}
           close={() => ask(undefined)}
-          submit={(choices) => enqueue(prompt, choices)}
+          submit={(choices, skipLinks) => enqueue(prompt, choices, skipLinks)}
         />
       )}
     </section>

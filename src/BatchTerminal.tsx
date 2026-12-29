@@ -3,14 +3,21 @@ import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
 import { t } from "./api"
-import type { BatchOutput } from "./batch"
+import { watchBatchOutput, type BatchOutput } from "./batch"
 import { getPreferences } from "./preferences"
 import { terminalAppearance, terminalOptions } from "./terminalAppearance"
 
-// Only the selected server needs a renderer. The others keep their byte buffers,
-// so switching servers never starts a new session or reruns the command.
-export default function BatchTerminal({ output }: { output: BatchOutput }) {
+export default function BatchTerminal({
+  output,
+  begin,
+  end,
+}: {
+  output: BatchOutput
+  begin: string
+  end: string
+}) {
   const ref = useRef<HTMLDivElement>(null)
+  const stream = useRef<ReturnType<typeof watchBatchOutput>>(undefined)
   useEffect(() => {
     const root = ref.current!
     const prefs = getPreferences()
@@ -28,27 +35,15 @@ export default function BatchTerminal({ output }: { output: BatchOutput }) {
     term.open(root)
     const appearance = terminalAppearance(term, root, () => fit.fit())
     appearance.update(prefs)
-    let cursor = 0
-    let writing = false
-    let closed = false
-    function flush() {
-      if (closed || writing || cursor === output.length) return
-      const bytes = output.read(cursor)
-      cursor = output.length
-      writing = true
-      term.write(bytes, () => {
-        writing = false
-        flush()
-      })
-    }
-    output.onData = flush
-    flush()
+    const watcher = watchBatchOutput(output, (value, done) => term.write(value, done))
+    stream.current = watcher
     return () => {
-      closed = true
-      output.onData = undefined
+      watcher.dispose()
+      stream.current = undefined
       appearance.dispose()
       term.dispose()
     }
   }, [output])
+  useEffect(() => stream.current?.update(begin, end), [output, begin, end])
   return <div className="batchTerminal" ref={ref} role="region" aria-label={t("Command output")} />
 }

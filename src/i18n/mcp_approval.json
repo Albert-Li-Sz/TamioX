@@ -1,0 +1,21 @@
+{
+  "{seconds} s left · {count} more waiting": "剩余 {seconds} 秒 · 另有 {count} 个请求排队",
+  "Unnamed MCP client": "未提供名称的 MCP 客户端",
+  "Allow for 1 Hour and Always Allow cover reads, commands and changes on all servers for this client version. Revoke access in Settings → MCP.": "“允许 1 小时”和“始终允许”适用于该版本客户端对所有服务器的读取、命令和更改。可在“设置 → MCP”中撤销授权。",
+  "With your approval, agents can read server details, live status and activity, run commands and manage servers, SSH identities, snippets and port forwards. TamioX logs access and never shares saved passwords or private keys.": "经你批准后，智能体可以读取服务器详情、实时状态和活动记录，运行命令，管理服务器、SSH 身份、代码片段和端口转发。TamioX 会记录访问活动，不会向智能体提供保存的密码或私钥。",
+  "Reads and activity reports also require approval. Each request expires after two minutes in the queue. Remembered access applies to one client version on all servers. Some actions always require separate approval. Turning off MCP clears one-hour grants.": "读取和补录活动也需要批准。请求从进入队列起两分钟后过期。记住的授权适用于同一版本客户端对所有服务器的操作。部分操作仍须单独批准。关闭 MCP 会清除一小时授权。",
+  "Inactive. The application changed. Review the new version before granting access again.": "授权已失效。应用程序已变更，再次授权前请核对新版本。",
+  "Always allowed for this version of the application.": "始终允许此版本的应用程序。",
+  "Allowed for this version until {time}.": "此版本的应用程序已获准访问，授权至 {time}。",
+  "Moving from Tamio": "从 Tamio 迁移",
+  "Replace your client's old tamio entry with tamiox and the --mcp argument. Copying a client configuration selects its skill below.": "请用下方的 tamiox 配置及 --mcp 参数替换客户端旧的 tamio 配置。复制配置后会自动选中该客户端的技能。",
+  "Connect to the TamioX stdio MCP server using {config}. Read the skill at {skill}. If it is missing, run {guide} to read the bundled guide or see {url}. Check get_activity before working on each server. Use run_command or run_snippet and give related steps the same task. Report changes made outside TamioX with log_activity. Wait for my approval and keep credentials out of commands and logs.": "请使用 {config} 连接 TamioX 的 stdio MCP 服务器。读取 {skill} 中的技能。如未安装，请运行 {guide} 阅读内置指南，或查看 {url}。每次操作服务器前先调用 get_activity，使用 run_command 或 run_snippet 执行命令，为同一任务的所有步骤传入相同的 task。在 TamioX 之外进行的更改用 log_activity 补录。请等待我批准，切勿把凭据写入命令和日志。",
+  "A different version is installed.": "已安装其他版本。",
+  "Saved a backup at {path}": "原文件已备份到 {path}",
+  "Update Skill…": "更新技能…",
+  "Update the TamioX skill?": "更新 TamioX 技能？",
+  "TamioX will keep your current file in a backup folder and install the bundled version. Your edits will only be in the backup.": "TamioX 会将当前文件备份到单独的文件夹，然后安装内置版本。你所做的修改将仅保留在备份中。",
+  "Back Up and Update": "备份并更新",
+  "The skill changed. Check its status and try again.": "技能文件已变更，请检查当前版本后重试。",
+  "The update failed. Your original guide is in the backup folder next to SKILL.md.": "更新失败。原文件已保存在 SKILL.md 所在目录的备份文件夹中。"
+}

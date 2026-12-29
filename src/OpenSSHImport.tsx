@@ -1,9 +1,17 @@
 import { useState } from "react"
 import { AlertTriangle, ChevronRight, FileSearch, FolderOpen, Search } from "lucide-react"
-import { choosePath, t } from "./api"
+import { call, choosePath, t } from "./api"
 import type { Catalog, Host } from "./model"
 
-export type SSHSource = { path: string | null; text: string; system: boolean }
+export type SSHSource = {
+  path: string | null
+  text: string
+  system: boolean
+  checkSaved?: boolean
+  preferNative?: boolean
+  options: { selectedFolder?: boolean; includeFolder?: string; inspectKeyPaths?: boolean }
+}
+type SavedSource = { path: string; aliases: string[]; system: boolean; selectedFolder: boolean }
 export const defaultSSHPath = "~/.ssh/config"
 export type Candidate = {
   alias: string
@@ -19,7 +27,9 @@ export type Candidate = {
   suggestedIdentity: string | null
   agentSocket: string | null
   existing: Host | null
-  warning: string | null
+  previousSource?: { changed: boolean | null; native: boolean } | null
+  diagnostics: string[]
+  missingKeys: number[]
   error: string | null
 }
 export type Scan = {
@@ -30,10 +40,13 @@ export type Scan = {
   hosts: Candidate[]
   nativeFiles: string[]
   native: boolean
+  missingAliases?: string[]
 }
 export type Choice = {
   selected: boolean
+  acknowledged: boolean
   replaceExisting: boolean
+  retainStartup: boolean
   credential: string
   keyFile: string
   importKey: boolean
@@ -48,15 +61,65 @@ const destination = (item: Pick<Host, "username" | "address" | "port">) => {
   return `${item.username}@${host}:${item.port}`
 }
 
-export function initialChoice(item: Candidate): Choice {
-  const same =
+function sameDestination(item: Candidate, other: Candidate | Host) {
+  return destination(other) === destination(item) && (other.proxy || "") === item.proxy
+}
+
+function changedDestination(item: Candidate) {
+  return !!item.existing && !sameDestination(item, item.existing)
+}
+
+export function candidateStatus(item: Candidate, choice: Choice) {
+  if (item.error) return "Unsupported"
+  if (
     item.existing &&
-    destination(item.existing) === destination(item) &&
-    (item.existing.proxy || "") === item.proxy
-  return {
-    selected: !item.error && !item.existing && !item.proxy,
+    sameDestination(item, item.existing) &&
+    choice.credential === "keep" &&
+    !item.previousSource?.changed
+  )
+    return "Already saved"
+  if (choice.credential === "pending" || (choice.credential === "keep" && item.existing?.auth === "pending"))
+    return "Needs credentials"
+  if (
+    item.existing ||
+    item.proxy ||
+    item.diagnostics.length ||
+    item.missingKeys.length ||
+    (["agent", "system"].includes(choice.credential) && !choice.agentKey && !choice.useAllAgentKeys)
+  )
+    return "Needs review"
+  return "Ready"
+}
+
+export function needsAcknowledgement(item: Candidate, choice: Choice) {
+  return !!(
+    item.proxy ||
+    changedDestination(item) ||
+    item.previousSource?.changed ||
+    item.diagnostics.length ||
+    item.missingKeys.length ||
+    choice.credential === "pending" ||
+    (choice.credential === "keep" && item.existing?.auth === "pending")
+  )
+}
+
+export function initialChoice(item: Candidate): Choice {
+  const same = item.existing && sameDestination(item, item.existing)
+  const credential = same
+    ? "keep"
+    : item.existing
+      ? "pending"
+      : item.suggestedIdentity
+        ? `identity:${item.suggestedIdentity}`
+        : item.agentSocket !== null
+          ? "agent"
+          : "pending"
+  const choice: Choice = {
+    selected: false,
+    acknowledged: false,
     replaceExisting: false,
-    credential: same ? "keep" : "pending",
+    retainStartup: false,
+    credential,
     keyFile: "",
     importKey: false,
     agentKey: "",
@@ -64,11 +127,63 @@ export function initialChoice(item: Candidate): Choice {
     approveJumpCredentials: false,
     matchedIdentities: [],
   }
+  choice.selected = candidateStatus(item, choice) === "Ready"
+  return choice
+}
+
+export function scanChoices(result: Scan, checkSaved = false) {
+  return result.hosts.map((item) => {
+    const choice = initialChoice(item)
+    if (checkSaved) choice.selected = false
+    return choice
+  })
+}
+
+export function resolvedChoices(before: Scan, after: Scan, choices: Choice[], checkSaved = false) {
+  return after.hosts.map((item, index) => {
+    const old = before.hosts[index]
+    const choice = choices[index]
+    if (
+      !old ||
+      !choice ||
+      item.error ||
+      old.error ||
+      item.alias !== old.alias ||
+      !sameDestination(item, old) ||
+      item.existing?.id !== old.existing?.id ||
+      item.agentSocket !== old.agentSocket ||
+      JSON.stringify(item.identityFiles) !== JSON.stringify(old.identityFiles)
+    ) {
+      const fresh = initialChoice(item)
+      if (checkSaved) fresh.selected = false
+      return fresh
+    }
+    // Keep choices only for an unchanged identity and route. Approvals are
+    // tied to a particular snapshot and must be requested again.
+    return {
+      ...choice,
+      acknowledged: false,
+      importKey: false,
+      replaceExisting: false,
+      approveJumpCredentials: false,
+      retainStartup: false,
+      useAllAgentKeys: false,
+    }
+  })
+}
+
+export function scanError(reason: unknown) {
+  const message = String(reason)
+  const syntax = "Check SSH configuration syntax, quoting and line lengths."
+  if (!message.startsWith(syntax)) return t(message)
+  const location = message.slice(syntax.length).trim()
+  return `${t(syntax)} ${location.startsWith(":") ? `${t("Line")} ${location.slice(1)}` : location}`
 }
 
 export function ready(item: Candidate, choice: Choice) {
   if (!choice.selected) return true
   if (item.error || (item.existing && !choice.replaceExisting)) return false
+  if (needsAcknowledgement(item, choice) && !choice.acknowledged) return false
   if (item.jumpCredentials && !choice.approveJumpCredentials) return false
   if (choice.credential === "key") return !!choice.keyFile && choice.importKey
   if (choice.credential.startsWith("hint:")) {
@@ -80,19 +195,18 @@ export function ready(item: Candidate, choice: Choice) {
 }
 
 export function selections(scan: Scan, choices: Choice[], form: HTMLFormElement, reviewed: boolean) {
-  return scan.hosts.flatMap(({ alias }, index) => {
-    const { selected, credential, matchedIdentities: _matches, ...rest } = choices[index]
+  return scan.hosts.flatMap((item, index) => {
+    const { selected, credential, acknowledged, matchedIdentities: _matches, ...rest } = choices[index]
     if (!selected) return []
     const field = form.elements.namedItem(`sshSecret-${index}`) as HTMLInputElement | null
     const secret = field?.value ?? ""
-    if (field) field.value = ""
     const identity = credential.startsWith("identity:")
     const hint = credential.startsWith("hint:")
     return [
       {
-        alias,
+        alias: item.alias,
         ...rest,
-        reviewed,
+        reviewed: reviewed && (acknowledged || !needsAcknowledgement(item, choices[index])),
         secret,
         agentKey: rest.agentKey.trim(),
         credential: identity ? "identity" : hint ? "key" : credential,
@@ -108,11 +222,13 @@ export function PickFile({
   choose,
   error,
   disabled = false,
+  folder = false,
 }: {
   title: string
   choose: (path: string) => void
   error: (message: string) => void
   disabled?: boolean
+  folder?: boolean
 }) {
   const [picking, setPicking] = useState(false)
   return (
@@ -123,7 +239,7 @@ export function PickFile({
       onClick={async () => {
         setPicking(true)
         try {
-          const path = await choosePath("file", { title })
+          const path = await choosePath(folder ? "folder" : "file", { title })
           if (path) choose(path)
         } catch (reason) {
           error(t(String(reason)))
@@ -141,11 +257,13 @@ export function PickFile({
 type SourceProps = {
   input: SSHSource
   setInput: (input: SSHSource) => void
-  useDefault: () => void
+  useDefault: (path?: string) => void
   busy: boolean
   error: (message: string) => void
 }
 export function SSHInput({ input, setInput, useDefault, busy, error }: SourceProps) {
+  const [sources, setSources] = useState<SavedSource[]>()
+  const [loadingSources, setLoadingSources] = useState(false)
   return (
     <>
       {input.path !== null && (
@@ -158,25 +276,20 @@ export function SSHInput({ input, setInput, useDefault, busy, error }: SourcePro
             autoCapitalize="none"
             spellCheck={false}
             placeholder={defaultSSHPath}
-            onChange={(e) => setInput({ ...input, path: e.target.value })}
+            onChange={(e) => setInput({ ...input, path: e.target.value, checkSaved: false })}
           />
         </label>
       )}
       <div className="inline sshSourceActions">
-        <button type="button" className="border" disabled={busy} onClick={useDefault}>
+        <button type="button" className="border" disabled={busy} onClick={() => useDefault()}>
           {t("Use ~/.ssh/config")}
         </button>
-        <PickFile
-          title={t("Choose SSH configuration")}
-          choose={(path) => setInput({ ...input, path })}
-          error={error}
-          disabled={busy}
-        />
+        <PickFile title={t("Choose SSH configuration")} choose={useDefault} error={error} disabled={busy} />
         {input.path !== null ? (
           <button
             type="button"
             disabled={busy}
-            onClick={() => setInput({ ...input, path: null, system: false })}
+            onClick={() => setInput({ ...input, path: null, checkSaved: false })}
           >
             {t("Paste instead")}
           </button>
@@ -188,6 +301,69 @@ export function SSHInput({ input, setInput, useDefault, busy, error }: SourcePro
       </div>
       {input.path !== null ? (
         <>
+          <div className="importOptions">
+            <button
+              type="button"
+              className="border"
+              disabled={busy || loadingSources}
+              onClick={async () => {
+                if (sources) return setSources(undefined)
+                setLoadingSources(true)
+                try {
+                  setSources(await call<SavedSource[]>("openssh_sources"))
+                } catch (reason) {
+                  error(t(String(reason)))
+                } finally {
+                  setLoadingSources(false)
+                }
+              }}
+            >
+              {t(sources ? "Hide saved sources" : "Check saved SSH configurations for changes")}
+            </button>
+            {sources &&
+              (sources.length ? (
+                <>
+                  <p>
+                    {t(
+                      "Choose a previous source, verify its path and scan it to compare changes. No files are read until you scan.",
+                    )}
+                  </p>
+                  <select
+                    aria-label={t("Saved SSH configuration")}
+                    disabled={busy}
+                    value=""
+                    onChange={(event) => {
+                      if (event.target.value === "") return
+                      const selected = sources[Number(event.target.value)]
+                      setInput({
+                        ...input,
+                        path: selected.path,
+                        system: selected.system,
+                        checkSaved: true,
+                        options: { selectedFolder: selected.selectedFolder },
+                      })
+                      setSources(undefined)
+                    }}
+                  >
+                    <option value="">{t("Choose a saved source")}</option>
+                    {sources.map((source, i) => (
+                      <option key={i} value={i}>
+                        {source.path} · {source.aliases.slice(0, 3).join(", ")} ({source.aliases.length})
+                      </option>
+                    ))}
+                  </select>
+                </>
+              ) : (
+                <p>{t("No saved SSH configuration paths on this device.")}</p>
+              ))}
+            {input.checkSaved && (
+              <small role="status">
+                {t(
+                  "Scan to compare with saved servers. All changes start unselected. Review Includes and system OpenSSH access again.",
+                )}
+              </small>
+            )}
+          </div>
           <label className="importCheck">
             <input
               type="checkbox"
@@ -197,11 +373,65 @@ export function SSHInput({ input, setInput, useDefault, busy, error }: SourcePro
             />
             {t("Apply system SSH defaults after this file")}
           </label>
-          <p>
-            {t(
-              "Relative Includes start in the selected folder. You can review the matched files before they are opened.",
+          <label className="importCheck">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={!!input.preferNative}
+              onChange={(event) => setInput({ ...input, preferNative: event.target.checked })}
+            />
+            {t("Review system OpenSSH resolution before choosing credentials")}
+          </label>
+          <label className="importCheck">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={!!input.options.inspectKeyPaths}
+              onChange={(e) =>
+                setInput({ ...input, options: { ...input.options, inspectKeyPaths: e.target.checked } })
+              }
+            />
+            {t("Check whether identity files and adjacent certificates exist without reading their contents")}
+          </label>
+          <details className="importOptions">
+            <summary>
+              <ChevronRight />
+              {t("Include folders")}
+            </summary>
+            <p>{t("Relative Includes start in ~/.ssh. Review matching files before they are opened.")}</p>
+            <label className="importCheck">
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={!!input.options.selectedFolder}
+                onChange={(e) =>
+                  setInput({ ...input, options: { ...input.options, selectedFolder: e.target.checked } })
+                }
+              />
+              {t("Resolve relative Includes from the selected configuration folder instead")}
+            </label>
+            <PickFile
+              folder
+              title={t("Allow another Include folder")}
+              error={error}
+              disabled={busy}
+              choose={(includeFolder) => setInput({ ...input, options: { ...input.options, includeFolder } })}
+            />
+            {input.options.includeFolder && (
+              <>
+                <code>{input.options.includeFolder}</code>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    setInput({ ...input, options: { ...input.options, includeFolder: undefined } })
+                  }
+                >
+                  {t("Remove Include folder")}
+                </button>
+              </>
             )}
-          </p>
+          </details>
         </>
       ) : (
         <>
@@ -319,6 +549,10 @@ function LoginPicker({
   const hint = credential.startsWith("hint:")
   const key = credential === "key" || hint
   const selectedPath = hint ? item.identityFiles[Number(credential.slice(5))] : keyFile
+  const startup =
+    item.existing &&
+    !sameDestination(item, item.existing) &&
+    catalog.snippets.find((snippet) => snippet.id === item.existing?.startup)
   return (
     <>
       {item.existing && (
@@ -327,7 +561,7 @@ function LoginPicker({
             <input
               type="checkbox"
               checked={choice.replaceExisting}
-              onChange={(e) => change({ replaceExisting: e.target.checked })}
+              onChange={(e) => change({ replaceExisting: e.target.checked, retainStartup: false })}
             />
             <span>
               {t("Replace saved server")} · <strong>{item.existing.name}</strong>
@@ -337,9 +571,22 @@ function LoginPicker({
           {!!item.existing.proxy && <code>{item.existing.proxy}</code>}
           <small>
             {t(
-              "Changing the destination or route disables its startup snippet. A different login replaces the server’s private credential.",
+              "A different login replaces the server’s private credential. Changing the destination or route disables the startup snippet by default.",
             )}
           </small>
+          {choice.replaceExisting && startup && (
+            <label className="importCheck">
+              <input
+                type="checkbox"
+                checked={choice.retainStartup}
+                onChange={(e) => change({ retainStartup: e.target.checked })}
+              />
+              <span>
+                {t("Run the saved startup snippet on the new destination")} · <strong>{startup.name}</strong>
+                <code style={{ whiteSpace: "pre-wrap" }}>{startup.code}</code>
+              </span>
+            </label>
+          )}
         </div>
       )}
       <label className="sshField">
@@ -353,6 +600,7 @@ function LoginPicker({
               keyFile: "",
               importKey: false,
               agentKey: "",
+              matchedIdentities: [],
               useAllAgentKeys: false,
             })
           }
@@ -361,7 +609,7 @@ function LoginPicker({
           <option value="pending">{t("Set up login later")}</option>
           <option value="password">{t("Password")}</option>
           <option value="key">{t("Import a private key")}</option>
-          {item.agentSocket && <option value="agent">{t("Agent from configuration")}</option>}
+          {item.agentSocket !== null && <option value="agent">{t("Agent from configuration")}</option>}
           <option value="system">{t("System SSH agent")}</option>
           <option value="none">{t("No credentials")}</option>
           {!!item.selectableKeys?.length && (
@@ -424,12 +672,13 @@ function LoginPicker({
             type="password"
             required={credential === "password"}
             autoComplete="off"
+            onChange={() => change({ acknowledged: false })}
           />
         </label>
       )}
       {(credential === "agent" || credential === "system") && (
         <>
-          {credential === "agent" && <code>{item.agentSocket}</code>}
+          {credential === "agent" && <code>{item.agentSocket || "SSH_AUTH_SOCK"}</code>}
           <PublicKeyPicker
             key={credential}
             item={item}
@@ -459,6 +708,21 @@ function LoginPicker({
                 .join(", ")}
             </small>
           )}
+          {choice.matchedIdentities.length === 1 && (
+            <button
+              type="button"
+              className="border"
+              onClick={() =>
+                change({
+                  credential: `identity:${choice.matchedIdentities[0]}`,
+                  agentKey: "",
+                  useAllAgentKeys: false,
+                })
+              }
+            >
+              {t("Use matching saved identity")}
+            </button>
+          )}
           {!agentKey.trim() && (
             <label className="importCheck">
               <input
@@ -484,6 +748,8 @@ type ReviewProps = {
   reviewed: boolean
   setReviewed: (reviewed: boolean) => void
   resolveNative: () => void
+  rescan?: () => void
+  preferNative?: boolean
   readPublic: ReadPublic
   error: (message: string) => void
 }
@@ -497,11 +763,15 @@ export function SSHReview({
   reviewed,
   setReviewed,
   resolveNative,
+  rescan,
+  preferNative,
   readPublic,
   error,
 }: ReviewProps) {
   const [filter, setFilter] = useState("")
-  const [trusted, setTrusted] = useState(false)
+  const [trustedToken, setTrustedToken] = useState<string>()
+  const [staticToken, setStaticToken] = useState<string>()
+  const trusted = !!scan.token && trustedToken === scan.token
   const selected = choices.filter((c) => c.selected).length
   const shown = scan.hosts
     .map((item, i) => ({ item, i }))
@@ -512,8 +782,46 @@ export function SSHReview({
         .includes(filter.trim().toLowerCase()),
     )
   const visible = new Set(shown.map(({ i }) => i))
-  const selectable = shown.filter(({ item }) => !item.error)
-  const all = selectable.length > 0 && selectable.every(({ i }) => choices[i].selected)
+  const selectable = shown.filter(({ item }) => !item.error && !item.existing)
+  const previouslyNative = scan.hosts.some((item) => item.previousSource?.native)
+  const hasConditions = previouslyNative || scan.warnings.some((warning) => warning.includes("Match"))
+  const reviewResolution =
+    !!scan.nativeFiles?.length &&
+    !scan.native &&
+    staticToken !== scan.token &&
+    (preferNative || previouslyNative)
+  const saved = scan.hosts.filter((item) => item.previousSource)
+  const sourceNotice = (
+    <>
+      {!!scan.missingAliases?.length && (
+        <p className="error">
+          {t("These aliases are missing from the current scan. Their saved servers will be kept.")}{" "}
+          {scan.missingAliases.join(", ")}
+        </p>
+      )}
+      {rescan && (
+        <div className="importOptions">
+          <button type="button" className="border" disabled={busy} onClick={rescan}>
+            {t("Rescan configuration files")}
+          </button>
+          <small>
+            {t(
+              "Rescanning clears current choices and approvals. Saved servers stay unchanged until you confirm the import.",
+            )}
+          </small>
+        </div>
+      )}
+    </>
+  )
+  if (!scan.hosts.length)
+    return (
+      <div role="status">
+        {scan.warnings.map((message) => (
+          <p key={message}>{t(message)}</p>
+        ))}
+        {sourceNotice}
+      </div>
+    )
   return (
     <>
       <div className="inline" role="status">
@@ -529,6 +837,28 @@ export function SSHReview({
           "Review the login and destination for each selected server. SSH host keys are verified on connection.",
         )}
       </p>
+      {sourceNotice}
+      {!!saved.length && (
+        <section className="importList" role="status">
+          <strong>
+            {t("Compared with saved SSH servers")} · {saved.length}
+          </strong>
+          <small>
+            {t("Destination or route differs")} · {saved.filter(changedDestination).length}
+          </small>
+          <small>
+            {t("Configuration files changed since import")} ·{" "}
+            {saved.filter((item) => item.previousSource?.changed).length}
+          </small>
+          {previouslyNative && !scan.native && (
+            <p>
+              {t(
+                "The previous import used system OpenSSH. Resolve again with explicit approval before comparing its results.",
+              )}
+            </p>
+          )}
+        </section>
+      )}
       {!!scan.warnings.length && (
         <div>
           {scan.warnings.map((message) => (
@@ -549,14 +879,14 @@ export function SSHReview({
         </p>
       ) : (
         !!scan.nativeFiles?.length && (
-          <details className="importOptions">
+          <details className="importOptions" open={reviewResolution || hasConditions || undefined}>
             <summary>
               <ChevronRight />
               {t("Resolve with system OpenSSH")}
             </summary>
             <p>
               {t(
-                "Only use this for trusted local files. OpenSSH may run Match exec commands, read files and access the network as you. This replaces all current login choices.",
+                "OpenSSH may run Match exec commands, read files and access the network as you. Resolve trusted files before choosing credentials. Changes to a destination, route or key settings reset its login choice.",
               )}
             </p>
             <div className="importList">
@@ -569,133 +899,220 @@ export function SSHReview({
                 type="checkbox"
                 disabled={busy}
                 checked={trusted}
-                onChange={(event) => setTrusted(event.target.checked)}
+                onChange={(event) => setTrustedToken(event.target.checked ? scan.token : undefined)}
               />
               {t("I trust all these files and allow OpenSSH to run their resolution commands for each host.")}
             </label>
             <button type="button" className="border" disabled={busy || !trusted} onClick={resolveNative}>
               {t("Trust and resolve")}
             </button>
+            {reviewResolution && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setTrustedToken(undefined)
+                  setStaticToken(scan.token)
+                }}
+              >
+                {t("Continue with the static scan")}
+              </button>
+            )}
           </details>
         )
       )}
-      <div className="inline sshFind">
-        <Search />
-        <input
-          type="search"
-          className="grow"
-          disabled={busy}
-          value={filter}
-          placeholder={t("Find an alias or address")}
-          aria-label={t("Find an alias or address")}
-          onChange={(e) => {
-            setFilter(e.target.value)
-            setReviewed(false)
-          }}
-        />
-        <button
-          type="button"
-          className="border"
-          disabled={busy || !selectable.length}
-          onClick={() => {
-            const updated = [...choices]
-            for (const { item, i } of shown) if (!item.error) updated[i] = { ...choices[i], selected: !all }
-            change(updated)
-          }}
-        >
-          {t(all ? "Clear shown" : "Select shown")}
-        </button>
-      </div>
-      <div className="sshCandidates">
-        {scan.hosts.map((item, i) => {
-          const choice = choices[i]
-          const update = (diff: Partial<Choice>) =>
-            change(choices.map((old, index) => (index === i ? { ...old, ...diff } : old)))
-          return (
-            <fieldset
-              key={item.alias}
-              className="sshCandidate"
-              disabled={busy || !!item.error}
-              hidden={!visible.has(i)}
+      {!reviewResolution && (
+        <>
+          <div className="inline sshFind">
+            <Search />
+            <input
+              type="search"
+              className="grow"
+              disabled={busy}
+              value={filter}
+              placeholder={t("Find an alias or address")}
+              aria-label={t("Find an alias or address")}
+              onChange={(e) => {
+                setFilter(e.target.value)
+                setReviewed(false)
+              }}
+            />
+            <button
+              type="button"
+              className="border"
+              disabled={busy || selectable.every(({ i }) => choices[i].selected)}
+              onClick={() => {
+                const updated = [...choices]
+                for (const { i } of selectable) updated[i] = { ...choices[i], selected: true }
+                change(updated)
+              }}
             >
-              <label className="sshAlias">
-                <input
-                  type="checkbox"
-                  checked={choice.selected}
-                  onChange={(e) => update({ selected: e.target.checked })}
-                />
-                <span>
-                  <strong>{item.alias}</strong> {item.existing && <small>· {t("Already saved")}</small>}
-                  <code>{destination(item)}</code>
-                  <small>
-                    {item.location.startsWith(":") ? `${t("Line")} ${item.location.slice(1)}` : item.location}
-                  </small>
-                </span>
-              </label>
-              {(item.error || item.warning) && (
-                <div className="sshWarning">
-                  <AlertTriangle />
-                  {t(item.error || item.warning || "")}
-                </div>
-              )}
-              {item.proxy && (
-                <>
-                  <code className="sshProxy">{item.proxy}</code>
-                  <small>
-                    {t(
-                      "This route runs a local command after separate approval. Verify jump host keys in OpenSSH first.",
-                    )}
-                  </small>
-                </>
-              )}
-              {choice.selected && (
-                <>
-                  {item.jumpCredentials && (
-                    <label className="importCheck">
-                      <input
-                        type="checkbox"
-                        checked={choice.approveJumpCredentials}
-                        onChange={(event) => update({ approveJumpCredentials: event.target.checked })}
-                      />
-                      {t("I reviewed the key paths and agent settings OpenSSH will use on this jump route.")}
-                    </label>
-                  )}
-                  {!!item.identityFiles.length && (
+              {t("Select new servers")}
+            </button>
+            <button
+              type="button"
+              className="border"
+              disabled={busy || !selected}
+              onClick={() => change(scan.hosts.map((item) => ({ ...initialChoice(item), selected: false })))}
+            >
+              {t("Clear all")}
+            </button>
+          </div>
+          <div className="sshCandidates">
+            {scan.hosts.map((item, i) => {
+              const choice = choices[i]
+              const update = (diff: Partial<Choice>) =>
+                change(
+                  choices.map((old, index) =>
+                    index === i
+                      ? diff.selected === false
+                        ? { ...initialChoice(item), selected: false }
+                        : { ...old, acknowledged: false, ...diff }
+                      : old,
+                  ),
+                )
+              const status = candidateStatus(item, choice)
+              return (
+                <fieldset
+                  key={item.alias}
+                  className="sshCandidate"
+                  disabled={busy || !!item.error}
+                  hidden={!visible.has(i)}
+                >
+                  <label className="sshAlias">
+                    <input
+                      type="checkbox"
+                      checked={choice.selected}
+                      onChange={(e) => update({ selected: e.target.checked })}
+                    />
+                    <span>
+                      <strong>{item.alias}</strong> <small>· {t(status)}</small>
+                      <code>{destination(item)}</code>
+                      <small>
+                        {item.location.startsWith(":")
+                          ? `${t("Line")} ${item.location.slice(1)}`
+                          : item.location}
+                      </small>
+                    </span>
+                  </label>
+                  {item.previousSource && (
                     <small>
-                      {t(item.selectableKeys?.length ? "IdentityFile" : "IdentityFile hints only")} ·{" "}
-                      {item.identityFiles.join(" · ")}
+                      {t(
+                        item.previousSource.changed === null
+                          ? "No file history for this older import. Compare the destination and route below."
+                          : item.previousSource.changed
+                            ? "Configuration files changed since import"
+                            : "Configuration files match the last import.",
+                      )}
                     </small>
                   )}
-                  <LoginPicker
-                    item={item}
-                    choice={choice}
-                    index={i}
-                    change={update}
-                    readPublic={readPublic}
-                    catalog={catalog}
-                    error={error}
-                  />
-                </>
-              )}
-            </fieldset>
-          )
-        })}
-        {!shown.length && <p>{t("No matching servers")}</p>}
-      </div>
-      {!!filter.trim() && (
-        <button type="button" className="border" disabled={busy} onClick={() => setFilter("")}>
-          {t("Show all servers to finish review")}
-        </button>
+                  {item.existing && changedDestination(item) && (
+                    <div className="sshExisting">
+                      <strong>{t("Destination or route differs")}</strong>
+                      <small>{t("Previously saved")}</small>
+                      <code>{destination(item.existing)}</code>
+                      <code>{item.existing.proxy || t("Direct connection")}</code>
+                      <small>{t("Current scan")}</small>
+                      <code>{destination(item)}</code>
+                      {!item.proxy && <code>{t("Direct connection")}</code>}
+                    </div>
+                  )}
+                  {[item.error, ...item.diagnostics].map(
+                    (message) =>
+                      message && (
+                        <div className="sshWarning" key={message}>
+                          <AlertTriangle />
+                          {t(message)}
+                        </div>
+                      ),
+                  )}
+                  {!!item.missingKeys.length && (
+                    <small className="error">
+                      {t("Missing or unavailable identity files")} ·{" "}
+                      {item.missingKeys.map((k) => item.identityFiles[k]).join(" · ")}
+                    </small>
+                  )}
+                  {item.proxy && (
+                    <>
+                      <code className="sshProxy">{item.proxy}</code>
+                      <small>
+                        {t(
+                          "This route runs a local command after separate approval. Verify jump host keys in OpenSSH first.",
+                        )}{" "}
+                        {t(
+                          item.proxy.startsWith("tamiox-ssh-jump ")
+                            ? "Windows OpenSSH uses these reviewed hops in a temporary configuration. It does not run a shell command."
+                            : "Custom commands use cmd.exe on Windows and /bin/sh on macOS and Linux. Check paths and quoting on this device.",
+                        )}
+                      </small>
+                    </>
+                  )}
+                  {choice.selected && (
+                    <>
+                      {item.jumpCredentials && (
+                        <label className="importCheck">
+                          <input
+                            type="checkbox"
+                            checked={choice.approveJumpCredentials}
+                            onChange={(event) => update({ approveJumpCredentials: event.target.checked })}
+                          />
+                          {t(
+                            "I reviewed the key paths and agent settings OpenSSH will use on this jump route.",
+                          )}
+                        </label>
+                      )}
+                      {!!item.identityFiles.length && (
+                        <small>
+                          {t(item.selectableKeys?.length ? "IdentityFile" : "IdentityFile hints only")} ·{" "}
+                          {item.identityFiles.join(" · ")}
+                        </small>
+                      )}
+                      <LoginPicker
+                        item={item}
+                        choice={choice}
+                        index={i}
+                        change={update}
+                        readPublic={readPublic}
+                        catalog={catalog}
+                        error={error}
+                      />
+                      {needsAcknowledgement(item, choice) && (
+                        <label className="importCheck">
+                          <input
+                            type="checkbox"
+                            checked={choice.acknowledged}
+                            onChange={(event) => update({ acknowledged: event.target.checked })}
+                          />
+                          {t(
+                            choice.credential === "pending"
+                              ? "Save this server as a draft after reviewing its warnings"
+                              : "I reviewed the warnings and login for this server.",
+                          )}
+                        </label>
+                      )}
+                    </>
+                  )}
+                </fieldset>
+              )
+            })}
+            {!shown.length && <p>{t("No matching servers")}</p>}
+          </div>
+          {!!filter.trim() && (
+            <button type="button" className="border" disabled={busy} onClick={() => setFilter("")}>
+              {t("Show all servers to finish review")}
+            </button>
+          )}
+          <label className="importCheck">
+            <input
+              type="checkbox"
+              checked={reviewed}
+              disabled={busy || !!filter.trim() || !selected}
+              onChange={(e) => setReviewed(e.target.checked)}
+            />
+            {t("I reviewed the selected servers, credentials and warnings.")}
+          </label>
+        </>
       )}
-      <label className="importCheck">
-        <input
-          type="checkbox"
-          checked={reviewed}
-          disabled={busy || !!filter.trim() || !selected}
-          onChange={(e) => setReviewed(e.target.checked)}
-        />
-        {t("I reviewed the selected servers, credentials and warnings.")}
-      </label>
     </>
   )
 }

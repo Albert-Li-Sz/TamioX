@@ -7,7 +7,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use ssh2::{ErrorCode, FileStat, Sftp};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -43,7 +44,7 @@ pub struct Location {
 
 // A local file's identity must survive a rename, including when it takes
 // the place of another file. SFTP v3 only supplies owner and group IDs.
-#[derive(PartialEq, Clone)]
+#[derive(Hash, PartialEq, Clone)]
 enum EntryId {
     #[cfg(unix)]
     Unix(u128),
@@ -51,23 +52,117 @@ enum EntryId {
     Windows(u64, [u8; 16]),
     #[cfg(windows)]
     LegacyWindows(u32, u64),
-    #[cfg(windows)]
-    DisplayOnly,
+    Unavailable,
     RemoteOwner(u32),
 }
 
-#[derive(Serialize, PartialEq, Clone)]
+#[derive(PartialEq, Clone)]
 struct Entry {
     name: String,
     dir: bool,
     link: bool,
     size: u64,
-    modified: u64,
+    modified: Option<i64>,
     permissions: String,
+    // Windows synthesizes the displayed permissions from a read-only flag.
+    // Never use that approximation as an upload mode.
+    unix_mode: Option<u32>,
     hidden: bool,
+    unavailable: Option<&'static str>,
     // Subsecond timestamps and file identity catch replacements during a copy.
-    #[serde(skip)]
     stamp: (EntryId, u64),
+}
+
+impl Serialize for Entry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut row =
+            serializer.serialize_struct("Entry", 8 + usize::from(self.unavailable.is_some()))?;
+        row.serialize_field("name", &self.name)?;
+        row.serialize_field("dir", &self.dir)?;
+        row.serialize_field("link", &self.link)?;
+        row.serialize_field("size", &self.size)?;
+        row.serialize_field("modified", &self.modified)?;
+        row.serialize_field("permissions", &self.permissions)?;
+        row.serialize_field("hidden", &self.hidden)?;
+        row.serialize_field("version", &self.version())?;
+        if let Some(reason) = self.unavailable {
+            row.serialize_field("unavailable", reason)?;
+        }
+        row.end()
+    }
+}
+
+impl Entry {
+    // Compare the listing with a fresh lookup when the worker starts. This
+    // revision never grants access. SFTP v3 has no inode or subsecond times.
+    fn version(&self) -> String {
+        let mut state = DefaultHasher::new();
+        // On a case-insensitive volume the spelling supplied to lookup may
+        // differ from the directory entry even though the file ID matches.
+        if matches!(self.stamp.0, EntryId::RemoteOwner(_)) {
+            self.name.hash(&mut state);
+        }
+        (
+            &self.stamp,
+            self.dir,
+            self.link,
+            self.size,
+            self.modified,
+            &self.permissions,
+        )
+            .hash(&mut state);
+        format!("{:016x}", state.finish())
+    }
+
+    // An incomplete listing can look like a successful empty directory. Keep
+    // unsupported rows visible, but never use them in recursive operations.
+    fn unavailable(name: &str, reason: &'static str, strict: bool) -> Result<Self> {
+        ensure!(!strict, "{reason}\n{name}");
+        Ok(Self {
+            name: name.to_owned(),
+            hidden: name.starts_with('.'),
+            dir: false,
+            link: false,
+            size: 0,
+            modified: None,
+            permissions: String::new(),
+            unix_mode: None,
+            unavailable: Some(reason),
+            stamp: (EntryId::Unavailable, 0),
+        })
+    }
+
+    fn undecodable(bytes: &[u8], strict: bool) -> Result<Self> {
+        // '/' cannot appear in a real leaf. A lossy replacement string could
+        // otherwise alias another, fully addressable file in this directory.
+        let name = format!("[bytes/{}]", bytes.escape_ascii());
+        let mut entry = Self::unavailable(&name, "Unsupported filename encoding", strict)?;
+        entry.hidden = bytes.starts_with(b".");
+        Ok(entry)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Confirmation {
+    source: String,
+    target: Option<String>,
+}
+
+impl Confirmation {
+    fn check(&self, source: &Entry, target: Option<&Entry>, collision: Collision) -> Result<()> {
+        ensure!(
+            self.source == source.version(),
+            "Source changed, refresh and try again"
+        );
+        if matches!(collision, Collision::Merge | Collision::Replace) {
+            ensure!(
+                target.is_some_and(|item| self.target.as_ref() == Some(&item.version())),
+                "Destination changed, refresh and try again"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -75,6 +170,8 @@ pub struct Listing {
     path: String,
     parent: Option<String>,
     entries: Vec<Entry>,
+    #[serde(rename = "caseSensitive", skip_serializing_if = "Option::is_none")]
+    case_sensitive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
 }
@@ -96,11 +193,28 @@ fn name_of(path: &Path) -> Result<&str> {
         .context("Unsupported filename")
 }
 
-fn safe_name(name: &str) -> Result<()> {
+fn safe_remote_name(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0']),
+        !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\0']),
         "Invalid filename"
     );
+    // ssh2 on Windows maps backslashes to '/' and Path::join can discard
+    // the parent for drive-prefixed names. Keep those rows read-only.
+    #[cfg(windows)]
+    ensure!(
+        !name.contains('\\')
+            && !Path::new(name).has_root()
+            && matches!(
+                Path::new(name).components().next(),
+                Some(std::path::Component::Normal(_))
+            ),
+        "Unsupported remote filename"
+    );
+    Ok(())
+}
+
+fn safe_name(name: &str) -> Result<()> {
+    safe_remote_name(name)?;
     #[cfg(windows)]
     {
         let stem = name
@@ -170,8 +284,10 @@ fn remote_entry(name: &str, m: &FileStat) -> Option<Entry> {
         dir,
         link,
         size: m.size.unwrap_or(0),
-        modified: m.mtime.unwrap_or(0),
+        modified: m.mtime.and_then(|time| time.try_into().ok()),
         permissions: permissions(m.perm.unwrap_or_default(), dir, link),
+        unix_mode: m.perm.map(|mode| mode & 0o777),
+        unavailable: None,
         hidden: name.starts_with('.'),
         stamp: (
             EntryId::RemoteOwner(m.uid.unwrap_or_default()),
@@ -184,7 +300,26 @@ fn parent(path: &Path) -> Result<&Path> {
     path.parent().context("Missing parent folder")
 }
 
+pub(crate) fn read_local_document(path: &Path) -> Result<std::fs::File> {
+    let pane = Pane::local(parent(path)?)?;
+    pane.check_folder(parent(path)?.to_str().context("Unsupported folder name")?)?;
+    let name = name_of(path)?;
+    safe_name(name)?;
+    let path = pane.path.join(name);
+    let entry = pane.entry(&path)?;
+    ensure!(!entry.dir && !entry.link, "Special file");
+    local::reader(&path, &entry)
+}
+
 impl Pane {
+    fn safe_name(&self, name: &str) -> Result<()> {
+        if self.remote.is_some() {
+            safe_remote_name(name)
+        } else {
+            safe_name(name)
+        }
+    }
+
     fn local(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "Enter an absolute path");
         let path = path.canonicalize()?;
@@ -202,9 +337,14 @@ impl Pane {
             "~" | "" => ".",
             other => other.strip_prefix("~/").unwrap_or(other),
         };
+        #[cfg(windows)]
+        ensure!(!path.contains('\\'), "Unsupported remote filename");
         let path = sftp.realpath(Path::new(if path.is_empty() { "." } else { path }))?;
         ensure!(
-            path.has_root() && path.to_str().is_some_and(|s| !s.contains(['\\', '\0'])),
+            path.has_root()
+                && path.to_str().is_some_and(|s| {
+                    !s.contains('\0') && (!cfg!(windows) || !s.contains('\\'))
+                }),
             "Invalid remote folder"
         );
         Ok(Self {
@@ -215,7 +355,7 @@ impl Pane {
 
     fn display(&self, path: &Path) -> String {
         let text = path.to_string_lossy().to_string();
-        if self.remote.is_some() {
+        if cfg!(windows) && self.remote.is_some() {
             text.replace('\\', "/")
         } else {
             #[cfg(windows)]
@@ -277,34 +417,50 @@ impl Pane {
                 Err(e) => return Err(e.into()),
             };
             let Some(name) = raw.to_str() else {
-                ensure!(!strict, "Unsupported filename");
+                entries.push(Entry::undecodable(
+                    raw.as_os_str().as_encoded_bytes(),
+                    strict,
+                )?);
                 continue;
             };
             if matches!(name, "." | "..") {
                 continue;
             }
-            if safe_name(name).is_err() {
-                ensure!(!strict, "Invalid filename");
+            if safe_remote_name(name).is_err() {
+                entries.push(Entry::unavailable(
+                    name,
+                    "Unsupported remote filename",
+                    strict,
+                )?);
                 continue;
             }
             if let Some(entry) = remote_entry(name, &stat) {
                 entries.push(entry);
             } else {
-                ensure!(!strict, "Special file");
+                let reason = if stat.perm.is_some() {
+                    "Special file"
+                } else {
+                    "File attributes unavailable"
+                };
+                entries.push(Entry::unavailable(name, reason, strict)?);
             }
         }
         Ok(entries)
     }
 
     fn mkdir(&self, path: &Path) -> Result<()> {
+        self.mkdir_with_mode(path, 0o700)
+    }
+
+    fn mkdir_with_mode(&self, path: &Path, mode: u32) -> Result<()> {
         if let Some(s) = &self.remote {
             ensure!(
                 s.realpath(parent(path)?)? == parent(path)?,
                 "Folder changed"
             );
-            s.mkdir(path, 0o700)?;
+            s.mkdir(path, mode as i32)?;
         } else {
-            local::mkdir(path)?;
+            local::mkdir(path, mode)?;
         }
         Ok(())
     }
@@ -323,27 +479,15 @@ impl Pane {
         Ok(())
     }
 
-    // Only for remote deletions and our own temporary workspace. A link is
-    // always removed as a leaf, even when its target is a directory.
+    // Remove temporary payloads and backups without following symlinks.
     fn remove_tree(&self, path: &Path, depth: usize) -> Result<()> {
-        self.remove_checked(path, depth, &|| Ok(()))
-    }
-
-    fn remove_checked(
-        &self,
-        path: &Path,
-        depth: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        check()?;
         ensure!(depth < 68, "Too many nested folders");
         let entry = self.entry(path)?;
         if entry.dir {
             for child in self.contents(path, true)? {
-                self.remove_checked(&path.join(child.name), depth + 1, check)?;
+                self.remove_tree(&path.join(child.name), depth + 1)?;
             }
         }
-        check()?;
         self.remove_leaf(path, entry.dir)
     }
 
@@ -362,6 +506,28 @@ impl Pane {
         Ok(())
     }
 
+    // Enumerate every selected tree before the first irreversible SFTP
+    // removal. An unsupported leaf in a later folder must not cost the
+    // user an earlier file. Parent folders follow their children in the plan.
+    fn plan_removal(
+        &self,
+        path: PathBuf,
+        entry: Entry,
+        depth: usize,
+        plan: &mut Vec<(PathBuf, Entry)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        ensure!(depth < 68, "Too many nested folders");
+        if entry.dir {
+            for child in self.contents(&path, true)? {
+                self.plan_removal(path.join(&child.name), child, depth + 1, plan, check)?;
+            }
+        }
+        plan.push((path, entry));
+        Ok(())
+    }
+
     fn delete(
         &self,
         names: &[String],
@@ -370,22 +536,39 @@ impl Pane {
     ) -> Result<()> {
         ensure!(!names.is_empty(), "Missing filename");
         let mut paths = Vec::new();
+        let mut plan = Vec::new();
         let mut seen = HashSet::new();
         for name in names {
             check()?;
-            safe_name(name)?;
+            self.safe_name(name)?;
             if seen.insert(name) {
                 let path = self.path.join(name);
-                self.entry(&path)?;
-                paths.push(path);
+                let entry = self.entry(&path)?;
+                if self.remote.is_some() {
+                    self.plan_removal(path, entry, 0, &mut plan, check)?;
+                } else {
+                    paths.push(path);
+                }
             }
         }
         check()?;
         if self.remote.is_none() {
             trash(&paths)?;
         } else {
-            for path in paths {
-                self.remove_checked(&path, 0, check)?;
+            for (path, expected) in plan {
+                check()?;
+                let actual = self.entry(&path)?;
+                // Removing children updates their parent's time and size.
+                if expected.dir {
+                    ensure!(
+                        actual.dir && actual.stamp == expected.stamp,
+                        "Folder changed"
+                    );
+                } else {
+                    ensure!(actual == expected, "Source changed");
+                }
+                check()?;
+                self.remove_leaf(&path, expected.dir)?;
             }
         }
         Ok(())
@@ -396,6 +579,11 @@ impl Pane {
             path: self.display(&self.path),
             parent: self.path.parent().map(|p| self.display(p)),
             entries: self.contents(&self.path, false)?,
+            case_sensitive: if self.remote.is_none() {
+                local::case_sensitive(&self.path)
+            } else {
+                None
+            },
             binding: None,
         })
     }
@@ -423,6 +611,9 @@ fn send_to_trash(paths: &[PathBuf]) -> Result<()> {
 }
 
 struct Idle {
+    // Browsing connections are never lent to a transfer. Only workers
+    // from the same selection may reuse each other's idle transports.
+    batch: Option<String>,
     host: String,
     identity: [u8; 32],
     account: String,
@@ -442,6 +633,12 @@ struct Pool {
 pub struct Browsers(Arc<Mutex<Pool>>);
 
 const IDLE: Duration = Duration::from_secs(60);
+
+fn retry_read(e: &anyhow::Error) -> bool {
+    crate::ssh::retryable(e)
+        || e.downcast_ref::<ssh2::Error>()
+            .is_some_and(|err| matches!(err.code(), ErrorCode::SFTP(6 | 7)))
+}
 
 impl Browsers {
     pub fn clear(&self) {
@@ -468,15 +665,34 @@ impl Browsers {
 
     fn put(&self, generation: u64, mut item: Idle) {
         let mut pool = self.0.lock().unwrap();
-        if pool.generation != generation || pool.idle.len() >= 8 {
+        if pool.generation != generation {
             return;
         }
+        // Completed batches should not monopolize the pool for their whole
+        // idle timeout. Prefer to keep browsing connections available.
+        let retired = if pool.idle.len() >= 8 {
+            let Some((index, _)) = pool
+                .idle
+                .iter()
+                .enumerate()
+                .filter(|(_, idle)| idle.batch.is_some())
+                .min_by_key(|(_, idle)| idle.since)
+            else {
+                return;
+            };
+            Some(pool.idle.swap_remove(index))
+        } else {
+            None
+        };
         item.since = Instant::now();
         pool.idle.push(item);
-        if pool.cleaning {
+        let cleaning = pool.cleaning;
+        pool.cleaning = true;
+        drop(pool);
+        drop(retired);
+        if cleaning {
             return;
         }
-        pool.cleaning = true;
         let browsers = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(IDLE);
@@ -495,6 +711,66 @@ impl Browsers {
         });
     }
 
+    fn take(&self, remote: &Remote, batch: Option<&str>) -> Result<(u64, Option<Idle>)> {
+        ensure!(remote.login.pin.is_some(), "Verify the host key first");
+        let identity = remote.login.session_identity();
+        let mut pool = self.0.lock().unwrap();
+        let index = pool.idle.iter().position(|item| {
+            item.batch.as_deref() == batch
+                && item.host == remote.login.host.id
+                && item.identity == identity
+                && remote
+                    .account
+                    .as_ref()
+                    .is_none_or(|user| user == &item.account)
+                && item.since.elapsed() < IDLE
+        });
+        Ok((pool.generation, index.map(|i| pool.idle.swap_remove(i))))
+    }
+
+    fn transfer_connection(
+        &self,
+        remote: Remote,
+        path: &str,
+        batch: Option<&str>,
+        reuse: &mut Vec<(u64, Idle)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Pane> {
+        let Some(batch) = batch else {
+            let (sftp, _) = remote.connect()?;
+            check()?;
+            return Pane::remote(sftp, path, "");
+        };
+        let (generation, cached) = self.take(&remote, Some(batch))?;
+        if let Some(item) = cached {
+            match Pane::remote(item.sftp.clone(), path, "") {
+                Ok(pane) => {
+                    reuse.push((generation, item));
+                    return Ok(pane);
+                }
+                // Only a read-only path resolution may reconnect. Never
+                // replay a write on another connection after an error.
+                Err(error) if retry_read(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (sftp, account) = remote.connect()?;
+        check()?;
+        let pane = Pane::remote(sftp.clone(), path, "")?;
+        reuse.push((
+            generation,
+            Idle {
+                batch: Some(batch.to_owned()),
+                identity: remote.login.session_identity(),
+                host: remote.login.host.id,
+                account,
+                sftp,
+                since: Instant::now(),
+            },
+        ));
+        Ok(pane)
+    }
+
     fn browse(
         &self,
         remote: Remote,
@@ -503,21 +779,7 @@ impl Browsers {
     ) -> Result<Listing> {
         // Check the current vault every time, including the saved pin. A new
         // password, proxy, or host key must invalidate an old connection.
-        ensure!(remote.login.pin.is_some(), "Verify the host key first");
-        let identity = remote.login.session_identity();
-        let (generation, cached) = {
-            let mut pool = self.0.lock().unwrap();
-            let index = pool.idle.iter().position(|item| {
-                item.host == remote.login.host.id
-                    && item.identity == identity
-                    && remote
-                        .account
-                        .as_ref()
-                        .is_none_or(|user| user == &item.account)
-                    && item.since.elapsed() < IDLE
-            });
-            (pool.generation, index.map(|i| pool.idle.swap_remove(i)))
-        };
+        let (generation, cached) = self.take(&remote, None)?;
         if let Some(item) = cached {
             match run(item.sftp.clone(), &item.account) {
                 Ok(listing) => {
@@ -526,12 +788,7 @@ impl Browsers {
                 }
                 // A stale connection can be retried only if it could not
                 // already have changed a file on the server.
-                Err(e)
-                    if read_only
-                        && (crate::ssh::retryable(&e)
-                            || e.downcast_ref::<ssh2::Error>().is_some_and(|err| {
-                                matches!(err.code(), ErrorCode::SFTP(6 | 7))
-                            })) => {}
+                Err(e) if read_only && retry_read(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -540,8 +797,9 @@ impl Browsers {
         self.put(
             generation,
             Idle {
+                batch: None,
+                identity: remote.login.session_identity(),
                 host: remote.login.host.id,
-                identity,
                 account,
                 sftp,
                 since: Instant::now(),
@@ -579,13 +837,13 @@ pub async fn browse(
                     )?;
                 } else {
                     let name = name.as_deref().context("Missing filename")?;
-                    safe_name(name)?;
+                    pane.safe_name(name)?;
                     let path = pane.path.join(name);
                     match action {
                         "mkdir" => pane.mkdir(&path)?,
                         "rename" => {
                             let new_name = new_name.as_deref().context("Enter a new name")?;
-                            safe_name(new_name)?;
+                            pane.safe_name(new_name)?;
                             if name != new_name {
                                 pane.rename(&path, &pane.path.join(new_name))?;
                             }
@@ -643,7 +901,6 @@ fn sources(paths: Vec<String>) -> Result<Vec<Source>> {
         let file = pane.path.join(name);
         if seen.insert(file.clone()) {
             let entry = pane.entry(&file)?;
-            ensure!(!entry.link, "Symbolic links cannot be transferred");
             let from = Location {
                 host: None,
                 path: pane.display(&pane.path),
@@ -652,11 +909,55 @@ fn sources(paths: Vec<String>) -> Result<Vec<Source>> {
             items.push(Source { from, entry });
         }
     }
+    // A mixed selection can be reviewed with the links flagged for skipping.
+    // A dropped link alone must never be dereferenced or queued.
+    ensure!(
+        items.is_empty() || items.iter().any(|item| !item.entry.link),
+        "Symbolic links cannot be transferred"
+    );
     Ok(items)
 }
 
+#[cfg(target_os = "macos")]
+fn choose_files(title: &str) -> Reply<Vec<String>> {
+    use std::ffi::{CStr, CString};
+    unsafe extern "C" {
+        fn tx_choose_files(title: *const libc::c_char) -> *mut libc::c_char;
+    }
+    let title = CString::new(title).map_err(|_| "Invalid filename")?;
+    // SAFETY: the main-thread picker reads title during this call and returns
+    // either null or a NUL-terminated JSON buffer allocated with strndup.
+    unsafe {
+        let response = tx_choose_files(title.as_ptr());
+        if response.is_null() {
+            return Err("Unsupported filename".into());
+        }
+        let paths = serde_json::from_slice(CStr::from_ptr(response).to_bytes());
+        libc::free(response.cast());
+        paths.map_err(|_| "Unsupported filename".into())
+    }
+}
+
 #[tauri::command]
-pub async fn file_sources(paths: Vec<String>) -> Reply<Vec<Source>> {
+pub async fn file_sources(
+    app: AppHandle,
+    paths: Vec<String>,
+    choose: Option<bool>,
+    title: Option<String>,
+) -> Reply<Vec<Source>> {
+    #[cfg(target_os = "macos")]
+    let paths = if choose.unwrap_or(false) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = send.send(choose_files(title.as_deref().unwrap_or_default()));
+        })
+        .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())??
+    } else {
+        paths
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, choose, title);
     blocking(move || sources(paths)).await
 }
 
@@ -667,30 +968,34 @@ fn transfer_panes(
     browsers: &Browsers,
     from: &Location,
     to: &Location,
+    batch: Option<&str>,
+    reuse: &mut Vec<(u64, Idle)>,
 ) -> Result<(Pane, Pane)> {
     let vault = (from.host.is_some() || to.host.is_some())
         .then(|| snapshot(app))
         .transpose()?;
     let (from_login, to_login) = browsers.transfer_logins(vault.as_ref(), from, to)?;
     drop(vault);
-    let open =
-        |loc: &Location, remote: Option<Remote>, shared: Option<Arc<Sftp>>| -> Result<Pane> {
-            browsers.check(from)?;
-            browsers.check(to)?;
-            let pane = if let Some(remote) = remote {
-                let sftp = match shared {
-                    Some(sftp) => sftp,
-                    None => remote.connect()?.0,
-                };
-                browsers.check(from)?;
-                browsers.check(to)?;
-                Pane::remote(sftp, &loc.path, "")?
-            } else {
-                Pane::local(Path::new(&loc.path))?
-            };
-            pane.check_folder(&loc.path)?;
-            Ok(pane)
+    let check = || {
+        browsers.check(from)?;
+        browsers.check(to)
+    };
+    let mut open = |loc: &Location,
+                    remote: Option<Remote>,
+                    shared: Option<Arc<Sftp>>|
+     -> Result<Pane> {
+        check()?;
+        let pane = if let Some(remote) = remote {
+            match shared {
+                Some(sftp) => Pane::remote(sftp, &loc.path, "")?,
+                None => browsers.transfer_connection(remote, &loc.path, batch, reuse, &check)?,
+            }
+        } else {
+            Pane::local(Path::new(&loc.path))?
         };
+        pane.check_folder(&loc.path)?;
+        Ok(pane)
+    };
     let source = open(from, from_login, None)?;
     let shared = if from.host == to.host {
         source.remote.clone()
@@ -716,33 +1021,50 @@ pub fn transfer(
     name: String,
     collision: Option<Collision>,
     move_item: Option<bool>,
+    confirmation: Confirmation,
+    skip_links: Option<bool>,
+    batch: Option<String>,
     events: Channel<Event>,
 ) -> Reply<()> {
     app.state::<Jobs>()
         .inner()
         .clone()
         .start(id, events, move |rx, events| {
-            safe_name(&name)?;
             ensure!(!session::stopped(rx), "Cancelled");
             let browsers = app.state::<Browsers>();
-            let (source, target) = transfer_panes(&app, &browsers, &from, &to)?;
+            let mut reuse = Vec::new();
+            let batch = batch
+                .as_deref()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+            let (source, target) = transfer_panes(&app, &browsers, &from, &to, batch, &mut reuse)?;
             let mut sent = 0_u64;
             let mut last = Instant::now();
             let mut current = String::new();
             let mut total = 0_u64;
-            let placement = transfer::run(
+            let placement = transfer::run_checked(
                 &source,
                 &target,
                 &name,
                 collision.unwrap_or_default(),
                 move_item.unwrap_or(false),
+                skip_links.unwrap_or(false),
+                &confirmation,
                 &send_to_trash,
                 &mut |update| {
-                    ensure!(!session::stopped(rx), "Cancelled");
-                    browsers.check(&from)?;
-                    browsers.check(&to)?;
+                    if !matches!(update, Pulse::Warning(_)) {
+                        ensure!(!session::stopped(rx), "Cancelled");
+                        browsers.check(&from)?;
+                        browsers.check(&to)?;
+                    }
                     match update {
                         Pulse::Check => return Ok(()),
+                        Pulse::Warning(message) => {
+                            // Publication succeeded even if the renderer is closing.
+                            let _ = events.send(Event::Status(
+                                serde_json::json!({ "warning": message }).to_string(),
+                            ));
+                            return Ok(());
+                        }
                         Pulse::Total(n) => {
                             total = n;
                             events.send(Event::Status(
@@ -765,6 +1087,10 @@ pub fn transfer(
                     Ok(())
                 },
             )?;
+            // Drop cached connections instead of returning them on failure.
+            for (generation, item) in reuse {
+                browsers.put(generation, item);
+            }
             let status = match placement {
                 None => serde_json::json!({ "skipped": true }),
                 Some(name) => serde_json::json!({ "targetName": name, "total": total.max(sent) }),

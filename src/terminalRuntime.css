@@ -1,3 +1,18 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/JetBrainsMono.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/JetBrainsMono-Italic.ttf") format("truetype");
+  font-style: italic;
+  font-weight: 100 800;
+  font-display: swap;
+}
+
 /* The terminal surface owns the background, including the space outside the grid. */
 .xterm.tamio-terminal {
   width: 100%;
@@ -18,11 +33,28 @@
 .xterm.tamio-terminal .xterm-rows > div > span {
   position: relative;
   line-height: var(--terminal-line-height);
-  -webkit-text-stroke-width: var(--terminal-stroke);
 }
+.xterm.tamio-terminal .terminal-cell,
+.xterm.tamio-terminal .terminal-baseline,
 .xterm.tamio-terminal .terminal-box {
   font: inherit;
-  -webkit-text-stroke: var(--terminal-box-stroke);
+  font-feature-settings: inherit;
+  font-variation-settings: inherit;
+}
+.xterm.tamio-terminal .terminal-cell {
+  display: inline-block;
+  height: 100%;
+  vertical-align: top;
+}
+.xterm.tamio-terminal .terminal-baseline {
+  position: relative;
+  top: var(--terminal-baseline);
+}
+.xterm.tamio-terminal .terminal-box {
+  -webkit-text-stroke: var(--terminal-box-stroke) currentColor;
+}
+.xterm.tamio-terminal.terminal-thin-box .terminal-box {
+  -webkit-text-stroke-color: var(--terminal-cell-bg);
 }
 
 /* Use identical faces for measuring and drawing. xterm caches each of the four
@@ -30,6 +62,7 @@
 .xterm.tamio-terminal .xterm-rows span:not(.xterm-bold, .xterm-italic),
 .xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(1) {
   font-family: var(--terminal-regular-family);
+  -webkit-text-stroke-width: var(--terminal-regular-stroke);
   font-weight: var(--terminal-regular-weight) !important;
   font-style: var(--terminal-regular-style) !important;
   font-synthesis: var(--terminal-regular-synthesis);
@@ -38,6 +71,7 @@
 .xterm.tamio-terminal .xterm-rows span.xterm-bold:not(.xterm-italic),
 .xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(2) {
   font-family: var(--terminal-bold-family);
+  -webkit-text-stroke-width: var(--terminal-bold-stroke);
   font-weight: var(--terminal-bold-weight) !important;
   font-style: var(--terminal-bold-style) !important;
   font-synthesis: var(--terminal-bold-synthesis);
@@ -46,6 +80,7 @@
 .xterm.tamio-terminal .xterm-rows span.xterm-italic:not(.xterm-bold),
 .xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(3) {
   font-family: var(--terminal-italic-family);
+  -webkit-text-stroke-width: var(--terminal-italic-stroke);
   font-weight: var(--terminal-italic-weight) !important;
   font-style: var(--terminal-italic-style) !important;
   font-synthesis: var(--terminal-italic-synthesis);
@@ -54,6 +89,7 @@
 .xterm.tamio-terminal .xterm-rows span.xterm-bold.xterm-italic,
 .xterm.tamio-terminal .xterm-width-cache-measure-container span:nth-child(4) {
   font-family: var(--terminal-bold-italic-family);
+  -webkit-text-stroke-width: var(--terminal-bold-italic-stroke);
   font-weight: var(--terminal-bold-italic-weight) !important;
   font-style: var(--terminal-bold-italic-style) !important;
   font-synthesis: var(--terminal-bold-italic-synthesis);
@@ -61,7 +97,7 @@
 }
 .tamio-terminal.terminal-bold-color
   .xterm-rows
-  .xterm-bold:not([class*="xterm-fg-"], [style*="color:"], .xterm-cursor) {
+  .xterm-bold:not([class*="xterm-fg-"], .xterm-decoration-top, .xterm-cursor) {
   color: var(--terminal-bold-color);
 }
 
@@ -76,7 +112,7 @@
   background-repeat: no-repeat;
   background-position:
     0 var(--terminal-overline-position),
-    0 calc(50% + var(--terminal-strikethrough-position));
+    0 var(--terminal-strikethrough-position);
   background-size:
     100% var(--terminal-overline-thickness),
     100% var(--terminal-strikethrough-thickness);
@@ -131,7 +167,7 @@
   width: var(--terminal-cursor-width);
 }
 .xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor-underline::after {
-  height: var(--terminal-cursor-width);
+  height: 1px;
 }
 .xterm.tamio-terminal.terminal-custom-cursor .xterm-cursor-outline::after,
 .xterm.tamio-terminal.terminal-hollow .xterm-cursor-block::after {

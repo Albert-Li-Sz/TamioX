@@ -232,7 +232,11 @@ impl Folder {
     }
 
     pub(super) fn read(&self) -> Result<Remote> {
-        if self.marker()?.is_none() {
+        let marker = self.marker()?;
+        if !self.icloud {
+            self.check_conflicts()?;
+        }
+        if marker.is_none() {
             return Ok(Remote::absent());
         }
         let mut data = Vec::new();
@@ -245,6 +249,25 @@ impl Folder {
             revision: digest(&data),
             data,
         })
+    }
+
+    fn check_conflicts(&self) -> Result<()> {
+        // Providers use several names for divergent copies. Never read or
+        // merge another file without the user's consent, even if it looks
+        // like our format. Pause writes until the copies have been reviewed.
+        for entry in fs::read_dir(&self.path).context(Issue::Unavailable)? {
+            let name = entry.context(Issue::Unavailable)?.file_name();
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            let Some(extra) = name.strip_prefix("tamiox") else {
+                continue;
+            };
+            let possible_copy = extra != ".sync"
+                && (extra.ends_with(".sync") && extra.starts_with([' ', '(', '-', '_', '.'])
+                    || extra.starts_with(".sync (")
+                    || extra.starts_with(".sync.sync-conflict"));
+            ensure!(!possible_copy, Issue::Conflict);
+        }
+        Ok(())
     }
 
     pub(super) fn stage(&self, bytes: &[u8]) -> Result<TempPath> {

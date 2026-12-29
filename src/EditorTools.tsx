@@ -10,19 +10,18 @@ import {
   multiline,
   CopyButton,
   GroupField,
-  readText,
   useEditorAction,
 } from "./EditorControls"
 import { useProxyPermission } from "./EditorCredentials"
 import { EditorFrame } from "./EditorFrame"
 import { forwardCommand, validEndpoint, validPort } from "./editorCommands"
+import { forwardLabel, forwardPort, forwardSaveKind } from "./forwardModel"
 import { SnippetIcon, snippetSymbolName, snippetSymbols } from "./SnippetIcon"
 
 export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & { snippet?: Snippet }) {
   const action = useEditorAction()
   const [name, setName] = useState(snippet?.name ?? "")
   const [symbol, setSymbol] = useState(snippet?.symbol || "terminal")
-  const [code, setCode] = useState(snippet?.code ?? "#!/bin/bash\n")
   const choices =
     snippet?.symbol && !snippetSymbols.includes(snippet.symbol)
       ? [snippet.symbol, ...snippetSymbols.slice(0, -1)]
@@ -41,14 +40,14 @@ export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & {
       done(await edit("delete", snippet.id))
   }
   async function submit(data: FormData) {
-    if (!name.trim() || !code.trim()) return
+    if (!name.trim()) return
     const record: Snippet = {
       id: snippet?.id ?? crypto.randomUUID(),
       name: name.trim(),
       code: multiline(data, "code", snippet?.code),
       symbol,
       comment: multiline(data, "comment", snippet?.comment),
-      group: readText(data, "group"),
+      group: String(data.get("group") ?? ""),
     }
     done(await edit("snippet", record))
   }
@@ -70,7 +69,7 @@ export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & {
               {t("Delete…")}
             </button>
           )}
-          <button type="submit" className="primary" disabled={action.busy || !name.trim() || !code.trim()}>
+          <button type="submit" className="primary" disabled={action.busy || !name.trim()}>
             {t(snippet ? "Save" : "Create")}
           </button>
         </>
@@ -98,7 +97,7 @@ export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & {
               type="button"
               className={s === symbol ? "primary" : ""}
               aria-pressed={s === symbol}
-              title={t(snippetSymbolName(s))}
+              title={s}
               aria-label={t(snippetSymbolName(s))}
               onClick={() => setSymbol(s)}
             >
@@ -113,11 +112,9 @@ export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & {
           rows={8}
           className="editorCommand"
           name="code"
-          required
           spellCheck={false}
           autoCapitalize="none"
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
+          defaultValue={snippet?.code ?? "#!/bin/bash\n"}
         />
       </label>
       {attached.length > 0 && (
@@ -125,7 +122,14 @@ export function SnippetEditor({ snippet, catalog, close, done }: EditorProps & {
           {t("Runs when a terminal opens on")} · {attached.map((h) => displayName(h)).join(", ")}
         </small>
       )}
-      <CommentField value={snippet?.comment} />
+      {/[\r\n]/.test(snippet?.comment ?? "") ? (
+        <CommentField value={snippet?.comment} />
+      ) : (
+        <label>
+          {t("Comment")}
+          <input name="comment" defaultValue={snippet?.comment} placeholder={t("Optional")} />
+        </label>
+      )}
     </EditorFrame>
   )
 }
@@ -143,80 +147,99 @@ export function ForwardEditor({
   const [reveal, setReveal] = useState(false)
   const [id] = useState(() => rule?.id ?? crypto.randomUUID())
   const [remote, setRemote] = useState(rule?.remote ?? false)
-  const [listen, setListen] = useState(String(rule?.listen ?? ""))
+  const [listen, setListen] = useState(String(rule?.listen || ""))
+  const [label, setLabel] = useState(() => (rule ? forwardLabel(rule) : ""))
   const [hostId, setHostId] = useState(rule?.host ?? "")
   const [destination, setDestination] = useState(rule?.destination ?? "127.0.0.1")
-  const [port, setPort] = useState(String(rule?.port ?? ""))
+  const [port, setPort] = useState(String(rule?.port || ""))
   const host = catalog.hosts.find((h) => h.id === hostId)
   const approved = useProxyPermission(host)
   const record: Forward = {
     id,
-    name: rule?.name ?? "",
+    name: label.trim(),
     host: hostId,
     remote,
-    listen: Number(listen),
+    listen: forwardPort(listen, true),
     destination: destination.trim().replace(/^\[([^\]]+)\]$/, "$1"),
-    port: Number(port),
+    port: forwardPort(port || "0"),
   }
   const endpointValid = validEndpoint(record.destination)
-  const valid =
-    host && listen !== "" && validPort(record.listen, true) && validPort(record.port) && endpointValid
+  const draft = record.port === 0
+  const valid = host && validPort(record.listen, true) && validPort(record.port, true) && endpointValid
   const disabled = !valid || action.busy
   const assigned = rule?.listen === 0 && !rule.remote && rule.host === hostId ? boundPort : undefined
   const preview = !remote && !record.listen && assigned ? { ...record, listen: assigned } : record
-  const command = valid && host ? forwardCommand(preview, host, approved) : ""
+  const command = valid && !draft && host ? forwardCommand(preview, host, approved, "shell") : ""
   const hidden = redact !== "none" && !reveal
-  const placeholder = `${t(remote ? "Remote" : "Local")} · ${listen || "…"} → ${port || "…"}`
-  async function submit(data: FormData, intent: string) {
-    if (!valid) return
-    const next = await edit("forward", { ...record, name: readText(data, "name") || placeholder })
+  const mac = navigator.platform.startsWith("Mac")
+  const subtitle = mac
+    ? t(remote ? "Server :port → this Mac → target" : "This Mac :port → server → target")
+    : t(remote ? "Server :port → this computer → target" : "This computer :port → server → target")
+  const bindHint = t("The listener uses loopback only. Leave blank or enter 0 to assign a free port.")
+  const placeholder = t(remote ? "Remote" : "Local") + " · " + (listen || t("Automatic")) + " → " + (port || "…")
+  async function submit(_data: FormData, intent: string) {
+    const kind = forwardSaveKind(record.port, intent === "start")
+    if (!valid || !kind) return
+    const next = await edit(kind, record)
     const saved = next.forwards.find((f) => f.id === id)
     done(next)
-    if (intent === "start" && saved) startForward?.(saved, next)
+    if (intent === "start" && saved?.port) startForward?.(saved, next)
   }
   return (
     <EditorFrame
       title={t(rule ? "Edit Port Forward" : "New Port Forward")}
-      subtitle={t(remote ? "Server → this computer → target" : "This computer → server → target")}
+      subtitle={subtitle}
       action={action}
       close={close}
       submit={submit}
       footer={
         <>
-          <button type="submit" disabled={disabled} className={startForward ? "border" : "primary"}>
-            {t("Save")}
+          <button type="submit" disabled={disabled} className={startForward && !draft ? "border" : "primary"}>
+            {t(draft ? "Save Draft" : "Save")}
           </button>
           {startForward && (
-            <button type="submit" disabled={disabled} className="primary" value="start">
+            <button type="submit" disabled={disabled || draft} className={draft ? "border" : "primary"} value="start">
               {t("Save and Start")}
             </button>
           )}
         </>
       }
     >
-      <div className="editorControl">
-        <span>{t("Orientation")}</span>
-        <Choices
-          label="Orientation"
-          options={[
-            ["local", "Listen local"],
-            ["remote", "Listen remote"],
-          ]}
-          selected={remote ? "remote" : "local"}
-          select={(value) => setRemote(value === "remote")}
-        />
+      <div className="editorPair forwardOrientation">
+        <div className="editorControl">
+          <span>{t("Orientation")}</span>
+          <Choices
+            label="Orientation"
+            options={[
+              ["local", "Listen local"],
+              ["remote", "Listen remote"],
+            ]}
+            selected={remote ? "remote" : "local"}
+            select={(value) => setRemote(value === "remote")}
+          />
+        </div>
+        <label>
+          {t("Label")}
+          <input
+            name="name"
+            type={hidden ? "password" : "text"}
+            autoComplete="off"
+            value={label}
+            placeholder={placeholder}
+            onChange={(e) => setLabel(e.target.value)}
+          />
+        </label>
       </div>
       <div className="editorPair">
-        <label>
-          {t("Listen port")}
+        <label title={bindHint}>
+          {t("Bind port")}
           <input
             name="listen"
-            type="number"
-            required
+            inputMode="numeric"
+            aria-description={bindHint}
+            aria-invalid={!validPort(record.listen, true)}
             value={listen}
             onChange={(e) => setListen(e.target.value)}
-            min={0}
-            max={65535}
             placeholder="5433"
           />
         </label>
@@ -226,12 +249,13 @@ export function ForwardEditor({
             name="host"
             required
             value={hostId}
+            title={host ? displayName(host) : undefined}
             onChange={(e) => {
               setHostId(e.target.value)
               setReveal(false)
             }}
           >
-            <option value="">{t("Select a server")}</option>
+            <option value="">{t("Choose a server")}</option>
             {catalog.hosts.map((h) => (
               <option key={h.id} value={h.id}>
                 {displayName(h)}
@@ -240,14 +264,13 @@ export function ForwardEditor({
           </select>
         </label>
       </div>
-      <small>
-        {t("Listens on the loopback address only.")} {t("Use 0 to assign a free port when starting.")}
-      </small>
       <div className="editorPair">
         <label>
           {t("Target host")}
           <input
             name="destination"
+            type={hidden ? "password" : "text"}
+            autoComplete="off"
             required
             value={destination}
             spellCheck={false}
@@ -260,12 +283,10 @@ export function ForwardEditor({
           {t("Target port")}
           <input
             name="port"
-            type="number"
-            required
+            inputMode="numeric"
+            aria-invalid={!validPort(record.port, true)}
             value={port}
             onChange={(e) => setPort(e.target.value)}
-            min={1}
-            max={65535}
             placeholder="5432"
           />
         </label>
@@ -273,19 +294,25 @@ export function ForwardEditor({
       {!endpointValid && destination && (
         <small className="danger">{t("Enter an IP address or hostname.")}</small>
       )}
-      <label>
-        {t("Label")}
-        <input name="name" defaultValue={rule?.name} placeholder={placeholder} />
-      </label>
+      {(!validPort(record.listen, true) || !validPort(record.port, true)) && (
+        <small className="danger">{t("Enter whole port numbers from 0 to 65535.")}</small>
+      )}
       <div className="editorStack">
         <span>{t("Equivalent command")}</span>
         <div className="editorLine">
-          <pre className="grow">{hidden && command ? "••••••" : command || "—"}</pre>
-          {redact !== "none" && command && (
+          {draft ? (
+            <small className="grow">{t("Set a target port before starting this forward.")}</small>
+          ) : (
+            <pre className="grow" title={!hidden && command ? command : undefined}>
+              {hidden && command ? "••••••" : command || "—"}
+            </pre>
+          )}
+          {redact !== "none" && (
             <button
               type="button"
               className="icon"
-              aria-label={t(hidden ? "Show" : "Hide")}
+              aria-label={t(hidden ? "Show label, target and command" : "Hide label, target and command")}
+              title={t(hidden ? "Show label, target and command" : "Hide label, target and command")}
               onClick={() => setReveal(!reveal)}
             >
               {hidden ? <Eye /> : <EyeOff />}
@@ -293,7 +320,7 @@ export function ForwardEditor({
           )}
           <CopyButton value={command} />
         </div>
-        {valid && !command && (
+        {valid && !draft && !command && (
           <small>
             {t(
               !approved

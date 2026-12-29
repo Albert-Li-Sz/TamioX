@@ -42,6 +42,19 @@ pub(super) fn expand(host: &Host) -> Result<String> {
 }
 
 pub(super) fn open(host: &Host) -> Result<platform::Proxy> {
+    if let Some(route) = host.proxy.strip_prefix("tamiox-ssh-jump ") {
+        #[cfg(windows)]
+        {
+            let (child, dir) = crate::openssh::windows_route(route, &host.address, host.port)?;
+            return platform::spawn_child(child, Some(dir))
+                .context("Could not start the proxy command.");
+        }
+        #[cfg(unix)]
+        {
+            let _ = route;
+            bail!("Import this Windows jump route again on this device.");
+        }
+    }
     platform::spawn(&expand(host)?).context("Could not start the proxy command.")
 }
 
@@ -204,6 +217,7 @@ mod platform {
         socket: TcpStream,
         child: Child,
         job: Option<OwnedHandle>,
+        _route: Option<tempfile::TempDir>,
     }
 
     impl AsRawSocket for Proxy {
@@ -291,12 +305,20 @@ mod platform {
     }
 
     pub(super) fn spawn(command: &str) -> Result<Proxy> {
+        let system = std::env::var_os("SystemRoot").context("Missing Windows system directory.")?;
+        let mut shell = Command::new(PathBuf::from(system).join("System32").join("cmd.exe"));
+        shell.raw_arg(format!("/d /s /c \"{command}\""));
+        spawn_child(shell, None)
+    }
+
+    pub(super) fn spawn_child(
+        mut command: Command,
+        route: Option<tempfile::TempDir>,
+    ) -> Result<Proxy> {
         let (socket, mut peer) = socket_pair()?;
         let mut outgoing = peer.try_clone()?;
         let job = process_job()?;
-        let system = std::env::var_os("SystemRoot").context("Missing Windows system directory.")?;
-        let mut child = Command::new(PathBuf::from(system).join("System32").join("cmd.exe"))
-            .raw_arg(format!("/d /s /c \"{command}\""))
+        let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,6 +330,7 @@ mod platform {
             socket,
             child,
             job: Some(job),
+            _route: route,
         };
         start_child(proxy.job.as_ref().unwrap(), &proxy.child)?;
         thread::Builder::new().spawn(move || {

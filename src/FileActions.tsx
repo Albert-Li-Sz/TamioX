@@ -4,6 +4,7 @@ import { Check } from "lucide-react"
 import { t } from "./api"
 import { Modal } from "./EditorFrame"
 import type { FileEntry, FileLocation } from "./fileOperations"
+import { validItemName } from "./fileTableModel"
 
 export type MenuPosition = { x: number; y: number; item?: FileEntry; context?: boolean }
 export type FileAction = {
@@ -127,16 +128,19 @@ export function EditFiles({
     action === "mkdir" ? t("untitled folder") : action === "go" ? folder.path : names[0],
   )
   const remove = action === "remove"
+  // Leave an existing Unix filename intact if its spaces were intentional.
+  const value = remove || (action === "rename" && name === names[0]) ? name : name.trim()
   const invalid =
     !remove &&
-    (!name?.trim() ||
-      (action !== "go" && (name === "." || name === ".." || name.includes("/") || name.includes("\\"))))
+    (action === "go"
+      ? !value
+      : !validItemName(value, folder.host === null, navigator.platform.startsWith("Win")))
   return (
     <Modal title={t(label)} close={close}>
       <form
         onSubmit={(event) => {
           event.preventDefault()
-          if (!invalid) submit(name)
+          if (!invalid) submit(value)
         }}
       >
         <div className="sheetBody fb-question">

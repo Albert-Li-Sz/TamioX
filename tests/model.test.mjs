@@ -1,6 +1,23 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { countryFlag, osLogo, parseConfig, quick, metric, endpoint, bytes } from "../src/model.ts"
+import { automaticIdentities, countryFlag, osLogo, parseConfig, quick, metric, endpoint, bytes } from "../src/model.ts"
+test("automatic sign-in preview follows native permissions, ordering and usernames", () => {
+  const identities = ["alpha", "Test", "物", "missing", "blocked", "off", "pending"].map((name) => ({
+    id: name,
+    name,
+    auth: name === "pending" ? "pending" : "agent",
+    automatic: name !== "off",
+    username: name === "missing" ? "  " : "user",
+  }))
+  const preview = (automaticIdentitiesFromVault, user = "") =>
+    automaticIdentities({ identities, automaticIdentities: automaticIdentitiesFromVault }, user).map((i) => i.id)
+  const approved = ["Test", "alpha", "missing", "off", "pending", "stale", "物"]
+  assert.deepEqual(preview(approved), ["Test", "alpha", "物"])
+  assert.deepEqual(preview(approved, "override"), ["Test", "alpha", "missing", "物"])
+  assert.deepEqual(preview([], "override"), [])
+  assert.deepEqual(preview(undefined), ["Test", "alpha", "blocked", "物"])
+  assert.equal(identities[0].name, "alpha")
+})
 test("quick connect handles pasted ssh commands, port positions and IPv6", () => {
   const expected = { username: "Bob", address: "example.org", port: 2222 }
   assert.deepEqual(quick("ssh Bob@example.org -p 2222"), expected)

@@ -25,7 +25,7 @@
   "Transmit": "发送速率",
   "Received": "累计接收",
   "Sent": "累计发送",
-  "Totals exclude virtual interfaces and loopback.": "汇总数据不含虚拟网卡和回环接口。",
+  "Rates include all interfaces. Totals exclude virtual interfaces and loopback.": "速率包含所有网卡，累计流量不含虚拟网卡和回环接口。",
   "TCP retransmissions": "TCP 重传率",
   "Active opens": "主动连接",
   "Passive opens": "被动连接",

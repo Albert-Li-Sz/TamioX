@@ -56,6 +56,11 @@ pub struct Reading {
     id: String,
     status: String,
     detail: String,
+    #[serde(default, rename = "loadSummary")]
+    load_summary: String,
+    uptime: Option<f64>,
+    #[serde(default, rename = "retainHistory")]
+    retain_history: bool,
     time: Option<f64>,
     gauges: [Option<f64>; 3],
     cache: Option<f64>,
@@ -63,10 +68,50 @@ pub struct Reading {
     rates: [String; 2],
 }
 
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+struct TrafficHistory {
+    last: Option<f64>,
+    series: [std::collections::VecDeque<f64>; 2],
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl TrafficHistory {
+    fn update(&mut self, retain: bool, time: Option<f64>, traffic: [Option<f64>; 2]) {
+        if !retain {
+            *self = Self::default();
+            return;
+        }
+        if time.is_none() || self.last == time {
+            return;
+        }
+        self.last = time;
+        for (series, value) in self.series.iter_mut().zip(traffic) {
+            if let Some(value) = value.filter(|v| v.is_finite()) {
+                if series.len() >= 60 {
+                    series.pop_front();
+                }
+                series.push_back(value);
+            }
+        }
+    }
+
+    fn curves(&self) -> [Vec<f64>; 2] {
+        self.series.each_ref().map(|series| {
+            let lo = series.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let scale = (hi - lo).max(0.0001);
+            series.iter().map(|v| (v - lo) / scale).collect()
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Layout {
     labels: Labels,
     servers: Vec<Server>,
+    #[serde(default, rename = "pinOrder")]
+    pin_order: Vec<String>,
     sessions: Vec<Shell>,
     theme: String,
     #[cfg(target_os = "macos")]
@@ -82,7 +127,11 @@ fn menu_text(value: &str) -> String {
     value
         .replace(
             |c: char| {
-                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
             },
             " ",
         )
@@ -150,7 +199,23 @@ fn main_menu(app: &AppHandle, menu: &Menu, layout: &Layout) -> tauri::Result<()>
     if !layout.sessions.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         menu.append(&MenuItem::new(app, &l.sessions, false, None::<&str>)?)?;
+        #[cfg(target_os = "macos")]
+        let icon = macos::terminal_icon();
         for shell in &layout.sessions {
+            #[cfg(target_os = "macos")]
+            {
+                let session = tauri::menu::IconMenuItem::with_id(
+                    app,
+                    format!("tray:session:{}", shell.id),
+                    menu_text(&shell.name),
+                    true,
+                    None,
+                    None::<&str>,
+                )?;
+                session.set_icon_templated(icon.clone())?;
+                menu.append(&session)?;
+            }
+            #[cfg(not(target_os = "macos"))]
             menu.append(&item(app, &format!("session:{}", shell.id), &shell.name)?)?;
         }
     }
@@ -252,6 +317,13 @@ struct Trays {
     layout: Option<Layout>,
 }
 
+fn ordered_pins<'a>(servers: &'a [Server], order: &[String]) -> Vec<&'a Server> {
+    let positions: HashMap<_, _> = order.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let mut pins: Vec<_> = servers.iter().filter(|s| s.pinned).collect();
+    pins.sort_by_key(|s| positions.get(&s.id).copied().unwrap_or(usize::MAX));
+    pins
+}
+
 impl Trays {
     fn update(
         &mut self,
@@ -263,7 +335,7 @@ impl Trays {
             main_menu(app, &self.menu, &layout)?;
             self.pins
                 .retain(|id, _| layout.servers.iter().any(|s| s.pinned && s.id == *id));
-            for server in layout.servers.iter().filter(|s| s.pinned) {
+            for server in ordered_pins(&layout.servers, &layout.pin_order) {
                 if !self.pins.contains_key(&server.id) {
                     self.pins.insert(server.id.clone(), Pin::new(app, server)?);
                 }
@@ -289,6 +361,22 @@ impl Trays {
             }
         }
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn native_sidebar(window: WebviewWindow, label: String, blocked: bool) -> Result<u8, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can set up the sidebar".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::sidebar(&window, &label, blocked)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (label, blocked);
+        Ok(0)
     }
 }
 
@@ -392,6 +480,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn traffic_curves_keep_independent_ranges_through_gaps_and_clear_on_revocation() {
+        let mut data = TrafficHistory::default();
+        data.update(true, Some(1.), [Some(1000.), Some(42.)]);
+        data.update(true, Some(1.), [Some(1000.), Some(42.)]);
+        data.update(true, None, [None, None]);
+        data.update(true, Some(2.), [None, None]);
+        data.update(true, Some(3.), [Some(1001.), Some(40.)]);
+        data.update(true, Some(4.), [Some(1000.5), None]);
+        assert_eq!(data.curves(), [vec![0., 1., 0.5], vec![1., 0.]]);
+        for time in 5..100 {
+            data.update(true, Some(time as f64), [Some(1.), Some(0.)]);
+        }
+        assert_eq!(data.curves(), [vec![0.; 60], vec![0.; 60]]);
+        data.update(false, None, [None, None]);
+        assert!(data.curves().iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn running_speed_matches_cpu_boundaries() {
         assert_eq!(frame_interval(None), 0);
         let readings = [0., 4.9, 5., 19.9, 20., 49.9, 50., 79.9, 80., 100.];
@@ -404,5 +510,23 @@ mod tests {
     #[test]
     fn labels_cannot_create_shortcuts_or_new_menu_rows() {
         assert_eq!(menu_text("dev & test\t⌘Q\r\n\u{202e}"), "dev && test ⌘Q   ");
+    }
+
+    #[test]
+    fn pin_order_never_enables_an_unpinned_server_or_sorts_the_menu() {
+        let servers = ["A", "B", "C", "D"].map(|id| Server {
+            id: id.into(),
+            name: id.into(),
+            address: String::new(),
+            pinned: id != "C",
+            eligible: true,
+        });
+        let order = ["D", "C", "B"].map(String::from);
+        let pins = ordered_pins(&servers, &order);
+        assert_eq!(
+            pins.iter().map(|s| &*s.id).collect::<Vec<_>>(),
+            ["D", "B", "A"]
+        );
+        assert_eq!(servers[0].id, "A");
     }
 }

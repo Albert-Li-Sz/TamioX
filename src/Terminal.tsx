@@ -2,27 +2,34 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react"
+import { createPortal } from "react-dom"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
 import { Minus, PanelRight, Plus, RotateCw, Search, X } from "lucide-react"
 import { call, stream, t } from "./api"
-import { bytes, pct, type Metric, type Snippet } from "./model"
+import { pct, type Metric, type Snippet } from "./model"
+import { metricBytes } from "./monitorModel"
 import type { SessionState } from "./sessionModel"
-import { usePreferences } from "./preferences"
+import { defaults, setPreference, usePreferences } from "./preferences"
 import { attachTerminalRuntime, terminalOptions } from "./terminalRuntime"
 import { limit, type TerminalPreferences } from "./terminalRules"
 import { effectiveBindings, keyTrigger, triggerLabel } from "./terminalKeyboard"
 import {
+  diagnosticText,
+  finishTerminalStream,
+  handshakeInput,
   retryLimit,
   retrySeconds,
   terminalCommand,
   terminalDirectory,
+  terminalError,
+  initialPtyGrid,
   terminalHistory,
   terminalRetry,
 } from "./terminalSession"
@@ -71,9 +78,18 @@ interface Disconnected {
 
 const panelKey = "terminal.snippetsShown"
 const panelShown = () => localStorage.getItem(panelKey) === "true"
-function observePanel(update: () => void) {
-  window.addEventListener(panelKey, update)
-  return () => window.removeEventListener(panelKey, update)
+function closedMessage(remote: boolean) {
+  return remote ? t("Remote connection closed.") : t("Local shell exited.")
+}
+
+function retryMessage(retry: Disconnected["retry"], seconds = retrySeconds) {
+  if (retry === "exhausted")
+    return t("Could not reconnect after {limit} attempts.").replace("{limit}", String(retryLimit))
+  if (retry === undefined) return ""
+  return t("Reconnecting in {seconds} s (attempt {attempt} of {limit})…")
+    .replace("{seconds}", String(seconds))
+    .replace("{attempt}", String(retry))
+    .replace("{limit}", String(retryLimit))
 }
 
 export function TerminalPane({
@@ -94,17 +110,19 @@ export function TerminalPane({
   const root = useRef<HTMLDivElement>(null)
   const view = useRef<TerminalView | null>(null)
   const finder = useRef<TerminalFinder>(null)
-  const opened = useRef(false)
+  const connected = useRef(false)
   const account = useRef(shell.binding?.account || shell.binding?.username || undefined)
   const previousOutput = useRef("")
-  const [attempt, setAttempt] = useState({ serial: 0, retries: 0 })
+  const reusable = useRef(false)
+  const [attempt, setAttempt] = useState({ serial: 0, retries: 0, display: 0 })
   const [end, setEnd] = useState<Disconnected>()
   const [ready, setReady] = useState(false)
   const [title, setTitle] = useState("")
   const [notice, notify] = useState("")
+  const [toolbar, setToolbar] = useState<HTMLElement | null>(null)
   const [zoom, setZoom] = useState<number>()
-  const showSnippets = useSyncExternalStore(observePanel, panelShown)
-  const clipboard = useTerminalClipboard(() => view.current?.term.focus())
+  const [showSnippets, setShowSnippets] = useState(panelShown)
+  const clipboard = useTerminalClipboard(() => view.current?.term.focus(), notify)
   const prefs = usePreferences()
   const baseSize = limit(prefs.terminal["font-size"], limit(font ?? prefs.font, 14, 4, 60), 4, 60)
   const size = zoom ?? baseSize
@@ -118,10 +136,18 @@ export function TerminalPane({
     [prefs.terminal, prefs.glass, prefs.clipboardWrite, size],
   )
   useEffect(() => setZoom(undefined), [baseSize])
+  useLayoutEffect(() => {
+    setToolbar(active ? document.getElementById("terminal-tools") : null)
+  }, [active])
 
   function toggleSnippets() {
-    localStorage.setItem(panelKey, String(!panelShown()))
-    window.dispatchEvent(new Event(panelKey))
+    localStorage.setItem(panelKey, String(!showSnippets))
+    setShowSnippets(!showSnippets)
+    view.current?.term.focus()
+  }
+  function sharedFont(value: number) {
+    setZoom(undefined)
+    setPreference("font", value)
     view.current?.term.focus()
   }
   function action(name: string) {
@@ -188,14 +214,24 @@ export function TerminalPane({
     reportTitle()
   }, [visibleTitle])
   const canPrompt = useEffectEvent(() => active)
+  const privateLogin = useEffectEvent(() => redacted)
   const reconnect = useCallback(
     (retries = 0) => {
       if (!reconnectable) return
-      if (shell.host && view.current) previousOutput.current = terminalHistory(view.current.term)
+      const preserve = !!shell.host && reusable.current
+      if (shell.host && !preserve && view.current) previousOutput.current = terminalHistory(view.current.term)
+      if (!shell.host) {
+        setZoom(undefined)
+        setShowSnippets(panelShown())
+      }
       setEnd(undefined)
       notify("")
       setTitle("")
-      setAttempt((last) => ({ serial: last.serial + 1, retries }))
+      setAttempt((last) => ({
+        serial: last.serial + 1,
+        retries,
+        display: preserve ? last.display : last.display + 1,
+      }))
     },
     [shell.host, reconnectable],
   )
@@ -213,16 +249,8 @@ export function TerminalPane({
   }, [end, reconnectable, shell.id, reconnect])
   useEffect(() => {
     const host = root.current!
-    let live = true,
-      connected = false,
-      ended = false
-    let banner: string | undefined
-    let status = ""
-    let resizeTimer: ReturnType<typeof setTimeout> | undefined
-    // Give every PTY its own stream and parser. A partial escape sequence
-    // or a delayed response from an old connection must not reach a new one.
-    const id = shell.id + "-" + attempt.serial
-    const term = new Terminal(terminalOptions(options, host))
+    let live = true
+    const term = new Terminal({ ...terminalOptions(options, host), cols: 80, rows: 40 })
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(host)
@@ -235,33 +263,69 @@ export function TerminalPane({
       onTitle: setTitle,
       onError: notify,
       confirmPaste: (reason: string, preview: string) =>
-        connected && canPrompt() ? clipboard.confirmPaste(reason, preview) : Promise.resolve(false),
+        connected.current && canPrompt() ? clipboard.confirmPaste(reason, preview) : Promise.resolve(false),
       confirmLink: (url: string) => (canPrompt() ? clipboard.confirmLink(url) : Promise.resolve(false)),
+      // The notice belongs to this session. Only the active pane renders it.
       confirmClipboardWrite: () =>
-        connected && canPrompt() ? clipboard.confirmClipboardWrite() : Promise.resolve(false),
+        connected.current ? clipboard.confirmClipboardWrite() : Promise.resolve(false),
+      cancelClipboardWrite: clipboard.cancelClipboardWrite,
     })
     view.current = { term, runtime, fit: fitVisible, options }
     finder.current?.attach(term)
     fitVisible()
-    const restoring = !!previousOutput.current
-    if (restoring) {
+    if (previousOutput.current) {
       term.write(previousOutput.current)
       previousOutput.current = ""
     }
+    const resize = new ResizeObserver(fitVisible)
+    resize.observe(host)
+    return () => {
+      live = false
+      resize.disconnect()
+      runtime.dispose()
+      term.dispose()
+      view.current = null
+    }
+  }, [shell.id, attempt.display])
+
+  useEffect(() => {
+    const { term, runtime } = view.current!
+    let live = true
+    let ended = false
+    let hasOutput = false
+    let banner: string | undefined
+    let status = ""
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined
+    const id = shell.id + "-" + attempt.serial
+    const pending = handshakeInput()
+    if (reusable.current) runtime.reconnect()
+    reusable.current = false
+    function log(text: string) {
+      term.writeln("── " + diagnosticText(text))
+    }
+    if (shell.host) log(t("Connecting…"))
     function send(args: Record<string, unknown>) {
-      if (!live || !connected) return
+      if (!live || !connected.current) return
       void call("input", { id, ...args }).catch((error) => {
-        if (live && connected) notify(String(error))
+        if (live && connected.current) notify(String(error))
       })
     }
-    term.onData((data) => send({ data }))
-    term.onBinary((data) => send({ binary: Array.from(data, (ch) => ch.charCodeAt(0)) }))
-    term.onResize(({ cols, rows }) => {
+    function input(data: string, binary = false) {
+      if (!live || ended) return
+      if (connected.current) {
+        send(binary ? { binary: Array.from(data, (ch) => ch.charCodeAt(0)) } : { data })
+      } else if (!pending.append(data, binary)) {
+        notify(t("Input exceeded 64 KiB while connecting. Nothing was sent."))
+      }
+    }
+    const text = term.onData((data) => input(data))
+    const binary = term.onBinary((data) => input(data, true))
+    const resize = term.onResize(({ cols, rows }) => {
       clearTimeout(resizeTimer)
-      if (connected) resizeTimer = setTimeout(() => send({ size: [cols, rows] }), 120)
+      if (connected.current) resizeTimer = setTimeout(() => send({ size: [cols, rows] }), 120)
     })
-    term.parser.registerOscHandler(7, (data) => {
-      if (live && connected && shell.host && !shell.container) {
+    const directory = term.parser.registerOscHandler(7, (data) => {
+      if (live && connected.current && shell.host && !shell.container) {
         const path = terminalDirectory(data)
         if (path) reportDirectory(path)
       }
@@ -269,19 +333,24 @@ export function TerminalPane({
     })
     const launch = shell.container
       ? { container: shell.container.id, mode: shell.container.mode }
-      : { directory: shell.directory, skipStartup: opened.current }
+      : { directory: shell.directory, skipStartup: false }
     const dispose = stream(
       shell.container ? "monitor_shell" : "terminal",
       id,
       {
         host: shell.host,
         expected: shell.binding && { ...shell.binding, account: account.current },
-        cols: term.cols,
-        rows: term.rows,
+        ...initialPtyGrid(term.cols, term.rows),
         ...launch,
       },
       (event) => {
         if (!live || ended) return
+        // A large shell startup command can block while its echo arrives.
+        // Never splice local diagnostics into a partial remote escape.
+        if (!hasOutput && (event.type === "data" || event.type === "ready")) {
+          hasOutput = true
+          if (shell.host) log(attempt.serial ? t("Reconnected") : t("Connected"))
+        }
         switch (event.type) {
           case "data":
             term.write(Uint8Array.from(atob(event.value), (c) => c.charCodeAt(0)))
@@ -289,48 +358,76 @@ export function TerminalPane({
           case "banner":
             banner = event.value
             break
+          case "authentication": {
+            const { username, identity } = event.value
+            const message =
+              identity === null
+                ? t("Signing in as {user} without credentials.")
+                : t("Trying identity {identity} for {user}.")
+            log(
+              privateLogin()
+                ? t("Authenticating…")
+                : message.replace(/\{user\}|\{identity\}/g, (key) =>
+                    key === "{user}" ? username : identity || t("Untitled"),
+                  ),
+            )
+            break
+          }
           case "account":
             account.current = event.value
             break
           case "status":
             status = event.value
             break
-          case "ready":
-            if (connected) break
-            if (restoring) term.writeln("── " + t("Reconnected") + " ──")
-            connected = true
+          case "ready": {
+            if (connected.current) break
+            connected.current = true
             setReady(true)
-            send({ size: [term.cols, term.rows] })
-            if (!opened.current && shell.initial && !shell.container)
-              send({ data: terminalCommand(shell.initial) })
-            opened.current = true
+            const { cols, rows } = initialPtyGrid(term.cols, term.rows)
+            send({ size: [cols, rows] })
+            const queued = pending.drain()
+            if (shell.initial && !shell.container) send({ data: terminalCommand(shell.initial) })
+            if (queued.length) send({ binary: queued })
             reportReady(banner)
             break
+          }
           case "end": {
-            const retry = terminalRetry(!!shell.host, status, connected ? 0 : attempt.retries)
-            connected = false
+            const retry = terminalRetry(!!shell.host, status, connected.current ? 0 : attempt.retries)
+            connected.current = false
             ended = true
             setReady(false)
-            setEnd({ error: event.value, retry })
             runtime.cancelPending()
             clipboard.cancel()
+            const unsent = pending.drain().length > 0
+            finishTerminalStream(term, (clean) => {
+              if (!live) return
+              reusable.current = clean && !!shell.host
+              if (clean) {
+                if (event.value) {
+                  const message = terminalError(event.value, privateLogin(), t)
+                  for (const line of message.slice(0, 4096).split("\n")) log(line)
+                }
+                log(closedMessage(!!shell.host))
+                if (unsent) log(t("Queued input was discarded."))
+                if (retry) log(retryMessage(retry))
+              }
+              setEnd({ error: event.value, retry })
+            })
             break
           }
         }
       },
     )
-    const resize = new ResizeObserver(fitVisible)
-    resize.observe(host)
     return () => {
       live = false
-      connected = false
+      connected.current = false
       clearTimeout(resizeTimer)
-      resize.disconnect()
+      text.dispose()
+      binary.dispose()
+      resize.dispose()
+      directory.dispose()
       dispose()
       clipboard.cancel()
-      runtime.dispose()
-      term.dispose()
-      view.current = null
     }
   }, [shell.id, attempt])
 
@@ -345,7 +442,7 @@ export function TerminalPane({
       view.current?.fit()
       if (!document.querySelector("dialog[open]")) view.current?.term.focus()
     } else {
-      clipboard.cancel()
+      clipboard.cancel(false)
       view.current?.runtime.cancelPending(false)
     }
   }, [active, attempt, clipboard.cancel])
@@ -365,7 +462,7 @@ export function TerminalPane({
       return
     }
     if (run) term.input(terminalCommand(snippet.code))
-    else void runtime.paste(snippet.code.trim())
+    else void runtime.paste(snippet.code.trim(), true)
     term.focus()
   }
   const identity = label || (redacted ? t("Server") : shell.name)
@@ -377,6 +474,53 @@ export function TerminalPane({
       .map((binding) => triggerLabel(binding.trigger))
     return keys.length ? label + " (" + keys.join(", ") + ")" : label
   }
+  const tools = (
+    <span className="termTools">
+      <button
+        className="icon"
+        title={shortcut(t("Find in terminal"), "start_search")}
+        aria-label={t("Find in terminal")}
+        onClick={() => action("start_search")}
+      >
+        <Search />
+      </button>
+      <button
+        className="icon"
+        title={t("Decrease the font size in all terminals")}
+        aria-label={t("Smaller Text")}
+        disabled={size <= 4}
+        onClick={() => sharedFont(Math.max(4, size - 1))}
+      >
+        <Minus />
+      </button>
+      <button
+        className="termZoom"
+        title={t("Reset the font size in all terminals")}
+        aria-label={t("Reset font size")}
+        onClick={() => sharedFont(defaults.font)}
+      >
+        {size}
+      </button>
+      <button
+        className="icon"
+        title={t("Increase the font size in all terminals")}
+        aria-label={t("Larger Text")}
+        disabled={size >= 30}
+        onClick={() => sharedFont(Math.min(30, size + 1))}
+      >
+        <Plus />
+      </button>
+      <button
+        className="icon"
+        title={shortcut(t("Snippets"), "toggle_snippets")}
+        aria-label={t("Snippets")}
+        aria-pressed={showSnippets}
+        onClick={toggleSnippets}
+      >
+        <PanelRight />
+      </button>
+    </span>
+  )
   return (
     <section
       className="terminalPane"
@@ -398,10 +542,15 @@ export function TerminalPane({
           {end && (
             <DisconnectedBanner
               remote={!!shell.host}
+              redacted={redacted}
+              toolbar={toolbar}
               reconnectable={reconnectable}
               end={end}
               reconnect={reconnect}
-              cancel={() => setEnd({ error: end.error })}
+              cancel={() => {
+                if (reusable.current) view.current?.term.writeln("── " + t("Automatic reconnect cancelled."))
+                setEnd({ error: end.error })
+              }}
             />
           )}
           <div className="termViewport">
@@ -416,56 +565,12 @@ export function TerminalPane({
           </div>
         </div>
         <div className="termStatus">
-          <div className="termIdentity" title={name}>
+          <div className="termIdentity" title={name} aria-label={name}>
             <span className={"dot " + (ready ? "good" : "")} />
-            <bdi>{ready || end ? name : t("Connecting…")}</bdi>
+            {!ready && !end && <bdi>{t("Connecting…")}</bdi>}
           </div>
           {metric && !metric.error && <TerminalMetrics metric={metric} />}
-          <div className="termTools">
-            <button
-              className="icon"
-              title={shortcut(t("Find in terminal"), "start_search")}
-              aria-label={t("Find in terminal")}
-              onClick={() => action("start_search")}
-            >
-              <Search />
-            </button>
-            <button
-              className="icon"
-              title={shortcut(t("Smaller Text"), "decrease_font_size")}
-              aria-label={t("Smaller Text")}
-              disabled={size <= 4}
-              onClick={() => action("decrease_font_size:1")}
-            >
-              <Minus />
-            </button>
-            <button
-              className="termZoom"
-              title={shortcut(t("Reset font size"), "reset_font_size")}
-              aria-label={t("Reset font size")}
-              onClick={() => action("reset_font_size")}
-            >
-              {size}
-            </button>
-            <button
-              className="icon"
-              title={shortcut(t("Larger Text"), "increase_font_size")}
-              aria-label={t("Larger Text")}
-              disabled={size >= 60}
-              onClick={() => action("increase_font_size:1")}
-            >
-              <Plus />
-            </button>
-            <button
-              className="icon"
-              title={shortcut(t("Snippets"), "toggle_snippets")}
-              aria-label={t("Snippets")}
-              aria-pressed={showSnippets}
-              onClick={toggleSnippets}
-            >
-              <PanelRight />
-            </button>
-          </div>
+          {toolbar ? createPortal(tools, toolbar) : tools}
         </div>
       </div>
       {showSnippets && (
@@ -485,12 +590,16 @@ export function TerminalPane({
 
 function DisconnectedBanner({
   remote,
+  redacted,
+  toolbar,
   reconnectable,
   end,
   reconnect,
   cancel,
 }: {
   remote: boolean
+  redacted: boolean
+  toolbar: HTMLElement | null
   reconnectable: boolean
   end: Disconnected
   reconnect: (attempt?: number) => void
@@ -511,24 +620,26 @@ function DisconnectedBanner({
       clearTimeout(timer)
     }
   }, [retry, reconnect])
+  const label = remote ? t("Reconnect") : t("New Shell")
+  const action = (
+    <button
+      className="primary termReconnect"
+      disabled={!reconnectable}
+      title={label}
+      aria-label={label}
+      onClick={() => reconnect()}
+    >
+      <RotateCw />
+      <span>{label}</span>
+    </button>
+  )
   return (
     <div className="termDisconnected">
       <div className="grow">
-        <div role="status">{t(end.error || "Session closed")}</div>
+        <div role="status">{closedMessage(remote)}</div>
+        {end.error && <small>{terminalError(end.error, redacted, t)}</small>}
         {!reconnectable && <small>{t("The saved connection has changed. Open a new terminal.")}</small>}
-        {typeof retry === "number" && (
-          <small>
-            {t("Reconnecting in {seconds} s (attempt {attempt} of {limit})…")
-              .replace("{seconds}", String(seconds))
-              .replace("{attempt}", String(retry))
-              .replace("{limit}", String(retryLimit))}
-          </small>
-        )}
-        {retry === "exhausted" && (
-          <small>
-            {t("Could not reconnect after {limit} attempts.").replace("{limit}", String(retryLimit))}
-          </small>
-        )}
+        {retry && <small>{retryMessage(retry, seconds)}</small>}
       </div>
       {typeof retry === "number" && (
         <button
@@ -540,16 +651,13 @@ function DisconnectedBanner({
           <X />
         </button>
       )}
-      <button className="border" disabled={!reconnectable} onClick={() => reconnect()}>
-        <RotateCw />
-        {remote ? t("Reconnect") : t("New Shell")}
-      </button>
+      {toolbar ? createPortal(action, toolbar) : action}
     </div>
   )
 }
 
 function TerminalMetrics({ metric }: { metric: Metric }) {
-  const rate = (n?: number) => (n == null ? "—" : bytes(Math.round(n)) + "/s")
+  const rate = (n?: number) => (n == null ? "—" : metricBytes(n) + "/s")
   return (
     <div className="termMetrics">
       <span>CPU {pct(metric.cpu)}</span>

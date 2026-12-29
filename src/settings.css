@@ -5,6 +5,7 @@
   min-height: 0;
   min-width: 0;
   container: settings / inline-size;
+  -webkit-font-smoothing: auto;
 }
 
 .settingsPage .settingsToolbar {
@@ -19,7 +20,7 @@
   max-width: 100%;
   min-width: 0;
   height: 28px;
-  gap: 8px;
+  gap: 6px;
   padding: 0 8px 0 10px;
   color: var(--secondary);
   background: color-mix(in srgb, var(--ink) 6%, transparent);
@@ -27,7 +28,7 @@
 }
 
 .settingsSearch:focus-within {
-  outline: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
 }
 
 .settingsSearch input[type="search"] {
@@ -44,14 +45,23 @@
 }
 
 .settingsSearch svg.lucide {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 
 .settingsSearch button.icon {
-  width: 18px;
-  height: 18px;
-  min-height: 18px;
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  border-radius: 50%;
+  background: var(--secondary);
+  color: var(--surface);
+}
+
+.settingsSearch button.icon svg.lucide {
+  width: 11px;
+  height: 11px;
+  stroke-width: 3;
 }
 
 .settingsBody {
@@ -153,7 +163,7 @@
   line-height: 30px;
   font-size: 26px;
   font-weight: 700;
-  letter-spacing: -0.6px;
+  letter-spacing: normal;
 }
 
 .settingsHeading h1 {
@@ -178,10 +188,10 @@
 }
 
 :root[data-glass="true"] .settingsCard {
-  background: color-mix(in srgb, var(--surface) 62%, transparent);
+  background: var(--panel);
+  background: light-dark(#ffffff8c, #ffffff12);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--surface) 25%, transparent);
-  -webkit-backdrop-filter: blur(18px);
-  backdrop-filter: blur(18px);
+  box-shadow: inset 0 0 0 1px light-dark(#ffffffcc, #ffffff1c);
 }
 
 .settingsRow {
@@ -279,6 +289,31 @@
   opacity: 0.45;
 }
 
+.settingsPage input.settingsSmallSwitch[type="checkbox"] {
+  width: 32px;
+  height: 18px;
+  min-height: 18px;
+}
+
+.settingsSmallSwitch::before {
+  width: 14px;
+  height: 14px;
+}
+
+.settingsPage input.settingsSmallSwitch[type="checkbox"][switch] {
+  -webkit-appearance: auto;
+  appearance: auto;
+  background: none;
+  padding: 0;
+  width: auto;
+  height: auto;
+  accent-color: var(--solid);
+}
+
+.settingsSmallSwitch[switch]::before {
+  display: none;
+}
+
 .settingsAppearance {
   display: flex;
   flex-wrap: wrap;
@@ -300,6 +335,52 @@
 .settingsAppearance button[aria-pressed="true"]:hover:not(:disabled) {
   background: var(--surface);
   box-shadow: 0 1px 2px #0002;
+}
+
+.settingsTheme {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  background: light-dark(#0000000f, #ffffff12);
+}
+
+.settingsTheme::before {
+  content: "";
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: calc((100% - 4px) / 3);
+  border-radius: 6px;
+  background: var(--surface);
+  background: light-dark(white, #ffffff2e);
+  box-shadow: 0 0.5px 1px #0002;
+  transition: transform 220ms ease;
+}
+
+.settingsTheme[data-selection="light"]::before {
+  transform: translateX(100%);
+}
+
+.settingsTheme[data-selection="dark"]::before {
+  transform: translateX(200%);
+}
+
+.settingsTheme button {
+  position: relative;
+  padding: 3px 13px;
+  min-width: min(52px, 100%);
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+.settingsTheme button[aria-pressed="true"],
+.settingsTheme button[aria-pressed="true"]:hover:not(:disabled) {
+  background: none;
+  box-shadow: none;
+  color: var(--ink);
+  font-weight: 500;
 }
 
 .settingsDuration {
@@ -342,6 +423,18 @@
   font-family: inherit;
 }
 
+.settingsPage .settingsLicense[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(600px, calc(100vw - 32px));
+  height: min(430px, calc(100vh - 32px));
+}
+
+.settingsLicense .settingsDocument {
+  flex: 1;
+  min-height: 0;
+}
+
 .settingsNoResults {
   display: flex;
   flex-direction: column;
@@ -359,25 +452,10 @@
   height: 30px;
 }
 
-@container settings (max-width: 760px) {
-  .settingsCategories {
-    width: 202px;
-    padding-inline: 8px;
-  }
-
-  .settingsCategories button {
-    padding-inline: 10px;
-  }
-
-  .settingsDetail {
-    padding-inline: 16px;
-    margin-right: 0;
-  }
-}
-
 @container settings (max-width: 620px) {
   .settingsCategories {
     width: 160px;
+    padding-inline: 8px;
   }
 
   .settingsCategories button {
@@ -395,6 +473,7 @@
 
   .settingsDetail {
     padding-inline: 10px;
+    margin-right: 0;
   }
 
   .settingsCard {
@@ -431,14 +510,41 @@
   }
 }
 
+@keyframes settingsFadeOut {
+  to { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root::view-transition-old(root) {
+    z-index: 1;
+    animation: settingsFadeOut 220ms ease-out both;
+    mix-blend-mode: normal;
+  }
+
+  :root::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+
+  :root.changingAppearance,
+  :root.changingAppearance :is(body, .appSidebar, .settingsCard, .settingsRow, .settingsCopy, button, small) {
+    transition: background-color 220ms ease-out, color 220ms ease-out, border-color 220ms ease-out;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .settingsPage input.settingsSwitch[type="checkbox"],
-  .settingsSwitch::before {
+  .settingsSwitch::before,
+  .settingsTheme::before {
     transition: none;
   }
 }
 
 @media (forced-colors: active) {
+  .settingsSearch:focus-within {
+    outline: 2px solid Highlight;
+  }
+
   .settingsPage input.settingsSwitch[type="checkbox"] {
     appearance: auto;
   }

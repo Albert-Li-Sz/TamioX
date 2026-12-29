@@ -19,6 +19,8 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 
 > **[Download TamioX v0.3.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.3.0)** for 23 MCP tools, continuous encrypted sync, SSH jump hosts and in-app update checks. Before upgrading from v0.2.0, export a backup under **Settings → Encrypted backups** in the old app.
 
+The rest of this page covers development builds. For v0.3.0, see the [release documentation](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/README.en.md). **Review your startup snippets before switching builds. In the development version, each successful SSH reconnect runs the server’s startup snippet again, including after automatic retries.**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en-dark.png">
   <img src="docs/images/en-light.png" alt="Ten example servers on the TamioX dashboard, with system information, load and a CPU usage chart for the selected host">
@@ -38,12 +40,12 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 | Linux x64 | AppImage | Run `chmod +x TamioX_*.AppImage` in the download folder, then open the file. |
 | Debian / Ubuntu x64 | DEB | Run `sudo apt install ./TamioX_*.deb` in the download folder. |
 
-**First launch on macOS.** Version 0.2.0 fixes the incomplete signature in v0.1.0. If v0.1.0 was reported as damaged, replace the old copy in Applications with one from the new DMG. The app has an ad hoc signature and has not been notarized by Apple. If macOS cannot verify the developer, check the file and its source before using **Open Anyway** in **System Settings → Privacy & Security**. See [Apple’s guidance](https://support.apple.com/en-us/102445). Stop if macOS reports the new copy as damaged.
+**First launch on macOS.** Version 0.2.0 fixes the incomplete signature in v0.1.0. If v0.1.0 was reported as damaged, replace the old copy in Applications with one from the new DMG. Version 0.3.0 has an ad hoc signature and has not been notarized by Apple. If macOS cannot verify the developer, check the file and its source before using **Open Anyway** in **System Settings → Privacy & Security**. See [Apple’s guidance](https://support.apple.com/en-us/102445). Stop if macOS reports the new copy as damaged.
 
 ## Connect or migrate
 
 - **First connection.** Choose **New** on Home, paste `ssh ops@example.org -p 2222`, select a sign-in method and click **Connect**. Compare the full fingerprint with a trusted copy before choosing **Trust and connect**. A changed key blocks the connection. To open a local shell, press **Cmd+T** on macOS or **Ctrl+T** outside the terminal on Windows and Linux.
-- **Moving from Tamio 0.3.3.** Save changes in Tamio and switch to TamioX on the same Mac. Open **Settings → General → Import from Tamio → Tamio on this Mac → Preview**. Allow Keychain access only if you initiated the import. Review additions and skipped records, then click **Import**. The source and existing TamioX records stay unchanged. Imported snippets never run automatically. Review proxy commands and servers marked **Set up login**.
+- **Moving from Tamio 0.3.3.** Save changes in Tamio and switch to TamioX on the same Mac. Open **Settings → General → Import from Tamio or SSH Config → Tamio on this Mac → Preview**. Allow Keychain access only if you initiated the import. Select categories and records, review additions, updates, deletions and skipped items, then refresh the preview if you changed your selection. The source stays intact. Updating existing records and enabling startup snippets require explicit choices. Review proxy commands and servers marked **Set up login**.
 - **Moving between computers.** Export and restore through **Settings → General → Encrypted backups**. You can import from Tamio on a Mac first, then transfer a TamioX backup to Windows or Linux. All platforms also accept an existing encrypted **Tamio sync file** and its passphrase for a one-time import.
 
 **If you still use v0.2.0**, import and backup controls are directly under **Settings**. That version skips Tamio servers that need proxy commands and permanently deletes local items from the Files view.
@@ -52,25 +54,25 @@ TamioX is an independent desktop port of [Tamio 0.3.3](https://github.com/missuo
 
 | Area | What you can do |
 | --- | --- |
-| Servers and identities | Find hosts by group or tag, see last use, hide names or addresses, and preview OpenSSH imports. Use passwords, private keys, shared identities, an SSH agent or 1Password. Generate an Ed25519 key and copy its public key. Approve automatic login, custom agent sockets and proxy commands on each device. |
-| Sessions and snippets | Switch between terminals, files and monitoring by server. Open multiple terminals, duplicate a session, or close a group. SSH can retry after network interruptions. Search and insert snippets, review a batch run, then check output and exit codes by server. |
-| Terminal settings | Search seven categories, preview themes, edit colors and shortcuts, and control multiline paste and clipboard writes. TamioX uses xterm.js, so some text rendering and keyboard behavior differ from Tamio’s Ghostty terminal. |
-| Dual-pane SFTP | Point either pane at a local or remote folder. Copy between servers, follow the terminal directory, handle conflicts, and track, cancel or retry transfers. Choose **Prepare for drag out** before dragging a remote file to the desktop. Local deletions go to the Trash. Remote deletions are permanent. |
+| Servers and identities | Search by group, tag, SSH banner or proxy command. Review aliases, jump hosts and keys in **Servers → Import SSH Config**. Import again when the configuration changes. Use passwords, private keys, shared identities, an SSH agent or 1Password. Generate an Ed25519 key and copy its public key. Approve automatic login, custom agent sockets and proxy commands on each device. |
+| Sessions and snippets | Switch between terminals, files and monitoring by server. Opening several servers reuses existing terminals. The × button closes just its own row or group even when several rows are selected. Search and insert snippets, review a batch run, then check output and exit codes by server. |
+| Terminal settings | Search seven categories, preview themes, edit colors and shortcuts, and control multiline paste and clipboard writes. The xterm.js terminal accepts directly transmitted Kitty images and animation, SIXEL and iTerm images. Text and keyboard behavior still differ from Ghostty. |
+| Dual-pane SFTP | Point either pane at a local or remote folder. Copy between servers, follow the terminal directory, handle conflicts, and track, cancel or retry transfers. For folder copies involving a server, **Replace** keeps files unique to the destination. Replacing a folder between local panes removes its original contents. Choose **Prepare for drag out** before dragging a remote file to the desktop. Local deletions go to the Trash. Remote deletions are permanent. |
 | Monitoring and tray | Read CPU, memory, disk, load and network usage on Linux and macOS hosts over SSH. Confirm process termination or Docker actions, follow logs, open a container shell, or pin a server to the menu bar or system tray. Pinned servers and open monitors keep sampling when you turn off live status. |
-| Port forwarding | Start local or remote TCP forwards on loopback. Request a free port, reconnect after network loss or stop all forwards. Tunnels can stay open after you close a terminal. |
-| Updates | Check GitHub releases under **Settings → About**. Opt into daily checks and background downloads. You install the package after SHA-256 verification. TamioX does not use Tamio’s Sparkle installer for macOS. |
+| Port forwarding | Start local or remote TCP forwards on loopback. Request a free port, reconnect after network loss or stop all forwards. Tunnels can stay open after you close a terminal. Deleting a server stops its forwards and keeps the rules available to reassign. |
+| Updates | Check GitHub releases under **Settings → About**. New release builds check daily by default. Background downloads are optional. All packages undergo SHA-256 verification. Builds with a pinned publisher key also verify the signed manifest. Eligible Mac installations can install a verified update on quit. |
 
 ### Backups and sync
 
-TamioX stores its encrypted SQLite vault locally. The system credential service holds the key. Encrypted backups restore missing records by ID. Continuous sync is off by default. Choose any of seven categories covering servers, identities, snippets, port forwards, known hosts, settings and agent activity.
+TamioX stores its encrypted SQLite vault locally. The system credential service holds the key. Encrypted backups can include settings, trusted fingerprints and activity. Restore adds missing records by ID by default and lets you select replacements. If the original vault cannot open, restore a trusted backup into a separate vault. Continuous sync is off by default. Choose among servers, identities, snippets, port forwards, known hosts, settings and agent activity. Review startup commands and optional terminal input settings under **Pending changes** on each device.
 
 Choose a folder your cloud provider syncs, including iCloud Drive on macOS. Enter the passphrase on each device the first time. TamioX uses its own `TamioX.sync` file. It cannot read Tamio’s private iCloud key-value store or distribute the passphrase through iCloud Keychain. There is no built-in WebDAV client. Deletions sync across devices, so keep a separate backup.
 
 ### MCP approvals and activity
 
-Copy the Claude Code command, Codex configuration or generic stdio settings from **Settings → MCP**. The optional [TamioX skill](skills/tamiox/SKILL.md) lists all 23 tools. Check the client, targets and full action before declining or allowing once. **Allow for 1 Hour** and **Always Allow** cover all servers for that client. Revoke access on the same settings page. Some sensitive actions always require a separate approval.
+Copy the Claude Code command, Codex configuration or generic stdio settings from **Settings → MCP**. The optional [TamioX skill](skills/tamiox/SKILL.md) lists all 23 tools. Replace the old client configuration manually when migrating from Tamio. Reads also require approval. Check the client, targets and full action before declining or allowing once. Requests expire two minutes after joining the queue. **Allow for 1 Hour** and **Always Allow** cover all servers for that client. Revoke access on the same settings page. Some sensitive actions always require a separate approval.
 
-Tools keep saved passwords and private keys out of responses. Clients can read snippet code and command output, so keep secrets out of both. Reuse a `task` name across related steps to review activity by server and task. Permissions stay on the device that granted them.
+Tools keep saved passwords and private keys out of responses. Clients can read snippet code and command output, so keep secrets out of both. Reuse a `task` name across related steps to review activity by server and task. Enable **Show successful read-only tasks** to include those records. Permissions stay on the device that granted them. Disabling MCP clears temporary grants.
 
 <details>
 <summary>View the MCP server status and client permissions with sample data</summary>

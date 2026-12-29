@@ -1,0 +1,11 @@
+{
+  "Continue": "继续",
+  "Duplicate Server?": "复制服务器？",
+  "These servers will need a new sign-in method.": "以下服务器需要重新设置登录方式。",
+  "These port forwards will stop. Choose another server to use them again.": "以下转发将停止，规则会保留。重新指定服务器后即可继续使用。",
+  "Servers or identities changed. Review them again.": "服务器或身份凭证已更改，请重新核对。",
+  "Welcome to TamioX": "欢迎使用 TamioX",
+  "I have read and agree to the TamioX license.": "我已阅读并同意 TamioX 许可协议。",
+  "File transfers will continue in the background. Open any file view to check progress.": "文件传输会在后台继续。打开任意文件页即可查看进度。",
+  "Could not open the vault. Check system credential access, then retry or restore a backup.": "无法打开加密库。请检查系统凭据访问权限，然后重试或从备份恢复。"
+}

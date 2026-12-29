@@ -2,7 +2,7 @@
 //! request, but can never invoke a tool or change an initialized identity.
 use super::{label, Agent, Call, Origin};
 use crate::agent_tools;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use tauri::{AppHandle, Manager};
@@ -13,7 +13,7 @@ use tokio::{
 
 const MAX_REQUEST: u64 = 1024 * 1024;
 const HOSTS: &str = "tamio://hosts";
-const INSTRUCTIONS: &str = "TamioX manages SSH servers. Read get_activity first. Set task to the same short goal for related steps. Use list_hosts to find servers, get_metrics for live readings, run_command or run_snippet to work on them, and log_activity to report changes made outside TamioX. The user approves access. Prefer generate: true in add_identity and use the returned public key. Do not place credentials in commands, task names or activity.";
+const INSTRUCTIONS: &str = "TamioX manages SSH servers. Read get_activity first. Set task to the same short goal for related steps. Use list_hosts to find servers, get_metrics for live readings, run_command or run_snippet to work on them, and log_activity to report changes made outside TamioX. All tools and server reads require approval. Requests expire after 120 seconds in the approval queue. Keep JSON lines within 1 MiB including the newline, with at most 8 outstanding calls per connection. Prefer generate: true in add_identity and use the returned public key. Do not place credentials in commands, task names or activity.";
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -65,16 +65,24 @@ fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
     }
     let result = match method {
         "initialize" => {
-            if client.is_some() {
-                return Action::Reply(error(&id, -32600, "Already initialized"));
-            }
-            let Some(name) = params["clientInfo"]["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 256 && label(s))
-            else {
-                return invalid();
+            let name = match &params["clientInfo"]["name"] {
+                // Older clients may omit their name. Keep this identity
+                // distinct and never issue a reusable grant for it.
+                Value::Null
+                    if params["clientInfo"].is_null() || params["clientInfo"].is_object() =>
+                {
+                    ""
+                }
+                Value::String(name) if name.len() <= 256 && label(name) => name.trim(),
+                _ => return invalid(),
             };
+            if client.as_deref().is_some_and(|existing| existing != name) {
+                return Action::Reply(error(
+                    &id,
+                    -32600,
+                    "Client identity cannot change after initialization",
+                ));
+            }
             *client = Some(name.to_owned());
             let version = params["protocolVersion"]
                 .as_str()
@@ -93,13 +101,13 @@ fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
             })
         }
         "ping" => json!({}),
-        _ if client.is_none() => return Action::Reply(error(&id, -32002, "Initialize first")),
         "tools/list" => agent_tools::tools(),
         "resources/list" => json!({"resources":[{
             "uri":HOSTS,"name":"Servers","description":"Saved SSH servers without credentials",
             "mimeType":"application/json"
         }]}),
         "resources/templates/list" => json!({"resourceTemplates":[]}),
+        _ if client.is_none() => return Action::Reply(error(&id, -32002, "Initialize first")),
         "resources/read" => {
             if params["uri"] != HOSTS {
                 return Action::Reply(error(&id, -32002, "Unknown resource"));
@@ -136,6 +144,28 @@ fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
     Action::Reply(response(&id, result))
 }
 
+// read_until may stop at the byte limit in the middle of an oversized
+// frame. Discard its entire suffix, including anything that looks like RPC.
+fn frame(line: &[u8], discarding: &mut bool, client: &mut Option<String>) -> Action {
+    let oversized = line.len() as u64 > MAX_REQUEST;
+    if *discarding || oversized {
+        let first = !*discarding;
+        *discarding = !line.ends_with(b"\n");
+        if first {
+            return Action::Reply(error(
+                &Value::Null,
+                -32600,
+                "Request exceeds 1 MiB including newline",
+            ));
+        }
+        return Action::Ignore;
+    }
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Action::Ignore;
+    }
+    parse(line, client)
+}
+
 fn output(id: &Value, resource: bool, result: Result<Value>) -> Value {
     if resource {
         return match result {
@@ -148,7 +178,10 @@ fn output(id: &Value, resource: bool, result: Result<Value>) -> Value {
             Err(_) => error(id, -32000, "Resource unavailable or access denied"),
         };
     }
-    let failed = result.is_err();
+    // A saved rule remains usable after a failed start. Preserve its ID so
+    // callers can retry the start without creating a duplicate rule.
+    let failed = result.is_err()
+        || matches!(&result, Ok(value) if value["saved"] == true && value["state"] == "failed");
     let text = match result {
         Ok(value) => value.to_string(),
         Err(error) => error.to_string(),
@@ -203,6 +236,7 @@ pub(super) async fn serve(
     let mut jobs = JoinSet::<(String, Value)>::new();
     let mut line = Vec::new();
     let mut drain = false;
+    let mut discarding = false;
     while !drain || !jobs.is_empty() {
         let reply = tokio::select! {
             finished = jobs.join_next(), if !jobs.is_empty() => {
@@ -215,19 +249,14 @@ pub(super) async fn serve(
                 if read? == 0 || drain {
                     break;
                 }
-                ensure!(line.len() as u64 <= MAX_REQUEST, "Request too large");
                 input.set_limit(MAX_REQUEST + 1);
-                if line == b"\0\n" {
+                if !discarding && line == b"\0\n" {
                     session.close_input();
                     line.clear();
                     drain = true;
                     continue;
                 }
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    line.clear();
-                    continue;
-                }
-                let action = parse(&line, &mut client);
+                let action = frame(&line, &mut discarding, &mut client);
                 line.clear();
                 match action {
                     Action::Ignore => continue,
@@ -244,7 +273,7 @@ pub(super) async fn serve(
                         if session.pending.contains_key(&key) {
                             error(&id, -32600, "Duplicate request ID")
                         } else if session.pending.len() >= 8 {
-                            error(&id, -32000, "Too many pending requests")
+                            error(&id, -32000, "At most 8 pending requests per connection. Wait for a reply and retry.")
                         } else if let Ok(permit) = agent.workers.clone().try_acquire_owned() {
                             let call = Arc::new(Call::new(generation));
                             session.pending.insert(key.clone(), call.clone());
@@ -258,7 +287,7 @@ pub(super) async fn serve(
                             });
                             continue;
                         } else {
-                            error(&id, -32000, "Server busy")
+                            error(&id, -32000, "All 32 server workers are busy. Wait for a reply and retry.")
                         }
                     }
                 }
@@ -281,6 +310,61 @@ mod tests {
 
     fn rpc(client: &mut Option<String>, message: Value) -> Action {
         parse(&message.to_string().into_bytes(), client)
+    }
+
+    #[test]
+    fn a_saved_but_failed_port_forward_is_an_error_with_a_retryable_id() {
+        let saved = json!({"saved":true, "id":"rule", "state":"failed", "error":"Could not start"});
+        let reply = output(&json!(17), false, Ok(saved.clone()));
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], saved.to_string());
+        let normal = output(&json!(18), false, Ok(json!({"state":"failed"})));
+        assert_eq!(normal["result"]["isError"], false);
+    }
+
+    #[test]
+    fn legacy_handshakes_allow_retries_but_do_not_change_identity() {
+        let mut client = None;
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert!(
+            matches!(rpc(&mut client, ping), Action::Reply(v) if v["result"]["tools"].is_array())
+        );
+        let call =
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_hosts"}});
+        assert!(matches!(rpc(&mut client, call), Action::Reply(v) if v["error"]["code"] == -32002));
+        let mut init = json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"unknown"}});
+        for _ in 0..2 {
+            assert!(
+                matches!(rpc(&mut client, init.clone()), Action::Reply(v) if v["result"]["protocolVersion"] == "2025-06-18")
+            );
+        }
+        assert_eq!(client.as_deref(), Some(""));
+        init["params"]["clientInfo"] = json!({"name":"changed"});
+        assert!(matches!(rpc(&mut client, init), Action::Reply(v) if v["error"]["code"] == -32600));
+        assert_eq!(client.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn oversized_frames_report_once_and_resume_at_the_next_complete_line() {
+        let mut discarding = false;
+        let mut client = None;
+        let bytes = vec![b'x'; MAX_REQUEST as usize + 1];
+        assert!(
+            matches!(frame(&bytes, &mut discarding, &mut client), Action::Reply(v) if v["error"]["code"] == -32600)
+        );
+        assert!(matches!(
+            frame(&bytes, &mut discarding, &mut client),
+            Action::Ignore
+        ));
+        let suffix = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+        assert!(matches!(
+            frame(suffix, &mut discarding, &mut client),
+            Action::Ignore
+        ));
+        assert!(client.is_none());
+        assert!(
+            matches!(frame(suffix, &mut discarding, &mut client), Action::Reply(v) if v["result"].is_object())
+        );
     }
 
     #[test]

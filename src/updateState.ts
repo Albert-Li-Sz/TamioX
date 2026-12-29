@@ -5,7 +5,14 @@ export type UpdatePackage = {
   sha256: string
   ready: boolean
 }
-export type Update = { version: string; notes: string; packages: UpdatePackage[] }
+export type Update = {
+  version: string
+  notes: string
+  notesTruncated: boolean
+  packages: UpdatePackage[]
+  signed: boolean
+  canInstallOnQuit: boolean
+}
 type Status = { current: string; automatic: boolean; release: Update | null }
 type Backend = {
   status(): Promise<Status>
@@ -13,6 +20,7 @@ type Backend = {
   download(name: string, progress: (bytes: number) => void): Promise<void>
   cancel(): Promise<void>
   open(name: string, reveal: boolean): Promise<void>
+  installOnQuit(name: string, expected: string): Promise<void>
 }
 
 type Preferences = {
@@ -25,10 +33,12 @@ type Preferences = {
 }
 type View = Status & {
   prefs: Preferences
-  busy: "" | "checking" | "downloading" | "cancelling" | "opening"
+  busy: "" | "checking" | "downloading" | "cancelling" | "opening" | "installing"
   received: number
   error: string
   upToDate: boolean
+  dialog: boolean
+  installOnQuit: boolean
 }
 type StorageAccess = Pick<Storage, "getItem" | "setItem">
 const storageKey = "tamiox.updates"
@@ -37,14 +47,19 @@ const day = 86_400_000
 function preferences(storage: StorageAccess): Preferences {
   const defaults = { checks: false, downloads: false, format: "", current: "", offered: "", last: 0 }
   try {
-    const data = JSON.parse(storage.getItem(storageKey) || "{}")
+    const saved = storage.getItem(storageKey)
+    // A missing record is a fresh install. Keep an explicit opt-out, and
+    // avoid starting network requests when the old settings are unreadable.
+    if (saved === null) return { ...defaults, checks: true }
+    const data = JSON.parse(saved)
+    if (!data || typeof data !== "object" || Array.isArray(data)) return defaults
     return {
-      checks: data.checks === true,
+      checks: data.checks === true || !("checks" in data),
       downloads: data.downloads === true,
       format: data.format === "appimage" || data.format === "deb" ? data.format : "",
       current: typeof data.current === "string" ? data.current : "",
       offered: typeof data.offered === "string" && /^\d+\.\d+\.\d+$/.test(data.offered) ? data.offered : "",
-      last: Number.isSafeInteger(data.last) && data.last > 0 ? data.last : 0,
+      last: Number.isSafeInteger(data.last) && data.last > 0 && data.last <= 8.64e15 ? data.last : 0,
     }
   } catch {
     return defaults
@@ -56,8 +71,18 @@ export function selectedPackage(view: View) {
   return packages?.find((p) => p.format === view.prefs.format) ?? packages?.[0]
 }
 
+export function relativeCheckTime(last: number, locale: string, now = Date.now()) {
+  const minutes = Math.max(0, Math.floor((now - last) / 60_000))
+  const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" })
+  if (!minutes) return relative.format(0, "second")
+  if (minutes < 60) return relative.format(-minutes, "minute")
+  if (minutes < 1440) return relative.format(-Math.floor(minutes / 60), "hour")
+  return relative.format(-Math.floor(minutes / 1440), "day")
+}
+
 // The menu, sidebar and Settings must share an in-flight operation even if the
-// user changes pages. Only an explicit call to open() can launch a package.
+// user changes pages. Opening a package or installing a specific version
+// requires a separate action, even if background downloads are enabled.
 export function createUpdateCenter(backend: Backend, storage: StorageAccess, now = Date.now) {
   let view: View = {
     current: "",
@@ -68,20 +93,27 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     received: 0,
     error: "",
     upToDate: false,
+    dialog: false,
+    installOnQuit: false,
   }
   const subscribers = new Set<() => void>()
   const snapshot = () => view
+  let storageError = ""
   function set(patch: Partial<View>) {
     view = { ...view, ...patch }
+    if (!view.error) view.error = storageError
     for (const listener of subscribers) listener()
   }
   function save(patch: Partial<Preferences>) {
     const prefs = { ...view.prefs, ...patch }
     try {
       storage.setItem(storageKey, JSON.stringify(prefs))
-      set({ prefs })
+      const error = view.error === storageError ? "" : view.error
+      storageError = ""
+      set({ prefs, error })
     } catch {
-      set({ prefs, error: "Update preferences could not be saved." })
+      storageError = "Update preferences could not be saved."
+      set({ prefs })
     }
   }
   let initial: Promise<void> | undefined
@@ -112,22 +144,29 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     const last = view.prefs.last
     if (
       scheduled &&
-      (!view.automatic ||
+      (view.installOnQuit ||
+        !view.automatic ||
         !view.prefs.checks ||
         now() < retryAfter ||
         (last && now() >= last && now() - last < day))
     )
       return
+    const planned = view.installOnQuit ? selectedPackage(view) : undefined
     set({ busy: "checking", error: "", upToDate: false })
     try {
       const release = await backend.check()
       retryAfter = 0
       save({ offered: release?.version ?? "", last: now() })
-      set({ busy: "", release, upToDate: !release })
+      const item = selectedPackage({ ...view, release })
+      const installOnQuit = !!(
+        planned && release?.signed && release.canInstallOnQuit && item?.ready &&
+        item.name === planned.name && item.sha256 === planned.sha256
+      )
+      set({ busy: "", release, upToDate: !release, installOnQuit })
       if (autoDownload()) await download()
     } catch (e) {
       retryAfter = now() + 3_600_000
-      set({ busy: "", release: null, error: String(e) })
+      set({ busy: "", release: null, installOnQuit: false, error: String(e) })
     }
   }
   async function download() {
@@ -160,12 +199,31 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     set({ busy: "opening", error: "" })
     try {
       await backend.open(item.name, reveal)
-      set({ busy: "" })
+      set({ busy: "", installOnQuit: reveal && view.installOnQuit })
     } catch (e) {
       // A previously verified package may have been moved or changed. Ask
       // the backend whether another download is required before retrying.
       const status = await backend.status().catch(() => ({ release: null }))
-      set({ busy: "", release: status.release, error: String(e) })
+      set({ busy: "", release: status.release, installOnQuit: false, error: String(e) })
+    }
+  }
+  function canInstall() {
+    const item = selectedPackage(view)
+    return view.release?.signed && view.release.canInstallOnQuit && item?.ready && item.format === "dmg"
+  }
+  async function prepareQuit() {
+    if (!view.installOnQuit) return
+    if (view.busy) throw "An update operation is already in progress."
+    const item = selectedPackage(view)
+    if (!item || !canInstall()) return
+    set({ busy: "installing", error: "" })
+    try {
+      await backend.installOnQuit(item.name, item.sha256)
+      set({ busy: "", installOnQuit: false })
+    } catch (error) {
+      const status = await backend.status().catch(() => ({ release: null }))
+      set({ busy: "", release: status.release, installOnQuit: false, error: String(error) })
+      throw error
     }
   }
   return {
@@ -179,15 +237,26 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     download,
     cancel,
     open,
+    prepareQuit,
+    setInstallOnQuit(installOnQuit: boolean) {
+      if (!view.busy && canInstall()) set({ installOnQuit })
+    },
+    showDialog(refresh = false) {
+      set({ dialog: true })
+      if (refresh) return check()
+    },
+    closeDialog() {
+      set({ dialog: false })
+    },
     choose(format: string) {
       if (!view.busy && view.release?.packages.some((p) => p.format === format)) {
+        set({ error: "", installOnQuit: false })
         save({ format })
-        set({ error: "" })
       }
     },
     setChecks(checks: boolean) {
       if (!view.automatic) return
-      save({ checks, downloads: checks && view.prefs.downloads })
+      save({ checks })
       if (checks) void check(true)
     },
     setDownloads(downloads: boolean) {

@@ -78,6 +78,18 @@ test("snippets support natural group order, free text search and safe command en
   assert.equal(terminalCommand(" \r\n "), "")
 })
 
+test("snippet search keeps exact groups and matches a single user-facing field", () => {
+  const draft = {
+    id: "internal-id", name: "Build", comment: "daily report", code: "", group: " Ops ", symbol: "trash",
+  }
+  const snippets = [draft, { ...draft, group: "Ops", name: "Other", comment: "" }]
+  assert.deepEqual(snippetGroups(snippets, "DAILY Rep"), [[" Ops ", [draft]]])
+  assert.equal(snippetGroups(snippets, "ops").length, 2)
+  for (const query of ["build daily", "internal-id", "trash", "daily  report"]) {
+    assert.deepEqual(snippetGroups(snippets, query), [])
+  }
+})
+
 test("only the latest OSC 52 write can be approved and dismissal silences requests for 30 seconds", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] })
   let answer

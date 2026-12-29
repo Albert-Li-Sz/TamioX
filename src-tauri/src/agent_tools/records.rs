@@ -54,12 +54,13 @@ fn resolve<'a, T>(
 }
 
 pub(super) fn host<'a>(vault: &'a Vault, name: &str) -> Result<&'a Host> {
+    let exact = vault.catalog.hosts.iter().any(|h| h.address == name);
     resolve(
         &vault.catalog.hosts,
         name,
         "server",
         |h| &h.id,
-        |h| equal(&h.name, name) || equal(&h.address, name),
+        |h| equal(&h.name, name) || h.address == name || (!exact && equal(&h.address, name)),
     )
 }
 
@@ -163,7 +164,11 @@ pub(super) fn matching_hosts<'a>(vault: &'a Vault, args: &Value) -> Vec<&'a Host
                     &[
                         &h.address,
                         &h.port.to_string(),
-                        &h.username,
+                        if args["include_username"] == true {
+                            &h.username
+                        } else {
+                            ""
+                        },
                         &h.name,
                         &h.group,
                         &h.banner,
@@ -227,7 +232,7 @@ fn key_type(key: &str) -> Option<&'static str> {
         "ssh-ed25519" => Some("ed25519"),
         "ssh-rsa" => Some("rsa"),
         "ssh-dss" => Some("dsa"),
-        prefix if prefix.starts_with("ecdsa-") => Some("ecdsa"),
+        prefix if prefix == "ecdsa" || prefix.starts_with("ecdsa-") => Some("ecdsa"),
         _ => None,
     }
 }
@@ -243,9 +248,14 @@ pub(super) fn users<'a>(vault: &'a Vault, i: &Identity) -> Vec<&'a Host> {
 
 pub(super) fn identity_info(vault: &Vault, i: &Identity) -> Value {
     let public = public_key(i);
+    let kind = public.as_deref().and_then(key_type).or_else(|| {
+        keys::key_algorithm(vault, &i.id)
+            .as_deref()
+            .and_then(key_type)
+    });
     let used_by = users(vault, i).iter().map(|h| &h.name).collect::<Vec<_>>();
     json!({"id":i.id,"name":i.name,"group":i.group,"kind":auth_name(&i.auth),
-        "keyType":public.as_deref().and_then(key_type),"publicKey":public,"usedBy":used_by})
+        "keyType":kind,"publicKey":public,"usedBy":used_by})
 }
 
 fn shared_identity<'a>(vault: &'a Vault, h: &Host) -> Option<&'a Identity> {
@@ -268,11 +278,17 @@ pub(super) fn username<'a>(vault: &'a Vault, h: &'a Host) -> &'a str {
 pub(super) fn host_info(vault: &Vault, h: &Host) -> Value {
     let identity = shared_identity(vault, h);
     let auth = identity.map(|i| &i.auth).unwrap_or(&h.auth);
+    let kind = if matches!(auth, Auth::Key | Auth::Agent) {
+        let id = identity.map_or(&h.id, |i| &i.id);
+        keys::key_algorithm(vault, id).as_deref().and_then(key_type)
+    } else {
+        None
+    };
     json!({
         "id":h.id,"name":h.name,"address":h.address,"port":h.port,
         "username":username(vault,h),"group":h.group,"tags":tags(h).collect::<Vec<_>>(),"comment":h.comment,
         "auth":auth_name(auth),"identity":identity.map(|i| &i.name),
-        "keyType":identity.and_then(public_key).as_deref().and_then(key_type),
+        "keyType":kind,
         "lastConnected":timestamp(h.last_used),"proxyCommand":h.proxy
     })
 }
@@ -284,8 +300,8 @@ pub(super) fn forward_info(vault: &Vault, f: &Forward, status: Option<&Status>) 
         .filter(|_| active)
         .unwrap_or(f.listen);
     json!({
-        "id":f.id,"host":vault.host(&f.host).ok().map(|h| &h.name),
-        "direction":if f.remote {"remote"} else {"local"},"bindPort":port,
+        "id":f.id,"host":vault.host(&f.host).ok().map(|h| &h.name),"hostID":f.host,
+        "direction":if f.remote {"remote"} else {"local"},"bindPort":port,"configuredBindPort":f.listen,
         "targetHost":f.destination,"targetPort":f.port,"running":active,
         "state":status.map(|s| s.state).unwrap_or(Stage::Stopped),
         "error":status.and_then(|s| s.error.as_ref())

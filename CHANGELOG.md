@@ -5,6 +5,32 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Review the license on first launch.** The welcome screen shows the TamioX MITNC-1.1 terms and records acceptance on this device.
+- **Check previously imported SSH configurations.** Review changes to included files, aliases and jump routes before importing again. Local commands still need explicit permission.
+- **Recover an inaccessible vault.** Start with a temporary in-memory vault or restore an encrypted backup into a separate vault. Review changes, host fingerprints and optional data before restoring.
+- **Control migration from Tamio.** Select individual records, review updates and deletions, and approve matching startup commands separately. Recheck shared-folder changes and conflicts before syncing.
+- **Display terminal graphics.** Use directly transmitted Kitty images, indexed colors, animation, Unicode placeholders and relative placement alongside SIXEL and iTerm images. Configure separate main and alternate screen budgets.
+- **Review updates in a dedicated dialog.** Distribution builds verify a signed checksum manifest. Eligible signed Mac installations can install a verified update on quit with one-time consent.
+
+### Changed
+
+- **Check startup snippets before upgrading.** Each successful SSH reconnect runs the enabled startup snippet again. Opening a container shell or logs can also run the host snippet. Unlink commands that must only run once.
+- **Keep terminal context across reconnects.** Retain scrollback, show the retry countdown and buffer limited input during connection. Inserting a multiline snippet without running it requires bracketed paste.
+- **Navigate large workspaces more easily.** Keep page searches, identity drafts and selection across navigation, render visible server cards on demand and adapt the sidebar to Mac list size preferences.
+- **Inspect live systems in more detail.** Share monitor samples, review process and container status, and distinguish an empty list from a failed or timed-out sample.
+- **Review MCP access and activity.** Inspect client permissions, revoke grants and review per-server actions grouped by task. Cancellation and sensitive output filtering stay enabled.
+- **Inspect the impact of login changes.** Saved passwords remain hidden. Review affected servers before changing an identity or deleting it. Servers that lose an identity require new login details.
+
+### Fixed
+
+- **Close the intended session.** The row close button only closes that row or group, even during multi-selection. Batch close is explicit. Return to the previous management page when the visible session closes.
+- **Keep port forwarding rules when deleting a server.** Stop affected tunnels and clear the old host binding. Choose a new server before restarting a rule.
+- **Keep transfers running when a file tab closes.** Reopen Files to inspect the queue. Quitting the application still stops transfers and waits for cleanup.
+- **Review file conflicts before writing.** Recheck queued sources and replacement targets, merge remote directories without removing unrelated entries and preserve executable permissions when saving remote edits.
+- **Respect terminal and system shortcuts.** Leave Mac Control combinations to the terminal, keep search and snippet controls per session and avoid cutting off long labels.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

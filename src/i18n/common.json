@@ -12,7 +12,7 @@
   "Check identity details": "请检查身份信息。",
   "Invalid proxy command": "代理命令无效。",
   "Invalid imported server": "导入的服务器配置无效。",
-  "Enter a name and command": "请输入名称和命令。",
+  "Enter a snippet name.": "请输入代码片段名称。",
   "Snippet not found": "找不到该代码片段。",
   "Server changed.": "服务器配置已更改。",
   "Servers or port forwards changed. Review them again.": "服务器或端口转发规则已更改，请重新核对。",

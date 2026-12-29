@@ -1,0 +1,23 @@
+{
+  "Add Identity": "添加身份凭证",
+  "Add Key": "添加密钥",
+  "Changes to credentials or automatic sign-in order may unpin these servers.": "登录凭据或自动登录顺序的变化可能会取消固定以下服务器。",
+  "Clear the saved passphrase": "清除已保存的私钥口令",
+  "Discard the generated key?": "放弃刚生成的密钥？",
+  "Ed25519, RSA and ECDSA keys work in OpenSSH or PEM format.": "支持 OpenSSH 或 PEM 格式的 Ed25519、RSA 和 ECDSA 密钥。",
+  "New Key": "新建密钥",
+  "New SSH Key": "新建 SSH 密钥",
+  "No usable identities. Check usernames and device approvals.": "没有可用的身份凭证。请检查用户名和本机授权。",
+  "Paste one complete OpenSSH or PEM private key, or enter its absolute path.": "请粘贴一把完整的 OpenSSH 或 PEM 私钥，或输入私钥文件的绝对路径。",
+  "Private keys must be at most 1 MiB.": "私钥不能超过 1 MiB。",
+  "Review pinned servers": "核对已固定的服务器",
+  "Review this agent socket and choose Refresh to list its keys.": "请核对代理套接字，再点「刷新」列出密钥。",
+  "Save within 30 minutes. Unsaved keys expire.": "请在 30 分钟内保存。未保存的密钥将在到期后清除。",
+  "Select one key to limit sign-in to that key.": "选定一把密钥后，登录时将仅使用该密钥。",
+  "Shared identity": "共享身份",
+  "Sign in as": "将登录到",
+  "Up to 1 MiB. Encrypted OpenSSH keys support 1 to 4,096 bcrypt rounds.": "文件上限为 1 MiB。加密 OpenSSH 密钥的 bcrypt 迭代次数须在 1 到 4096 之间。",
+  "Use SSH keys and passwords on any server, as any user.": "SSH 密钥和密码可供多台服务器上的不同用户共用。",
+  "You cannot recover this unsaved key, even if you copied its public key.": "即使已拷贝公钥，也无法恢复这把尚未保存的密钥。",
+  "{count} more servers": "还有 {count} 台服务器"
+}

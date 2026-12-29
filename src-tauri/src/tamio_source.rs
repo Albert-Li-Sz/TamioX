@@ -1,49 +1,72 @@
 //! Read the original Tamio 0.3.3 release's local store on explicit import.
 
-use crate::tamio_import::TamioData;
+use crate::tamio_import::{ImportOptions, TamioData};
 use anyhow::Result;
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn load_local(_allow_legacy: bool) -> Result<TamioData> {
+pub(crate) fn load_local(_options: &ImportOptions) -> Result<TamioData> {
     anyhow::bail!("Direct import from Tamio requires macOS.")
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn load_local(allow_legacy: bool) -> Result<TamioData> {
+pub(crate) fn load_local(options: &ImportOptions) -> Result<TamioData> {
     use anyhow::{anyhow, ensure, Context};
     use std::io::{ErrorKind, Read};
     use zeroize::Zeroizing;
 
     // Never take a path or Keychain account from the webview. The Swift app
     // uses standard UserDefaults and a generic password in the login keychain.
-    let path = std::env::home_dir()
-        .context(local::UNREADABLE)?
-        .join("Library/Preferences/sb.moe.tamio.plist");
-    let file = std::fs::File::open(path).map_err(|err| match err.kind() {
-        ErrorKind::NotFound => anyhow!(local::NOT_FOUND),
-        _ => anyhow!(local::UNREADABLE),
-    })?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow!(local::UNREADABLE))?;
-    ensure!(
-        bytes.len() <= 32 * 1024 * 1024,
-        "Tamio data is too large to import."
-    );
-    let loaded = local::read_selected(&bytes, allow_legacy, || {
-        keyring::Entry::new("sb.moe.tamio.kcAccess", "sb.moe.tamio.MasterCrypto")
-            .and_then(|entry| entry.get_secret())
-            .map(Zeroizing::new)
-            .map_err(|_| anyhow!("Allow access to the Tamio key in Keychain and try again."))
-    })?;
-    let mut data = decode(loaded.groups)?;
-    data.legacy = loaded.legacy;
-    data.pinned = loaded
-        .pinned
-        .into_iter()
-        .filter_map(|id| crate::tamio_import::normalized(&id))
-        .collect();
+    let home = std::env::home_dir().context(local::UNREADABLE)?;
+    let read = |path: &str, limit: usize| -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = home.join(path);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => anyhow::bail!(local::UNREADABLE),
+        };
+        ensure!(
+            metadata.len() <= limit as u64,
+            "Tamio data is too large to import."
+        );
+        let mut bytes = Zeroizing::new(Vec::new());
+        std::fs::File::open(path)
+            .and_then(|f| f.take((limit + 1) as u64).read_to_end(&mut bytes))
+            .map_err(|_| anyhow!(local::UNREADABLE))?;
+        ensure!(bytes.len() <= limit, "Tamio data is too large to import.");
+        Ok(Some(bytes))
+    };
+    let mut data = if options.groups().contains(&true) || options.known_hosts || options.preferences
+    {
+        // UserDefaults can include several independently encrypted groups and
+        // old recovery copies. Only decrypt the groups selected for this batch.
+        let bytes = read("Library/Preferences/sb.moe.tamio.plist", 128 * 1024 * 1024)?
+            .context(local::NOT_FOUND)?;
+        let loaded = local::read_selected(&bytes, options, || {
+            keyring::Entry::new("sb.moe.tamio.kcAccess", "sb.moe.tamio.MasterCrypto")
+                .and_then(|entry| entry.get_secret())
+                .map(Zeroizing::new)
+                .map_err(|_| anyhow!("Allow access to the Tamio key in Keychain and try again."))
+        })?;
+        let mut data = decode(loaded.groups)?;
+        data.legacy = loaded.legacy;
+        data.extras = loaded.extras;
+        data.pinned = loaded
+            .pinned
+            .into_iter()
+            .filter_map(|id| crate::tamio_import::normalized(&id))
+            .collect();
+        data
+    } else {
+        TamioData::default()
+    };
+    if options.activity && !data.legacy {
+        if let Some(bytes) = read(
+            "Library/Application Support/sb.moe.tamio/agent-activity.json",
+            32 * 1024 * 1024,
+        )? {
+            data.extras.activity = serde_json::from_slice(&bytes).map_err(|_| anyhow!("Could not read Tamio activity. Deselect activity to import the other categories."))?;
+        }
+    }
     Ok(data)
 }
 
@@ -58,9 +81,11 @@ fn decode(groups: local::Groups) -> Result<TamioData> {
 
 #[cfg(any(target_os = "macos", test))]
 mod local {
+    use crate::{tamio_import::ImportOptions, tamio_sync::Extras};
     use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
     use anyhow::{anyhow, ensure, Result};
-    use serde::Deserialize;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::{json, Value};
     use zeroize::Zeroizing;
 
     pub(super) const NOT_FOUND: &str = "No local Tamio data found.";
@@ -71,23 +96,76 @@ mod local {
     const NONCE: usize = 12;
     const TAG: usize = 16;
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Preferences {
-        machine_group_encrypted: Option<plist::Data>,
-        identity_group_encrypted: Option<plist::Data>,
-        snippet_group_encrypted: Option<plist::Data>,
-        port_forward_encrypted: Option<plist::Data>,
-        #[serde(default, rename = "sb.moe.tamio.menubarMachines")]
-        pinned: Vec<String>,
-    }
-
     pub(super) type Groups = [Option<Zeroizing<Vec<u8>>>; 4];
 
     pub(super) struct Loaded {
         pub(super) groups: Groups,
         pub(super) legacy: bool,
         pub(super) pinned: Vec<String>,
+        pub(super) extras: Extras,
+    }
+
+    // Adapt the local defaults to the same narrow preference allowlist and
+    // key validation used for a user-supplied sync file.
+    fn extra_records(prefs: &plist::Dictionary, options: &ImportOptions) -> Result<Extras> {
+        let mut extras = Extras::default();
+        if options.known_hosts {
+            if let Some(keys) = prefs.get("sb.moe.tamio.knownHosts") {
+                for (name, line) in keys.as_dictionary().ok_or_else(|| anyhow!(UNREADABLE))? {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    extras.known_hosts.insert(
+                        id.clone(),
+                        json!({"value":{"id":id,"name":name,"line":line.as_string()}}),
+                    );
+                }
+            }
+        }
+        if options.preferences {
+            for suffix in [
+                "appearance",
+                "terminalFontSize",
+                "disableConformation",
+                "files.showsHidden",
+                "timeout",
+                "liveStatus",
+                "monitorInterval",
+                "ghosttyConfiguration.v1",
+            ] {
+                let Some(v) = prefs.get(&format!("sb.moe.tamio.{suffix}")) else {
+                    continue;
+                };
+                let value = match suffix {
+                    "appearance" => json!({"string":{"_0":v.as_string()}}),
+                    "terminalFontSize" | "timeout" | "monitorInterval" => {
+                        json!({"int":{"_0":v.as_signed_integer()}})
+                    }
+                    "ghosttyConfiguration.v1" => {
+                        let bytes = v
+                            .as_data()
+                            .filter(|b| b.len() <= 512 * 1024)
+                            .ok_or_else(|| anyhow!(UNREADABLE))?;
+                        let storage: Value =
+                            serde_json::from_slice(bytes).map_err(|_| anyhow!(UNREADABLE))?;
+                        ensure!(
+                            storage["version"] == 1 && storage["document"]["overrides"].is_object(),
+                            UNREADABLE
+                        );
+                        json!({"data":{"_0":STANDARD.encode(serde_json::to_vec(&storage["document"])?)}})
+                    }
+                    _ => json!({"bool":{"_0":v.as_boolean()}}),
+                };
+                add_setting(&mut extras, suffix.trim_end_matches(".v1"), value);
+            }
+        }
+        Ok(extras)
+    }
+
+    fn add_setting(extras: &mut Extras, suffix: &str, value: Value) {
+        let id = uuid::Uuid::new_v4().to_string();
+        extras.preferences.insert(
+            id.clone(),
+            json!({"value":{"id":id,"key":format!("sb.moe.tamio.{suffix}"),"value":value}}),
+        );
     }
 
     #[cfg(test)]
@@ -95,32 +173,65 @@ mod local {
         bytes: &[u8],
         get_master: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
     ) -> Result<Groups> {
-        Ok(read_selected(bytes, false, get_master)?.groups)
+        Ok(read_selected(bytes, &ImportOptions::default(), get_master)?.groups)
     }
 
     pub(super) fn read_selected(
         bytes: &[u8],
-        allow_legacy: bool,
+        options: &ImportOptions,
         get_master: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
     ) -> Result<Loaded> {
-        let prefs: Preferences = plist::from_bytes(bytes).map_err(|_| anyhow!(UNREADABLE))?;
-        let mut groups = [
-            prefs.machine_group_encrypted,
-            prefs.identity_group_encrypted,
-            prefs.snippet_group_encrypted,
-            prefs.port_forward_encrypted,
-        ]
-        .map(|data| data.map(|d| Zeroizing::new(Vec::from(d))));
+        let mut prefs = plist::Value::from_reader(std::io::Cursor::new(bytes))
+            .ok()
+            .and_then(plist::Value::into_dictionary)
+            .ok_or_else(|| anyhow!(UNREADABLE))?;
+        let mut extras = extra_records(&prefs, options)?;
+        let pinned = prefs
+            .remove("sb.moe.tamio.menubarMachines")
+            .and_then(plist::Value::into_array)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(plist::Value::into_string)
+            .collect();
+        let mut groups: [Option<Zeroizing<Vec<u8>>>; 5] = Default::default();
+        let [hosts, identities, snippets, forwards] = options.groups();
+        for (slot, (selected, key)) in groups.iter_mut().zip([
+            (hosts, "machineGroupEncrypted"),
+            (identities, "identityGroupEncrypted"),
+            (snippets, "snippetGroupEncrypted"),
+            (forwards, "portForwardEncrypted"),
+            (options.preferences, "openInterfaceAutomatically"),
+        ]) {
+            if !selected {
+                continue;
+            }
+            if let Some(value) = prefs.remove(key) {
+                let bytes = value.into_data().ok_or_else(|| anyhow!(UNREADABLE))?;
+                ensure!(
+                    bytes.len() <= 32 * 1024 * 1024,
+                    "Tamio data is too large to import. Select fewer categories."
+                );
+                *slot = Some(Zeroizing::new(bytes));
+            }
+        }
 
         // Don't prompt for Keychain access if there is nothing we can read.
-        ensure!(groups.iter().any(Option::is_some), NOT_FOUND);
+        if groups.iter().all(Option::is_none) {
+            ensure!(extras.len() > 0 || options.activity, NOT_FOUND);
+            return Ok(Loaded {
+                groups: Default::default(),
+                legacy: false,
+                pinned,
+                extras,
+            });
+        }
         let mut legacy = false;
         for data in groups.iter().flatten() {
             if data.starts_with(PREFIX) {
                 ensure!(data.len() >= PREFIX.len() + NONCE + TAG, UNVERIFIED);
             } else {
                 ensure!(
-                    allow_legacy
+                    options.allow_legacy
                         && !data.starts_with(b"RGCM")
                         && !data.is_empty()
                         && data.len().is_multiple_of(16),
@@ -158,10 +269,20 @@ mod local {
             };
             *group = Zeroizing::new(plain);
         }
+        let [hosts, identities, snippets, forwards, open] = groups;
+        if let Some(open) = open {
+            let enabled: bool = plist::from_bytes(&open).map_err(|_| anyhow!(UNREADABLE))?;
+            add_setting(
+                &mut extras,
+                "openInterfaceAutomatically",
+                json!({"bool":{"_0":enabled}}),
+            );
+        }
         Ok(Loaded {
-            groups,
+            groups: [hosts, identities, snippets, forwards],
             legacy,
-            pinned: prefs.pinned,
+            pinned,
+            extras,
         })
     }
 
@@ -241,6 +362,70 @@ mod local {
         }
 
         #[test]
+        fn batch_selection_skips_unreadable_groups_without_keychain_access() -> Result<()> {
+            let mut prefs = plist::Dictionary::new();
+            prefs.insert("identityGroupEncrypted".into(), "damaged".into());
+            prefs.insert(
+                "machineGroupEncrypted".into(),
+                plist::Value::Data(PREFIX.to_vec()),
+            );
+            prefs.insert("sb.moe.tamio.disableConformation".into(), true.into());
+            prefs.insert("sb.moe.tamio.appearance".into(), "dark".into());
+            prefs.insert("sb.moe.tamio.ghosttyConfiguration.v1".into(), plist::Value::Data(serde_json::to_vec(&json!({
+                "version":1,"document":{"overrides":{"font-size":["15.5"], "keybind":["ctrl+q=quit"], "minimum-contrast":["3.5"]}}
+            }))?));
+            let mut keys = plist::Dictionary::new();
+            let (_, public) = crate::keys::generate_ed25519(String::new())?;
+            keys.insert("[sample.test]:22".into(), public.into());
+            prefs.insert("sb.moe.tamio.knownHosts".into(), keys.into());
+            let mut bytes = Vec::new();
+            plist::Value::Dictionary(prefs).to_writer_binary(&mut bytes)?;
+            let options = ImportOptions {
+                hosts: Some(false),
+                identities: Some(false),
+                known_hosts: true,
+                unpaired_keys: true,
+                preferences: true,
+                ..Default::default()
+            };
+            let loaded = read_selected(&bytes, &options, || panic!("unexpected key request"))?;
+            let mut data = crate::tamio_import::TamioData::default();
+            data.extras = loaded.extras;
+            let mut vault = crate::store::Vault::default();
+            let summary = data.merge_selected(&mut vault, &options)?;
+            assert!(
+                summary.requires_review() && summary.known_hosts.contains_key("[sample.test]:22")
+            );
+            assert_eq!(summary.preferences["theme"], "dark");
+            assert_eq!(summary.preferences["confirmClose"], false);
+            assert_eq!(summary.preferences["terminal.minimum-contrast"], "3.5");
+            assert_eq!(summary.preferences["terminal.font-size"], "15.5");
+            assert!(!summary.preferences.contains_key("terminal.keybind"));
+            Ok(())
+        }
+
+        #[test]
+        fn deselecting_a_damaged_group_does_not_bypass_selected_group_checks() -> Result<()> {
+            let master = uuid::Uuid::new_v4().to_string().into_bytes();
+            let bytes = preferences(&[
+                ("machineGroupEncrypted", envelope(&master, b"valid")),
+                ("identityGroupEncrypted", PREFIX.to_vec()),
+            ]);
+            let options = ImportOptions {
+                identities: Some(false),
+                ..Default::default()
+            };
+            let loaded = read_selected(&bytes, &options, || Ok(Zeroizing::new(master)))?;
+            assert!(loaded.groups[1].is_none());
+            assert_eq!(loaded.groups[0].as_ref().unwrap().as_slice(), b"valid");
+            assert!(read_selected(&bytes, &ImportOptions::default(), || panic!(
+                "unexpected key request"
+            ))
+            .is_err());
+            Ok(())
+        }
+
+        #[test]
         fn legacy_requires_opt_in_and_cannot_bypass_authenticated_records() -> Result<()> {
             let master = uuid::Uuid::new_v4().to_string().into_bytes();
             let encrypted = openssl::symm::encrypt(
@@ -250,8 +435,15 @@ mod local {
                 b"synthetic",
             )?;
             let bytes = preferences(&[("machineGroupEncrypted", encrypted)]);
-            assert!(read_selected(&bytes, false, || panic!("unexpected key request")).is_err());
-            let opened = read_selected(&bytes, true, || Ok(Zeroizing::new(master.clone())))?;
+            assert!(read_selected(&bytes, &ImportOptions::default(), || panic!(
+                "unexpected key request"
+            ))
+            .is_err());
+            let options = ImportOptions {
+                allow_legacy: true,
+                ..Default::default()
+            };
+            let opened = read_selected(&bytes, &options, || Ok(Zeroizing::new(master.clone())))?;
             assert!(opened.legacy && opened.pinned.is_empty());
             assert_eq!(
                 opened.groups[0].as_deref().unwrap().as_slice(),
@@ -261,7 +453,7 @@ mod local {
             let mut damaged = envelope(&master, b"synthesized");
             *damaged.last_mut().unwrap() ^= 1;
             let bytes = preferences(&[("machineGroupEncrypted", damaged)]);
-            assert!(read_selected(&bytes, true, || Ok(Zeroizing::new(master))).is_err());
+            assert!(read_selected(&bytes, &options, || Ok(Zeroizing::new(master))).is_err());
             Ok(())
         }
     }

@@ -4,7 +4,59 @@ import { countryFlag, endpoint, type Catalog, type Metric } from "./model"
 import { usePreferences } from "./preferences"
 import type { Shell } from "./Terminal"
 import { reservedNativeBindings } from "./terminalKeyboard"
-import { trayEntries, trayReading } from "./trayModel"
+import { trayEntries, trayReading, trayShortcuts } from "./trayModel"
+
+function useNativeSidebar(language: string) {
+  useEffect(() => {
+    if (!desktop || !navigator.platform.startsWith("Mac")) return
+    const { dataset } = document.documentElement
+    let revision = 0
+    let blocked: boolean | undefined
+    function refresh(force = false) {
+      const hidden = !!document.querySelector("dialog[open]") || !document.querySelector(".appSidebar")
+      if (!force && blocked === hidden) return
+      blocked = hidden
+      const current = ++revision
+      void call<number>("native_sidebar", { label: t("Toggle Sidebar"), blocked }).then(
+        (mode) => {
+          if (revision !== current) return
+          dataset.nativeSidebar = String(mode > 0)
+          dataset.listSize = mode === 1 ? "small" : mode === 3 ? "large" : "medium"
+        },
+        (error) => {
+          if (revision !== current) return
+          observer.disconnect()
+          window.removeEventListener("focus", focus)
+          delete dataset.nativeSidebar
+          window.dispatchEvent(new CustomEvent("preference-error", { detail: String(error) }))
+        },
+      )
+    }
+    // Observe dialog removal as well as opening. A React unmount may remove
+    // the element before its close event could reach the document.
+    const observer = new MutationObserver((changes) => {
+      const affected = changes.some(
+        (change) =>
+          change.type === "attributes" ||
+          [...change.addedNodes, ...change.removedNodes].some(
+            (node) =>
+              node instanceof Element &&
+              (node.matches("dialog, .layout, .appSidebar") || node.querySelector("dialog, .appSidebar")),
+          ),
+      )
+      if (affected) refresh()
+    })
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["open"] })
+    const focus = () => refresh(true)
+    window.addEventListener("focus", focus)
+    refresh()
+    return () => {
+      ++revision
+      observer.disconnect()
+      window.removeEventListener("focus", focus)
+    }
+  }, [language])
+}
 
 function labels() {
   const mac = navigator.platform.startsWith("Mac")
@@ -31,13 +83,23 @@ export function useTray(
   terminalActive = false,
 ) {
   const { language, redact, theme, terminal } = usePreferences()
+  useNativeSidebar(language)
   const layout = useMemo(
     () => ({
       labels: labels(),
       theme,
       language: resolvedLanguage,
-      shortcuts: reservedNativeBindings(terminalActive ? terminal : {}),
-      ...trayEntries(catalog, shells, redact, resolvedLanguage, t, countryFlag),
+      pinOrder: catalog.pinOrder,
+      shortcuts: trayShortcuts(terminalActive, reservedNativeBindings(terminal)),
+      ...trayEntries(
+        catalog,
+        shells,
+        redact,
+        resolvedLanguage,
+        t,
+        countryFlag,
+        navigator.platform.startsWith("Mac"),
+      ),
     }),
     [catalog, shells, redact, language, theme, terminal, terminalActive],
   )

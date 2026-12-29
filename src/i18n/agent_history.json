@@ -1,0 +1,12 @@
+{
+  "Timed out": "已超时",
+  "Authorization revoked": "授权已撤销",
+  "ok": "成功",
+  "Output tail": "输出末尾",
+  "Commands, changes and reports involving this server appear here.": "涉及此服务器的命令、更改和补录操作会显示在这里。",
+  "Filter by server to see complete tasks, including steps on other servers.": "按服务器筛选会显示整个任务，包括在其他服务器上执行的步骤。",
+  "Tasks involving this server, including steps and outputs from other servers": "涉及此服务器的任务，包括其他服务器上的步骤和输出",
+  "Show successful read-only tasks ({count})": "显示已成功的只读任务（{count}）",
+  "This device keeps up to 5,000 tasks and the last 100 steps per task. Older history is removed sooner if it reaches 16 MiB.": "此设备最多保留 5,000 个任务，每个任务保留最近 100 步。活动内容达到 16 MiB 时会提前清理较早的记录。",
+  "Only read-only tasks match.": "仅有只读任务符合条件。"
+}

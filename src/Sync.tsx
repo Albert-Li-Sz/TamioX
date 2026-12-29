@@ -2,12 +2,17 @@ import { listen } from "@tauri-apps/api/event"
 import { LoaderCircle, ShieldAlert } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { call, choosePath, desktop, language, t } from "./api"
+import { visible } from "./agentModel"
 import { Modal } from "./EditorFrame"
 import { PassphraseFields, takePassphrase } from "./Passphrase"
 import messages from "./i18n/sync_ui.json"
 
 const categories = [
-  ["servers", "Servers", "Addresses, names, groups and comments."],
+  [
+    "servers",
+    "Servers",
+    "Addresses, groups, comments and links to identities and startup snippets. Review new startup commands here.",
+  ],
   [
     "identities",
     "Identities",
@@ -23,33 +28,65 @@ const categories = [
   [
     "settings",
     "Settings",
-    "Appearance, terminal preferences, sessions, hidden files, connection timeout and live status.",
+    "Appearance, terminal preferences, sessions, hidden files, timeout and live status. Language and glass effects stay local.",
+  ],
+  [
+    "terminalInput",
+    "Terminal input settings",
+    "Include shortcuts, enquiry responses, copy and paste behavior and keyboard lock. Review each change here. Clipboard access stays local.",
   ],
   [
     "activity",
     "Agent activity",
-    "Actions agents took on each server. Approval permissions stay on this device.",
+    "The latest 200 tasks, up to 100 steps each. Approval permissions stay on this device.",
   ],
 ] as const
+export const syncSettingLabels = categories.flatMap(([, name, description]) => [name, description])
 
 type SyncKinds = Record<(typeof categories)[number][0], boolean>
+type Choice = { startup: string } | { identity: string } | { terminal: string }
+type Review = { choice: Choice; revision: string; title: string; detail: string | null }
+const pendingReasons = {
+  forward: "This forward needs a matching server and connection address.",
+  server: "A local forward still uses this server. Reassign it before deleting the server.",
+  identity: "A local server still uses this identity. Change its login before deleting the identity.",
+  startup: "Review the startup command before it runs on this device.",
+  snippetMissing: "Set up the login and sync the matching snippet to review this startup command.",
+  login: "Review the matching local identity before using it for this server.",
+  loginMissing: "Check this server’s login and identity. The saved login could not be matched safely.",
+  terminal: "Review this terminal input setting before applying it.",
+  sensitive: "This setting contains a saved credential. Remove it to sync the setting.",
+} as const
+type Pending = { kind: keyof typeof pendingReasons; item: string; review: Choice | null }
 type SyncStatus = {
   enabled: boolean
   directory: string
   isICloud: boolean
   exists: boolean
   status:
-    "off" | "unavailable" | "syncing" | "synced" | "locked" | "unreadable" | "failed" | "newer" | "missing"
+    | "off"
+    | "unavailable"
+    | "syncing"
+    | "synced"
+    | "pending"
+    | "locked"
+    | "unreadable"
+    | "failed"
+    | "newer"
+    | "missing"
   lastSync: number
   kinds: SyncKinds
   revision: string
   error: string
+  pending: Pending[]
+  review?: Review
 }
 
 type Action = "enable" | "disable" | "replace" | "change" | "delete"
 type Request =
   | { action: "now" | "disable" }
   | { action: "configure"; kinds: SyncKinds }
+  | { action: "approve"; revision: string; approval: Pick<Review, "choice" | "revision"> }
   | { action: "delete"; directory: string; revision: string }
   | { action: "change"; passphrase: string; revision: string }
   | {
@@ -91,7 +128,9 @@ function describe(state: SyncStatus) {
     case "syncing":
       return t("Syncing…")
     case "synced":
-      return t("Up to date.")
+      return t("Local sync file updated. Check your folder provider for delivery to other devices.")
+    case "pending":
+      return t("Some changes still need attention on this device.")
     case "locked":
       return t("The saved passphrase cannot unlock the sync file.")
     case "unreadable":
@@ -116,7 +155,7 @@ function KindRows({
   disabled: boolean
   change: (next: SyncKinds) => void
 }) {
-  return categories.map(([key, name, description]) => (
+  return categories.filter(([key]) => key !== "terminalInput" || kinds.settings).map(([key, name, description]) => (
     <div className="settingsRow" key={key}>
       <div className="settingsCopy">
         {t(name)}
@@ -127,9 +166,13 @@ function KindRows({
         role="switch"
         className="settingsSwitch"
         aria-label={t(name)}
-        checked={kinds[key]}
+        checked={!!kinds[key]}
         disabled={disabled}
-        onChange={(e) => change({ ...kinds, [key]: e.target.checked })}
+        onChange={(e) => {
+          const next = { ...kinds, [key]: e.target.checked }
+          if (!next.settings) next.terminalInput = false
+          change(next)
+        }}
       />
     </div>
   ))
@@ -141,6 +184,7 @@ export function SyncSettings() {
   const [busy, setBusy] = useState(false)
   // Capture the reviewed revision even if a background sync updates the settings page.
   const [prompt, setPrompt] = useState<{ action: Action; state: SyncStatus }>()
+  const [review, setReview] = useState<{ revision: string; entry: Review }>()
   const [revealing, setRevealing] = useState(false)
   const conceal = useCallback(() => setRevealing(false), [])
   const version = useRef(0)
@@ -180,6 +224,20 @@ export function SyncSettings() {
     setBusy(true)
     try {
       update(await act(request))
+    } catch (e) {
+      setError(t(syncError(e)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function inspect(choice: Choice) {
+    setError("")
+    setBusy(true)
+    try {
+      const next = await call<SyncStatus>("sync_status", { review: choice })
+      if (!next.review) throw new Error(changed)
+      setReview({ revision: next.revision, entry: next.review })
     } catch (e) {
       setError(t(syncError(e)))
     } finally {
@@ -239,7 +297,7 @@ export function SyncSettings() {
   const syncing = busy || state.status === "syncing"
   const locked = state.status === "locked"
   const recovery = locked || state.status === "unreadable" || state.status === "missing"
-  const canChange = state.status === "synced" && !!state.revision
+  const canChange = (state.status === "synced" || state.status === "pending") && !!state.revision
   const canRemove = state.exists && !!state.revision && state.status !== "newer"
   const lastSync = state.lastSync
     ? new Date(state.lastSync).toLocaleString(language, {
@@ -286,7 +344,7 @@ export function SyncSettings() {
               <small role="status">{describe(state)}</small>
               {lastSync && (
                 <small>
-                  {t("Last synced")} · {lastSync}
+                  {t("Last complete sync")} · {lastSync}
                 </small>
               )}
             </div>
@@ -309,6 +367,24 @@ export function SyncSettings() {
               )}
             </div>
           </div>
+          {state.status === "pending" && state.pending.length > 0 && (
+            <details open={state.pending.length <= 5}>
+              <summary>{t("Pending changes")} · {state.pending.length}</summary>
+              {state.pending.map(({ kind, item, review }, i) => (
+                <div className="settingsRow" key={i}>
+                  <div className="settingsCopy">
+                    <bdi className="syncPath">{visible(item)}</bdi>
+                    <small>{t(pendingReasons[kind])}</small>
+                  </div>
+                  {review && (
+                    <button className="settingsButton" disabled={syncing} onClick={() => inspect(review)}>
+                      {t("Review change…")}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </details>
+          )}
           <KindRows
             kinds={state.kinds}
             disabled={syncing}
@@ -363,7 +439,42 @@ export function SyncSettings() {
         />
       )}
       {revealing && <RevealPassphrase close={conceal} />}
+      {review && (
+        <ReviewChange
+          entry={review.entry}
+          close={() => setReview(undefined)}
+          apply={() => {
+            const { choice, revision } = review.entry
+            setReview(undefined)
+            void run({ action: "approve", revision: review.revision, approval: { choice, revision } })
+          }}
+        />
+      )}
     </>
+  )
+}
+
+function ReviewChange({ entry, close, apply }: { entry: Review; close: () => void; apply: () => void }) {
+  const { choice, title, detail } = entry
+  const explanation = "startup" in choice
+    ? "This command will run automatically when you open a new SSH terminal on this server."
+    : "identity" in choice
+      ? "Future connections to this server will use this local identity. Verify the account and address."
+      : "Terminal input settings can send text or change paste protection. Apply only values you trust."
+  return (
+    <Modal wide title={t("Review sync change")} close={close}>
+      <div className="sheetBody">
+        <bdi className="syncPath">{visible(title)}</bdi>
+        <p>{t(explanation)}</p>
+        <pre className="syncPath" style={{ whiteSpace: "pre-wrap" }}>
+          {detail === null ? t("Restore the default value") : visible(detail)}
+        </pre>
+      </div>
+      <footer>
+        <button onClick={close}>{t("Cancel")}</button>
+        <button className="primary" onClick={apply}>{t("Apply on this device")}</button>
+      </footer>
+    </Modal>
   )
 }
 

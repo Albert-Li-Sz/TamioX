@@ -38,7 +38,16 @@ struct Envelope {
     sealed: String,
 }
 
-pub(crate) fn load_file(path: &Path, password: &str) -> Result<TamioData> {
+#[cfg(test)]
+fn load_file(path: &Path, password: &str) -> Result<TamioData> {
+    load_selected(path, password, &ImportOptions::default())
+}
+
+pub(crate) fn load_selected(
+    path: &Path,
+    password: &str,
+    options: &ImportOptions,
+) -> Result<TamioData> {
     // A Windows UNC path can initiate network authentication just by being opened.
     #[cfg(windows)]
     {
@@ -62,7 +71,32 @@ pub(crate) fn load_file(path: &Path, password: &str) -> Result<TamioData> {
         .map_err(|_| anyhow!(UNREADABLE))?;
     ensure!(bytes.len() <= FILE_LIMIT, TOO_LARGE);
     let plain = open_envelope(&bytes, password)?;
-    decode_sync(&plain)
+    if options.groups().iter().all(|v| *v)
+        && options.known_hosts
+        && options.preferences
+        && options.activity
+    {
+        return decode_sync(&plain);
+    }
+    // Verify the envelope first, then isolate malformed, unselected categories
+    // before the stricter Swift record decoders see the document.
+    let mut root: Value = serde_json::from_slice(&plain).map_err(|_| anyhow!(INVALID))?;
+    let doc = root.as_object_mut().ok_or_else(|| anyhow!(INVALID))?;
+    let [hosts, identities, snippets, forwards] = options.groups();
+    for (key, enabled) in [
+        ("machines", hosts),
+        ("identities", identities),
+        ("snippets", snippets),
+        ("portForwards", forwards),
+        ("knownHosts", options.known_hosts),
+        ("preferences", options.preferences),
+        ("activity", options.activity),
+    ] {
+        if !enabled {
+            doc.remove(key);
+        }
+    }
+    decode_sync(&Zeroizing::new(serde_json::to_vec(&root)?))
 }
 
 fn open_envelope(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -125,15 +159,15 @@ fn unpack(packed: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-// These categories exist only in the authenticated Swift sync document.
+// Optional local categories use the same representation as a sync document.
 // Permissions, startup commands, keyboard actions and clipboard settings are
 // deliberately absent. Deleted or unknown entries never change local data.
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Extras {
-    known_hosts: BTreeMap<String, Value>,
-    preferences: BTreeMap<String, Value>,
-    activity: Vec<Value>,
+    pub(crate) known_hosts: BTreeMap<String, Value>,
+    pub(crate) preferences: BTreeMap<String, Value>,
+    pub(crate) activity: Vec<Value>,
 }
 
 fn live(entries: BTreeMap<String, Value>) -> impl Iterator<Item = Value> {
@@ -177,6 +211,22 @@ fn terminal_styles(raw: &Value) -> Option<BTreeMap<String, Value>> {
                 | "font-style-bold-italic" => s
                     .chars()
                     .all(|c| c.is_alphanumeric() || " -_.,:+()".contains(c)),
+                "selection-background"
+                | "selection-foreground"
+                | "cursor-color"
+                | "cursor-text"
+                | "bold-color"
+                    if matches!(
+                        s,
+                        "cell-foreground"
+                            | "cell-background"
+                            | "foreground"
+                            | "background"
+                            | "bright"
+                    ) =>
+                {
+                    true
+                }
                 "background"
                 | "foreground"
                 | "selection-background"
@@ -194,6 +244,46 @@ fn terminal_styles(raw: &Value) -> Option<BTreeMap<String, Value>> {
                         && color.bytes().all(|c| c.is_ascii_hexdigit())
                 }),
                 "font-size" => s.parse::<f64>().is_ok_and(|n| (4.0..=144.0).contains(&n)),
+                "minimum-contrast" => s.parse::<f64>().is_ok_and(|n| (1.0..=21.0).contains(&n)),
+                "font-thicken-strength" => s.parse::<u8>().is_ok(),
+                "font-feature"
+                | "font-variation"
+                | "font-variation-bold"
+                | "font-variation-italic"
+                | "font-variation-bold-italic"
+                | "font-synthetic-style"
+                | "font-codepoint-map" => s
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -_.,:+()=\"'".contains(c)),
+                "adjust-cell-width"
+                | "adjust-cell-height"
+                | "adjust-font-baseline"
+                | "adjust-underline-position"
+                | "adjust-underline-thickness"
+                | "adjust-strikethrough-position"
+                | "adjust-strikethrough-thickness"
+                | "adjust-overline-position"
+                | "adjust-overline-thickness"
+                | "adjust-box-thickness"
+                | "adjust-cursor-thickness"
+                | "adjust-cursor-height" => s
+                    .strip_suffix('%')
+                    .unwrap_or(s)
+                    .parse::<i16>()
+                    .is_ok_and(|n| (-1000..=1000).contains(&n)),
+                "grapheme-width-method" => matches!(s, "unicode" | "legacy" | "widen"),
+                "window-padding-color" => matches!(s, "background" | "extend" | "extend-always"),
+                "mouse-shift-capture" => matches!(s, "always" | "never" | "true" | "false"),
+                "mouse-scroll-multiplier" => s.split(',').all(|p| {
+                    p.trim()
+                        .trim_start_matches("precision:")
+                        .trim_start_matches("discrete:")
+                        .parse::<f64>()
+                        .is_ok_and(|n| (0.0..=10000.0).contains(&n))
+                }),
+                "scrollback-limit" | "image-storage-limit" => {
+                    s.parse::<u64>().is_ok_and(|n| n <= 1_000_000_000)
+                }
                 "cursor-opacity" | "background-opacity" => {
                     s.parse::<f64>().is_ok_and(|n| (0.0..=1.0).contains(&n))
                 }
@@ -202,8 +292,16 @@ fn terminal_styles(raw: &Value) -> Option<BTreeMap<String, Value>> {
                 | "cursor-style-blink"
                 | "background-opacity-cells"
                 | "window-padding-balance"
+                | "selection-clear-on-copy"
+                | "selection-clear-on-typing"
+                | "cursor-click-to-move"
+                | "link-url"
+                | "clipboard-trim-trailing-spaces"
                 | "mouse-hide-while-typing" => matches!(s, "true" | "false"),
-                "window-padding-x" | "window-padding-y" => s.parse::<u8>().is_ok(),
+                "window-padding-x" | "window-padding-y" => {
+                    s.split(',').count() <= 2
+                        && s.split(',').all(|v| v.trim().parse::<u8>().is_ok())
+                }
                 _ => false,
             };
             if valid {
@@ -217,7 +315,12 @@ fn terminal_styles(raw: &Value) -> Option<BTreeMap<String, Value>> {
     Some(map)
 }
 
-fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts: &mut Summary) {
+fn merge_preferences(
+    dest: &mut Vault,
+    entries: BTreeMap<String, Value>,
+    counts: &mut Summary,
+    replace: bool,
+) {
     let mut current = dest
         .local
         .get("preferences")
@@ -247,8 +350,8 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
             {
                 ("theme", v["string"]["_0"].clone(), json!("system"))
             }
-            "monitorInterval" if matches!(int, Some(3 | 5 | 10 | 15 | 30 | 60)) => {
-                ("interval", json!(int), json!(5))
+            "monitorInterval" if matches!(int, Some(3..=3600)) => {
+                ("interval", json!(int), json!(3))
             }
             "timeout" if matches!(int, Some(2..=30)) => ("timeout", json!(int), json!(5)),
             "files.showsHidden" if boolean.is_some() => {
@@ -257,7 +360,10 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
             "openInterfaceAutomatically" if boolean.is_some() => {
                 ("openSession", json!(boolean), json!(true))
             }
-            "liveStatus" if boolean == Some(false) => ("monitor", json!(false), json!(true)),
+            "disableConformation" if boolean.is_some() => {
+                ("confirmClose", json!(boolean == Some(false)), json!(true))
+            }
+            "liveStatus" if boolean.is_some() => ("monitor", json!(boolean), json!(true)),
             "terminalFontSize" if matches!(int, Some(4..=144)) => {
                 font = int;
                 continue;
@@ -271,7 +377,8 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
             _ => continue,
         };
         // The app writes the complete set of defaults on a clean install.
-        if prefs.get(key).is_none_or(|old| *old == default) && value != default {
+        let old = prefs.get(key).unwrap_or(&default);
+        if (replace || *old == default) && value != *old {
             counts.preferences.insert(key.to_owned(), value.clone());
             prefs.insert(key.to_owned(), value);
         }
@@ -283,7 +390,7 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
     }
     for (key, value) in styles {
         let size = if key == "font-size" {
-            if prefs.get("font").is_some_and(|v| *v != json!(14)) {
+            if !replace && prefs.get("font").is_some_and(|v| *v != json!(14)) {
                 continue;
             }
             value.as_str().and_then(|s| s.parse::<f64>().ok())
@@ -297,7 +404,10 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
         else {
             continue;
         };
-        if terminal.contains_key(&key) {
+        if terminal
+            .get(&key)
+            .is_some_and(|old| !replace || old == &value)
+        {
             continue;
         }
         counts
@@ -313,12 +423,25 @@ fn merge_preferences(dest: &mut Vault, entries: BTreeMap<String, Value>, counts:
     }
 }
 
-fn host_key(entry: &Value) -> Option<(&str, String)> {
+fn host_key(entry: &Value) -> Option<(&str, String, String)> {
     let name = entry["name"].as_str()?;
+    let (address, port) = name.strip_prefix('[')?.rsplit_once("]:")?;
+    let port = port.parse::<u16>().ok()?;
+    if port == 0
+        || address.is_empty()
+        || address.len() > 255
+        || address.contains(['[', ']', '/'])
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+        || format!("[{}]:{port}", address.to_lowercase()) != name
+    {
+        return None;
+    }
     let line = entry["line"].as_str()?;
     let key = crate::keys::validate_public_key(line).ok()?;
-    let blob = STANDARD.decode(key.split_whitespace().nth(1)?).ok()?;
-    Some((name, crate::keys::fingerprint(&blob)))
+    let mut parts = key.split_whitespace();
+    let algorithm = parts.next()?.to_owned();
+    let blob = STANDARD.decode(parts.next()?).ok()?;
+    Some((name, crate::keys::fingerprint(&blob), algorithm))
 }
 
 fn string(value: &Value, key: &str, limit: usize) -> String {
@@ -334,6 +457,8 @@ fn merge_activity(
     activity: Vec<Value>,
     hosts: &HashMap<String, String>,
     counts: &mut Summary,
+    details: bool,
+    redactions: &Vault,
 ) {
     let mut ids = dest
         .catalog
@@ -347,8 +472,10 @@ fn merge_activity(
         .and_then(Value::as_u64)
         .unwrap_or_default();
     // A grouped task can repeat long host lists on each individual step.
-    let mut remaining = FILE_LIMIT;
-    for entry in activity.into_iter().rev().take(200) {
+    let mut remaining = (16 * 1024 * 1024usize)
+        .saturating_sub(serde_json::to_vec(&dest.catalog.activity).map_or(usize::MAX, |v| v.len()));
+    let mut tasks = crate::agent::Step::groups(&dest.catalog.activity).len();
+    for entry in activity.into_iter().rev() {
         let Some(entry_id) = entry["id"].as_str().and_then(normalized) else {
             continue;
         };
@@ -380,10 +507,17 @@ fn merge_activity(
             .as_array()
             .filter(|v| !v.is_empty())
             .map_or_else(|| std::slice::from_ref(&entry), Vec::as_slice);
-        for (offset, step) in steps.iter().enumerate().rev().take(100) {
-            if dest.catalog.activity.len() >= 5000 || counts.activity >= 1000 {
-                return;
-            }
+        let task_time = swift_ms(&entry["date"]);
+        let mut started = ids.contains(&entry_id);
+        if steps.len() > crate::agent::Step::STEP_LIMIT {
+            counts.activity_limited = true;
+        }
+        for (offset, step) in steps
+            .iter()
+            .enumerate()
+            .rev()
+            .take(crate::agent::Step::STEP_LIMIT)
+        {
             let time = swift_ms(&step["date"]);
             let tool = string(step, "tool", 64);
             let outcome = string(step, "outcome", 1024);
@@ -406,6 +540,10 @@ fn merge_activity(
             if !ids.insert(id.clone()) {
                 continue;
             }
+            if !started && tasks >= 5000 {
+                counts.activity_limited = true;
+                break;
+            }
             // Tamio stores a group-wide list of IDs, but each run identifies
             // its individual servers by name. Keep only unambiguous matches.
             let runs = step["results"].as_array().filter(|v| !v.is_empty());
@@ -425,9 +563,9 @@ fn merge_activity(
                     }
                     applied.push(*target);
                     results.push(crate::agent::RunResult {
-                        host: name.into(),
+                        host: target.0.clone(),
                         exit_code: run["exitCode"].as_i64().and_then(|n| n.try_into().ok()),
-                        tail: String::new(),
+                        tail: history_text(run, "tail", details),
                     });
                 }
                 if applied.is_empty() {
@@ -436,32 +574,65 @@ fn merge_activity(
             } else {
                 applied.extend_from_slice(&targets);
             }
-            // Import attribution and outcomes, never the original terminal output
-            // or commands, which can contain credentials the vault does not know.
+            // Raw output is off by default. Redact before taking the suffix so
+            // a truncated credential cannot evade the vault's activity filter.
             let mut step = crate::agent::Step {
                 id,
                 time,
                 client: client.clone(),
                 device: device.clone(),
                 task: task.clone(),
+                task_id: if task.is_empty() {
+                    String::new()
+                } else {
+                    entry_id.clone()
+                },
+                task_time: if task_time == 0 { time } else { task_time },
                 hosts: applied.iter().map(|(id, _)| (*id).clone()).collect(),
                 host_names: applied.iter().map(|(_, name)| (*name).into()).collect(),
                 results,
                 tool,
                 summary: string(step, "summary", 1024),
+                detail: history_text(step, "detail", details),
                 outcome,
                 ..Default::default()
             };
-            crate::agent::scrub_activity(dest, &mut step);
+            crate::agent::scrub_activity(redactions, &mut step);
+            for result in &mut step.results {
+                if let Some((offset, _)) = result.tail.char_indices().rev().nth(599) {
+                    result.tail.drain(..offset);
+                }
+            }
             let size = serde_json::to_vec(&step).map_or(remaining + 1, |v| v.len());
             let Some(left) = remaining.checked_sub(size) else {
+                counts.activity_limited = true;
                 return;
             };
             remaining = left;
+            if !started {
+                tasks += 1;
+                started = true;
+            }
             dest.catalog.activity.push(step);
             counts.activity += 1;
         }
     }
+}
+
+fn history_text(item: &Value, key: &str, details: bool) -> String {
+    if !details {
+        return String::new();
+    }
+    item[key]
+        .as_str()
+        .filter(|s| {
+            s.len() <= 64 * 1024
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 impl Extras {
@@ -475,6 +646,7 @@ impl Extras {
         options: &ImportOptions,
         counts: &mut Summary,
         hosts: &HashMap<String, String>,
+        redactions: &Vault,
     ) -> Result<()> {
         if options.known_hosts {
             let endpoints: HashMap<_, _> = dest
@@ -485,35 +657,55 @@ impl Extras {
                 .map(|h| (h.endpoint(), h.id.clone()))
                 .collect();
             for value in live(self.known_hosts) {
-                let Some((name, fingerprint)) = host_key(&value) else {
+                let Some((name, fingerprint, algorithm)) = host_key(&value) else {
                     counts.skipped += 1;
                     continue;
                 };
-                let Some(id) = endpoints.get(name) else {
-                    counts.skipped += 1;
-                    continue;
-                };
-                if dest.catalog.known.contains_key(name) {
-                    counts.duplicates += 1;
+                if let Some(saved) = dest.catalog.known.get(name) {
+                    if saved != &fingerprint {
+                        counts
+                            .conflicting_keys
+                            .insert(name.into(), (saved.clone(), fingerprint));
+                        counts.skipped += 1;
+                    } else {
+                        counts.duplicates += 1;
+                    }
                     continue;
                 }
-                dest.edit(
-                    Edit::Trust {
-                        username: None,
-                        id: id.clone(),
-                        endpoint: name.into(),
-                        fingerprint: fingerprint.clone(),
-                    },
-                    None,
-                )?;
+                if let Some(id) = endpoints.get(name) {
+                    dest.edit(
+                        Edit::Trust {
+                            username: None,
+                            id: id.clone(),
+                            endpoint: name.into(),
+                            fingerprint: fingerprint.clone(),
+                        },
+                        None,
+                    )?;
+                } else if options.unpaired_keys {
+                    // Like sync, the address can precede its profile. Still require
+                    // an explicit fingerprint review and never replace a local pin.
+                    dest.catalog.known.insert(name.into(), fingerprint.clone());
+                } else {
+                    counts.skipped += 1;
+                    continue;
+                }
+                crate::ssh::import_host_key_hint(dest, &fingerprint, &algorithm);
                 counts.known_hosts.insert(name.into(), fingerprint);
             }
         }
         if options.preferences {
-            merge_preferences(dest, self.preferences, counts);
+            merge_preferences(dest, self.preferences, counts, options.replace_preferences);
         }
         if options.activity {
-            merge_activity(dest, self.activity, hosts, counts);
+            merge_activity(
+                dest,
+                self.activity,
+                hosts,
+                counts,
+                options.activity_details,
+                redactions,
+            );
             if counts.activity > 0 {
                 dest.catalog.activity.sort_by_key(|step| step.time);
             }

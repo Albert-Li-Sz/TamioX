@@ -84,6 +84,11 @@ def configure(work, user, port, files):
     for key in ("host", "login"):
         keygen(work, "-q", "-t", "ed25519", "-N", "", "-C", "loopback", "-f", key)
     pin = keygen(work, "-lf", "host.pub", "-E", "sha256").split()[1]
+    alternate = ""
+    if not files:
+        # Exercise a saved host key that differs from libssh2's first choice.
+        keygen(work, "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "loopback", "-f", "alternate")
+        alternate = f'HostKey "{work}/alternate"\n'
     mode = (f"""PermitTTY no
 DisableForwarding yes
 ForceCommand internal-sftp -d "{home}"
@@ -93,7 +98,7 @@ ForceCommand internal-sftp -d "{home}"
 ListenAddress 127.0.0.1
 Port {port}
 HostKey "{work}/host"
-PidFile "{work}/sshd.pid"
+{alternate}PidFile "{work}/sshd.pid"
 AuthorizedKeysFile "{work}/login.pub"
 AllowUsers {user}@127.0.0.1
 StrictModes yes
@@ -120,6 +125,11 @@ Subsystem sftp internal-sftp
                 prefix + "KEY": str(work / "login")})
     if files:
         env.update(TAMIOX_FILE_PIN=pin, TAMIOX_FILE_ROOT=str(home))
+    else:
+        other = keygen(work, "-lf", "alternate.pub", "-E", "sha256").split()[1]
+        env.update(TAMIO_TEST_ED25519_PIN=pin, TAMIO_TEST_ECDSA_PIN=other)
+        if os.environ.get("TAMIO_TEST_SLOW_STATS") == "1":
+            env["TAMIO_TEST_SLOW_STATS"] = "1"
     return config, env
 
 
@@ -141,6 +151,7 @@ def wait_for_server(daemon, log, port):
 
 
 def run_test(binary, name, env, home):
+    started = time.monotonic()
     try:
         result = subprocess.run(
             [binary, "--ignored", "--exact", name, "--test-threads=1"],
@@ -154,6 +165,9 @@ def run_test(binary, name, env, home):
     output = result.stdout.decode(errors="replace")
     if result.returncode == 0 and "test result: ok. 1 passed;" in output:
         print(f"PASS  {name}", flush=True)
+        if name == "ssh::tests::loopback" and "TAMIO_TEST_SLOW_STATS" in env:
+            print("PASS  silent container stats fixture over SSH, 30 s deadline, "
+                  f"list retained and reused connection recovered (SSH suite {time.monotonic() - started:.1f} s)")
         return True
     location = re.search(r"panicked at ([a-zA-Z0-9_/.-]+\.rs:\d+:\d+)", output)
     error = location[1] if location else f"exit code {result.returncode}"

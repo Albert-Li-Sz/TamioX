@@ -9,6 +9,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes("/src/i18n/") || id.endsWith("/src/zh.json")) return "translations"
           if (id.includes("/node_modules/@xterm/")) return "xterm"
           if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react"
         },

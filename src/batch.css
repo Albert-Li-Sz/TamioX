@@ -124,7 +124,7 @@ dialog.batchResults {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 6px;
   width: 100%;
-  min-height: 42px;
+  min-height: 32px;
   text-align: left;
   padding: 6px 8px;
   justify-content: space-between;
@@ -133,14 +133,11 @@ dialog.batchResults {
 .batchHosts > button[aria-pressed="true"]:hover:not(:disabled) {
   background: var(--row);
 }
-.batchHosts bdi,
-.batchHosts small {
+.batchHosts bdi {
   display: block;
   min-width: 0;
-}
-.batchHosts small {
-  grid-column: 1 / -1;
-  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .batchState {
   font-size: 12px;
@@ -170,9 +167,20 @@ dialog.batchResults {
 .batchRunBody progress::-webkit-progress-value {
   background: var(--accent);
 }
+.batchPanes {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
 .batchOutput {
+  grid-area: 1 / 1;
   display: flex;
   flex-direction: column;
+}
+.batchOutput[aria-hidden="true"] {
+  visibility: hidden;
+  pointer-events: none;
 }
 .batchOutputBar {
   flex-shrink: 0;

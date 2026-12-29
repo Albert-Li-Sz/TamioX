@@ -1,19 +1,21 @@
 use crate::{
-    store::{Auth, Catalog, Credential, Edit, Host, Store},
+    store::{Auth, Catalog, Credential, Edit, Host, Store, Vault},
     Reply,
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
-use ssh2::{HashType, Session};
+use ssh2::{HashType, MethodType, Session};
 use std::{
+    collections::BTreeMap,
     io::{self, Read},
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
-    sync::mpsc,
+    sync::{mpsc, LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
+use uuid::Uuid;
 
 #[path = "ssh_identity.rs"]
 mod identity;
@@ -30,6 +32,166 @@ pub(crate) use proxy::{process_job, start_child};
 
 const CHANGED_KEY: &str = "Host key changed. Connection refused. Verify the new fingerprint before removing the saved key in Settings.";
 const CHANGED_ACCOUNT: &str = "The SSH account changed. Reopen the connection.";
+
+// A probe and the subsequent trust decision use different vault snapshots.
+// Index by fingerprint so neither an unapproved probe nor a reused address
+// can change the algorithm preference for a different key.
+const KEY_HINTS: &str = "host-key-algorithms";
+static OBSERVED_KEYS: LazyLock<Mutex<BTreeMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn key_family(method: &str) -> &str {
+    match method {
+        "rsa-sha2-512" | "rsa-sha2-256" => "ssh-rsa",
+        "rsa-sha2-512-cert-v01@openssh.com" | "rsa-sha2-256-cert-v01@openssh.com" => {
+            "ssh-rsa-cert-v01@openssh.com"
+        }
+        _ => method,
+    }
+}
+
+fn valid_method(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 96
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@+".contains(&b))
+}
+
+fn observe_key(fingerprint: &str, method: &str) {
+    if !valid_method(method) {
+        return;
+    }
+    let mut keys = OBSERVED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() >= 4096 && !keys.contains_key(fingerprint) {
+        keys.pop_first();
+    }
+    keys.insert(fingerprint.to_owned(), key_family(method).to_owned());
+}
+
+pub(crate) fn import_host_key_hint(vault: &mut Vault, fingerprint: &str, method: &str) {
+    // Import previews can be discarded, so do not change the live preference
+    // until a committed vault is read back by Login::from_vault.
+    if !valid_method(method) || !vault.catalog.known.values().any(|pin| pin == fingerprint) {
+        return;
+    }
+    let hints = vault
+        .local
+        .entry(KEY_HINTS.into())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(keys) = hints.as_object_mut() {
+        keys.insert(fingerprint.into(), key_family(method).into());
+    }
+}
+
+fn key_hint(fingerprint: &str) -> Option<String> {
+    OBSERVED_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(fingerprint)
+        .cloned()
+}
+
+fn load_host_key_hint(vault: &Vault, fingerprint: &str) {
+    if let Some(method) = vault
+        .local
+        .get(KEY_HINTS)
+        .and_then(|keys| keys.get(fingerprint))
+        .and_then(serde_json::Value::as_str)
+    {
+        observe_key(fingerprint, method);
+    }
+}
+
+pub(crate) fn persist_host_key_hints(vault: &mut Vault) {
+    // Keep the public catalog and older fingerprint-only records compatible.
+    // Only pins currently trusted by this vault acquire a durable hint.
+    let old = vault.local.get(KEY_HINTS);
+    let observed = OBSERVED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hints = serde_json::Map::new();
+    for pin in vault.catalog.known.values() {
+        if let Some(kind) = observed
+            .get(pin)
+            .map(String::as_str)
+            .or_else(|| old?.get(pin)?.as_str())
+        {
+            hints.insert(pin.clone(), kind.into());
+        }
+    }
+    drop(observed);
+    if hints.is_empty() {
+        vault.local.remove(KEY_HINTS);
+    } else {
+        vault.local.insert(KEY_HINTS.into(), hints.into());
+    }
+}
+
+fn prefer_key(mut methods: Vec<&str>, family: &str) -> Option<String> {
+    // Reorder the library's own list. Never add a signature method that this
+    // build excluded, or treat a certificate as the corresponding plain key.
+    if !methods.iter().any(|method| key_family(method) == family) {
+        return None;
+    }
+    methods.sort_by_key(|method| match *method {
+        _ if key_family(method) != family => 3,
+        "rsa-sha2-512" | "rsa-sha2-512-cert-v01@openssh.com" => 0,
+        "rsa-sha2-256" | "rsa-sha2-256-cert-v01@openssh.com" => 1,
+        _ => 2,
+    });
+    Some(methods.join(","))
+}
+
+fn diagnostic_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(512)
+        .collect()
+}
+
+fn changed_key(host: &Host, expected: &str, offered: &str, kind: Option<&str>) -> anyhow::Error {
+    if ![expected, offered]
+        .into_iter()
+        .all(|fp| fp.starts_with("SHA256:") && key_fingerprint(fp).is_ok())
+    {
+        return anyhow::anyhow!(CHANGED_KEY);
+    }
+    let endpoint = diagnostic_text(&host.endpoint());
+    let old = key_hint(expected);
+    let new = kind
+        .map(key_family)
+        .map(str::to_owned)
+        .or_else(|| key_hint(offered));
+    let describe = |key: &str, algorithm: Option<String>| {
+        if let Some(name) = algorithm {
+            format!("{name} · {key}")
+        } else {
+            key.to_owned()
+        }
+    };
+    let old = describe(expected, old);
+    let new = describe(offered, new);
+    anyhow::anyhow!("{CHANGED_KEY}\n{endpoint}\nSaved fingerprint · {old}\nReceived fingerprint · {new}\nAn unexpected change may mean someone is intercepting this connection.")
+}
+
+fn login_failure(host: &Host, username: &str, error: anyhow::Error) -> anyhow::Error {
+    let advice = match host.auth {
+        Auth::Password => "Check the username and password and confirm the server allows password login.",
+        Auth::Key => "Check the username and key passphrase. Install the matching public key in this account’s authorized_keys file.",
+        Auth::None => "Check the username. If this account requires credentials, select a password, SSH key or agent.",
+        Auth::Auto => "Check the last account tried and the identities enabled for automatic login.",
+        Auth::Agent => "Check the username and confirm the selected agent key is authorized for this account.",
+        _ => return error,
+    };
+    let endpoint = diagnostic_text(&host.endpoint());
+    let username = diagnostic_text(username);
+    anyhow::anyhow!("{error}\n{username}@{endpoint}\n{advice}")
+}
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Expected {
@@ -205,6 +367,11 @@ impl Login {
     fn handshake(&self) -> Result<(Session, String)> {
         let deadline = Instant::now() + self.timeout;
         let mut session = Session::new()?;
+        if let Some(kind) = self.pin.as_deref().and_then(key_hint) {
+            if let Some(methods) = prefer_key(session.supported_algs(MethodType::HostKey)?, &kind) {
+                session.method_pref(MethodType::HostKey, &methods)?;
+            }
+        }
         if self.host.proxy.is_empty() {
             session.set_tcp_stream(tcp_until(&self.host.address, self.host.port, deadline)?);
         } else {
@@ -225,6 +392,15 @@ impl Login {
             .host_key_hash(HashType::Sha256)
             .context("No server fingerprint")?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
+        let method = session.methods(MethodType::HostKey);
+        if let Some(pin) = &self.pin {
+            if *pin != fingerprint {
+                return Err(changed_key(&self.host, pin, &fingerprint, method));
+            }
+        }
+        if let Some(method) = method {
+            observe_key(&fingerprint, method);
+        }
         Ok((session, fingerprint))
     }
 
@@ -233,10 +409,8 @@ impl Login {
     }
 
     fn verified_session(&self) -> Result<Session> {
-        let pin = self.pin.as_ref().context("Verify the host key first")?;
-        let (session, fingerprint) = self.handshake()?;
-        ensure!(pin == &fingerprint, CHANGED_KEY);
-        Ok(session)
+        self.pin.as_ref().context("Verify the host key first")?;
+        self.handshake().map(|(session, _)| session)
     }
 
     pub fn connect(&self) -> Result<Session> {
@@ -244,6 +418,32 @@ impl Login {
     }
 
     pub(crate) fn connect_as(&self, required: Option<&str>) -> Result<(Session, String)> {
+        self.connect_with_progress(required, |_, _| Ok(()))
+    }
+
+    pub(crate) fn connect_with_progress(
+        &self,
+        required: Option<&str>,
+        mut progress: impl FnMut(&str, Option<&str>) -> Result<()>,
+    ) -> Result<(Session, String)> {
+        self.connect_inner(
+            required,
+            |username, identity| {
+                if identity.is_some() || self.host.auth == Auth::None {
+                    progress(username, identity)?;
+                }
+                Ok(())
+            },
+            |_, error| error,
+        )
+    }
+
+    fn connect_inner(
+        &self,
+        required: Option<&str>,
+        mut before_auth: impl FnMut(&str, Option<&str>) -> Result<()>,
+        failure: impl FnOnce(&str, anyhow::Error) -> anyhow::Error,
+    ) -> Result<(Session, String)> {
         // An SFTP path belongs to a specific account. Check that the account
         // is still available before launching a proxy or opening a socket.
         if let Some(user) = required {
@@ -268,13 +468,20 @@ impl Login {
                     session = self.verified_session()?;
                 }
                 previous = Some(candidate.username.as_str());
+                before_auth(&candidate.username, Some(&candidate.name))?;
                 if candidate.authenticate(&session).is_ok() {
                     authenticated = Some(&candidate.username);
                     break;
                 }
             }
-            authenticated.context("Automatic authentication failed.")?
+            authenticated.ok_or_else(|| {
+                failure(
+                    previous.unwrap_or(&self.host.username),
+                    anyhow::anyhow!("Automatic authentication failed."),
+                )
+            })?
         } else {
+            before_auth(&self.host.username, None)?;
             identity::authenticate(
                 &session,
                 &self.host.username,
@@ -282,7 +489,8 @@ impl Login {
                 &self.secret,
                 &self.host.agent_socket,
                 &self.host.agent_key,
-            )?;
+            )
+            .map_err(|error| failure(&self.host.username, error))?;
             &self.host.username
         };
         // Connection preferences must not shorten ordinary command and SFTP
@@ -292,15 +500,97 @@ impl Login {
         Ok((session, username.clone()))
     }
 
-    fn verify(&self) -> Result<(String, String)> {
+    fn verify(&self, request: &VerificationRequest) -> Result<(String, String)> {
+        request.check()?;
         if let Some(pin) = &self.pin {
-            let session = self.connect()?;
+            // Account details belong in the editor, not in background job
+            // errors or MCP results.
+            let (session, _) = self.connect_inner(
+                None,
+                |_, _| request.check(),
+                |user, error| login_failure(&self.host, user, error),
+            )?;
             Ok((pin.clone(), banner(&session)))
         } else {
             let (session, fingerprint) = self.handshake()?;
             Ok((fingerprint, banner(&session)))
         }
     }
+}
+
+// Cancellation and the start of a commit must be mutually exclusive. An
+// outstanding SSH operation may finish after the editor has been dismissed,
+// but a successful cancellation must never save the server or its host key.
+enum VerificationState {
+    Pending,
+    Cancelled,
+    Finishing,
+}
+static VERIFYING: Mutex<BTreeMap<Uuid, VerificationState>> = Mutex::new(BTreeMap::new());
+const CANCELLED: &str = "Server verification cancelled.";
+
+#[derive(Default)]
+struct VerificationRequest(Option<Uuid>);
+
+impl VerificationRequest {
+    fn register(request_id: Option<String>) -> Result<Self> {
+        let Some(raw) = request_id else {
+            return Ok(Self::default());
+        };
+        let id = Uuid::parse_str(&raw).context("Invalid verification request.")?;
+        let mut pending = VERIFYING.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !pending.contains_key(&id),
+            "Server verification already in progress."
+        );
+        pending.insert(id, VerificationState::Pending);
+        Ok(Self(Some(id)))
+    }
+
+    fn check(&self) -> Result<()> {
+        if let Some(id) = self.0 {
+            let pending = VERIFYING.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                matches!(pending.get(&id), Some(VerificationState::Pending)),
+                CANCELLED
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if let Some(id) = self.0 {
+            let mut pending = VERIFYING.lock().unwrap_or_else(|e| e.into_inner());
+            let state = pending.get_mut(&id).context(CANCELLED)?;
+            ensure!(matches!(state, VerificationState::Pending), CANCELLED);
+            *state = VerificationState::Finishing;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VerificationRequest {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            VERIFYING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn cancel_verify_host(request_id: String) -> bool {
+    let Ok(id) = Uuid::parse_str(&request_id) else {
+        return false;
+    };
+    let mut pending = VERIFYING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state @ VerificationState::Pending) = pending.get_mut(&id) {
+        *state = VerificationState::Cancelled;
+        return true;
+    }
+    false
 }
 
 #[derive(Serialize)]
@@ -317,6 +607,7 @@ fn verify_and_save(
     secret: Option<Credential>,
     trust_proxy: bool,
     supplied: Option<String>,
+    request: &VerificationRequest,
     verify: impl FnOnce(&Login) -> Result<(String, String)>,
 ) -> Result<Verification> {
     let id = host.id.clone();
@@ -330,16 +621,21 @@ fn verify_and_save(
         let known = login.pin.is_some();
         if let Some(pin) = supplied {
             ensure!(
-                login.pin.as_ref().is_none_or(|saved| *saved == pin),
+                pin.starts_with("SHA256:") && key_fingerprint(&pin).is_ok(),
                 CHANGED_KEY
             );
+            if let Some(saved) = login.pin.as_ref().filter(|saved| **saved != pin) {
+                return Err(changed_key(&login.host, saved, &pin, None));
+            }
             login.pin = Some(pin);
         }
         let (fingerprint, banner) = verify(&login)?;
         let Some(expected) = login.pin else {
             return Ok((fingerprint, banner, false));
         };
-        ensure!(expected == fingerprint, CHANGED_KEY);
+        if expected != fingerprint {
+            return Err(changed_key(&login.host, &expected, &fingerprint, None));
+        }
         if !known {
             vault.edit(
                 Edit::Trust {
@@ -361,6 +657,7 @@ fn verify_and_save(
         )?;
         Ok((fingerprint, banner, true))
     })?;
+    request.finish()?;
     let catalog = if save {
         Some(store.commit(update).map_err(|_| {
             anyhow::anyhow!("Could not save the verified server. Check for changes and try again.")
@@ -382,8 +679,11 @@ pub(crate) async fn verify_host(
     secret: Option<Credential>,
     trust_proxy: Option<bool>,
     fingerprint: Option<String>,
+    request_id: Option<String>,
 ) -> Reply<Verification> {
+    let request = VerificationRequest::register(request_id).map_err(crate::message)?;
     crate::blocking(move || {
+        request.check()?;
         let mut secret = secret;
         if host.auth == Auth::Key {
             if let Some(key) = &mut secret {
@@ -396,7 +696,8 @@ pub(crate) async fn verify_host(
             secret,
             trust_proxy.unwrap_or(false),
             fingerprint,
-            Login::verify,
+            &request,
+            |login| login.verify(&request),
         )?;
         if let Some(catalog) = &result.catalog {
             crate::reconcile_connections(&app, catalog);
@@ -427,35 +728,6 @@ pub fn exec(session: &Session, command: &str) -> Result<String> {
     Ok(output)
 }
 
-// One channel per sample, with field names so a missing utility never shifts columns.
-pub const METRICS: &str = r#"
-export LC_ALL=C
-case "$(uname -s)" in
-Linux)
-  if [ -r /etc/os-release ]; then . /etc/os-release; fi
-  echo "os=${PRETTY_NAME:-Linux}"
-  awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}/^(Cached|Buffers|SReclaimable):/{c+=$2} END{if(t)print "cache="100*c/t "\nmemory="100*(t-a)/t "\nram="t}' /proc/meminfo
-  awk '{print "load=" $1 "\nload5=" $2 "\nload15=" $3}' /proc/loadavg
-  awk '{print "uptime="int($1)}' /proc/uptime
-  awk '/^cpu[0-9]/{n++}END{print "cores="n}' /proc/stat
-  awk 'NR>2 && $1!="lo:" {i+=$2;o+=$10}END{printf "rx=%.0f\ntx=%.0f\n",i,o}' /proc/net/dev
-  cpu(){ awk 'NR==1 {printf "%.0f %.0f\n",$2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat; }
-  set -- $(cpu); old=$1; idle=$2; sleep 1; set -- $(cpu)
-  awk -v t="$(($1-old))" -v i="$(($2-idle))" 'BEGIN{if(t>0)print "cpu="100*(t-i)/t}'
-  ;;
-Darwin)
-  echo "os=macOS $(sw_vers -productVersion)"
-  echo "cores=$(sysctl -n hw.ncpu)"
-  sysctl -n vm.loadavg | awk '{print "load=" $2 "\nload5=" $3 "\nload15=" $4}'
-  sysctl -n kern.boottime | awk -v n="$(date +%s)" '{print "uptime="n-$4}'
-  vm_stat | awk -v t="$(sysctl -n hw.memsize)" 'NR==1{p=$8}/Pages free|Pages inactive|Pages speculative/{f+=$NF}END{print "ram="t/1024 "\nmemory="100*(1-f*p/t)}'
-  netstat -ibn | awk '$3~/^<Link/ && $1!~/^lo/ {i+=$7;o+=$10}END{printf "rx=%.0f\ntx=%.0f\n",i,o}'
-  top -l 2 -s 1 -n 0 | awk '/CPU usage/{idle=$7}END{print "cpu="100-idle}'
-  ;;
-*) echo "Unsupported server OS"; exit 1 ;;
-esac
-df -Pk / | awk 'NR==2{print "disk="int($5) "\ncapacity="$2}'
-"#;
 pub fn inspect(session: &Session, view: &str) -> Result<String> {
     let command = match view {
         "processes" => "export LC_ALL=C; (ps -A -o pid,pcpu,rss,comm --sort=-pcpu 2>/dev/null || ps -A -o pid,pcpu,rss,comm -r) | head -51",

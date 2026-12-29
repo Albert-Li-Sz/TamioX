@@ -17,6 +17,18 @@ nav button.updateNotice small {
   margin-top: 2px;
   opacity: 1;
 }
+.updateDialog .settingsPage {
+  padding: 6px 20px 14px;
+}
+.updateDialog .settingsRow {
+  gap: 12px;
+}
+.updateInstall {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
 .updateNotes,
 .updatePackage,
 .updateGuidance,
@@ -34,13 +46,24 @@ nav button.updateNotice small {
   -webkit-user-select: text;
 }
 .updateNotes {
-  max-height: 160px;
+  max-height: min(248px, 34vh);
   overflow: auto;
   padding: 10px 12px;
   border-radius: 8px;
   line-height: 20px;
   background: var(--sunken);
   white-space: pre-wrap;
+}
+.updateNotes h3 {
+  margin: 6px 0 2px;
+  font-size: 14px;
+}
+.updateNotes div:empty {
+  height: 6px;
+}
+.updateNotes code {
+  font-size: 12px;
+  background: var(--hover);
 }
 .updatePackage,
 .updateProgress {

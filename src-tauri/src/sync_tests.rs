@@ -179,6 +179,7 @@ fn turning_categories_off_does_not_publish_secrets_or_remove_cloud_data() -> Res
         known: false,
         activity: false,
         settings: false,
+        terminal_input: false,
     };
     document.merge(&mut a, &mut left, partial, 1)?;
     let data = serde_json::to_string(&document)?;
@@ -300,6 +301,7 @@ fn request(action: Action, directory: &Path, revision: &str, passphrase: &str) -
         kinds: matches!(action, Action::Enable | Action::Replace).then(Kinds::default),
         revision: revision.into(),
         passphrase: passphrase.into(),
+        approval: None,
     }
 }
 
@@ -519,6 +521,9 @@ fn polling_ignores_idle_vault_and_detects_local_and_cloud_changes() -> Result<()
     command(&mut engine, &db, path, enable)?;
     assert!(engine.poll(&db, None)?);
     assert!(!engine.poll(&db, None)?);
+    engine.observed.as_mut().unwrap().checked -= Duration::from_secs(31);
+    assert!(engine.poll(&db, None)?);
+    assert!(!engine.poll(&db, None)?);
     db.update(|v| v.edit(Edit::Host(host("updated")), None))?;
     assert!(engine.poll(&db, None)?);
     assert!(!engine.poll(&db, None)?);
@@ -722,7 +727,7 @@ fn activity_sync_keeps_the_latest_completed_steps_and_filters_sensitive_output()
             id: id(),
             time,
             device: "Synthetic".into(),
-            task: "Check".into(),
+            task: format!("Check {time}"),
             outcome: if time == 230 { "Pending" } else { "Done" }.into(),
             results: vec![RunResult {
                 tail: private.clone(),
@@ -825,5 +830,406 @@ fn synced_credential_changes_revoke_a_local_monitoring_pin() -> Result<()> {
     document.merge(&mut b, &mut right, all, 4)?;
     assert!(a.credentials == b.credentials);
     assert!(b.catalog.hosts.iter().all(|h| !h.pinned));
+    Ok(())
+}
+
+#[test]
+fn server_links_require_review_and_reject_stale_vault_or_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (first, second) = (Store::memory_store()?, Store::memory_store()?);
+    let (mut sender, mut receiver) = (Engine::default(), Engine::default());
+    let data = populated()?;
+    let host = data.catalog.hosts[0].clone();
+    let identity = data.catalog.identities[0].clone();
+    let code = data.catalog.snippets[0].code.clone();
+    second.update(|v| v.edit(Edit::Identity(identity), Some(secret())))?;
+    first.update(|v| {
+        *v = data;
+        Ok(())
+    })?;
+    let phrase = sync_generate();
+    let partial = Kinds {
+        identities: false,
+        ..Kinds::default()
+    };
+    let mut enable = request(Action::Enable, root, file::ABSENT, &phrase);
+    enable.kinds = Some(partial);
+    let created = command(&mut sender, &first, root, enable)?;
+    let mut join = request(Action::Enable, root, &created.revision, &phrase);
+    join.kinds = Some(partial);
+    let pending = command(&mut receiver, &second, root, join)?;
+    assert_eq!(pending.status, "pending");
+    assert_eq!(pending.last_sync, 0);
+    assert!(!serde_json::to_string(&pending)?.contains(&code));
+    let snapshot = second.snapshot()?;
+    assert!(snapshot.host(&host.id)?.auth == Auth::Pending);
+    assert!(snapshot.host(&host.id)?.startup.is_empty());
+    assert_eq!(
+        Engine::default()
+            .preview(&Profile::load(&snapshot)?, None, Some(root))
+            .status,
+        "pending"
+    );
+    let approve = |choice, revision: &str| -> Result<Request> {
+        let mut action = request(Action::Approve, root, revision, "");
+        action.approval = Some(Approval {
+            revision: review_revision(&second, &choice)?,
+            choice,
+        });
+        Ok(action)
+    };
+    let bind = Choice::Identity(host.id.clone());
+    let startup = Choice::Startup(host.id.clone());
+    let stale = approve(bind.clone(), &pending.revision)?;
+    second.update(|v| {
+        v.catalog
+            .hosts
+            .iter_mut()
+            .find(|item| item.id == host.id)
+            .unwrap()
+            .name = "Local rename".into();
+        Ok(())
+    })?;
+    assert_eq!(
+        failure(command(&mut receiver, &second, root, stale)),
+        Issue::Changed
+    );
+    assert!(second.snapshot()?.host(&host.id)?.auth == Auth::Pending);
+    let renamed = command(&mut receiver, &second, root, Request::default())?;
+    let bound = command(
+        &mut receiver,
+        &second,
+        root,
+        approve(bind, &renamed.revision)?,
+    )?;
+    let snapshot = second.snapshot()?;
+    assert!(snapshot.host(&host.id)?.auth == Auth::Identity);
+    assert!(snapshot.host(&host.id)?.startup.is_empty());
+    let review = Profile::load(&snapshot)?.state.review(
+        &snapshot,
+        startup.clone(),
+        review_revision(&second, &startup)?,
+    )?;
+    assert!(serde_json::to_string(&review)?.contains(&code));
+    let stale = approve(startup.clone(), &bound.revision)?;
+    first.update(|v| {
+        v.catalog.snippets[0].code = "echo revised".into();
+        Ok(())
+    })?;
+    command(&mut sender, &first, root, Request::default())?;
+    assert_eq!(
+        failure(command(&mut receiver, &second, root, stale)),
+        Issue::Changed
+    );
+    let revised = command(&mut receiver, &second, root, Request::default())?;
+    assert!(second.snapshot()?.host(&host.id)?.startup.is_empty());
+    let done = command(
+        &mut receiver,
+        &second,
+        root,
+        approve(startup, &revised.revision)?,
+    )?;
+    assert_eq!(done.status, "synced");
+    assert_eq!(second.snapshot()?.host(&host.id)?.startup, host.startup);
+    assert_eq!(second.snapshot()?.catalog.snippets[0].code, "echo revised");
+    assert_eq!(done.revision, revised.revision);
+    Ok(())
+}
+
+#[test]
+fn unresolved_forwards_and_deletions_remain_pending_until_dependencies_change() -> Result<()> {
+    let (mut a, mut b) = (populated()?, Vault::default());
+    let (mut left, mut right) = (State::default(), State::default());
+    let mut doc = Document::default();
+    let all = Kinds::default();
+    doc.merge(&mut a, &mut left, all, 1)?;
+    let forwards_only = Kinds {
+        servers: false,
+        identities: false,
+        ..all
+    };
+    doc.merge(&mut b, &mut right, forwards_only, 2)?;
+    assert!(b.catalog.forwards.is_empty());
+    assert!(right
+        .pending
+        .iter()
+        .any(|p| p.kind == "forward" && p.item == "Web"));
+    right.configure(forwards_only, all);
+    doc.merge(&mut b, &mut right, all, 3)?;
+    assert_eq!(b.catalog.forwards.len(), 1);
+    assert!(!right.pending.iter().any(|p| p.kind == "forward"));
+    let no_forwards = Kinds {
+        forwards: false,
+        ..all
+    };
+    right.configure(all, no_forwards);
+    let removed = a.catalog.hosts[0].id.clone();
+    a.catalog.forwards.clear();
+    a.edit(Edit::Delete(removed.clone()), None)?;
+    a.edit(Edit::Delete(a.catalog.identities[0].id.clone()), None)?;
+    doc.merge(&mut a, &mut left, all, 4)?;
+    for time in [5, 181 * 86_400_000] {
+        doc.merge(&mut b, &mut right, no_forwards, time)?;
+        assert!(b.host(&removed).is_ok());
+        assert!(right
+            .pending
+            .iter()
+            .any(|p| p.kind == "server" && p.item == "alpha"));
+        assert!(right
+            .pending
+            .iter()
+            .any(|p| p.kind == "identity" && p.item == "Shared"));
+    }
+    b.catalog.forwards.clear();
+    doc.merge(&mut b, &mut right, no_forwards, 182 * 86_400_000)?;
+    assert!(right.pending.is_empty());
+    assert!(b.host(&removed).is_err());
+    assert!(b.catalog.identities.is_empty());
+    Ok(())
+}
+
+#[test]
+fn forward_draft_syncs_and_can_be_completed_on_another_device() -> Result<()> {
+    let (mut a, mut b) = (populated()?, Vault::default());
+    let (mut left, mut right) = (State::default(), State::default());
+    let mut doc = Document::default();
+    let mut draft = a.catalog.forwards[0].clone();
+    draft.port = 0;
+    a.edit(Edit::ForwardDraft(draft.clone()), None)?;
+    doc.merge(&mut a, &mut left, Kinds::default(), 1)?;
+    doc.merge(&mut b, &mut right, Kinds::default(), 2)?;
+    assert!(b.catalog.forwards[0] == draft);
+    assert!(b.catalog.forwards[0].target_address().is_none());
+    draft.port = 443;
+    b.edit(Edit::Forward(draft.clone()), None)?;
+    doc.merge(&mut b, &mut right, Kinds::default(), 3)?;
+    doc.merge(&mut a, &mut left, Kinds::default(), 4)?;
+    assert!(a.catalog.forwards[0] == draft);
+    assert_eq!(a.catalog.forwards[0].target_address(), Some("localhost"));
+    Ok(())
+}
+
+#[test]
+fn detached_forwards_sync_without_selecting_a_replacement_server() -> Result<()> {
+    let (mut a, mut b) = (populated()?, Vault::default());
+    let mut doc = Document::default();
+    let kinds = Kinds {
+        servers: false,
+        ..Kinds::default()
+    };
+    a.catalog.forwards[0].host.clear();
+    doc.merge(&mut a, &mut State::default(), kinds, 1)?;
+    let mut right = State::default();
+    doc.merge(&mut b, &mut right, kinds, 2)?;
+    assert!(b.catalog.hosts.is_empty());
+    assert!(b.catalog.forwards[0].host.is_empty());
+    assert!(right.pending.is_empty());
+    Ok(())
+}
+
+#[test]
+fn terminal_inputs_require_opt_in_and_review_while_language_and_glass_stay_local() -> Result<()> {
+    let (mut a, mut b) = (Vault::default(), Vault::default());
+    let (mut left, mut right) = (State::default(), State::default());
+    let mut doc = Document::default();
+    let plain = Kinds::default();
+    let with_input = Kinds {
+        terminal_input: true,
+        ..plain
+    };
+    a.local.insert(
+        "preferences".into(),
+        json!({
+            "language":"zh","glass":true,"clipboardWrite":true,
+            "terminal":{"keybind":"ctrl+a=text:review", "clipboard-paste-protection":"false",
+            "title":"Shared title", "clipboard-trim-trailing-spaces":"false"}
+        }),
+    );
+    b.local.insert(
+        "preferences".into(),
+        json!({
+            "language":"en","glass":false,"terminal":{"keybind":"ctrl+a=select_all"}
+        }),
+    );
+    doc.merge(&mut a, &mut left, plain, 1)?;
+    let serialized = serde_json::to_string(&doc)?;
+    for key in [
+        "language",
+        "glass",
+        "clipboardWrite",
+        "keybind",
+        "clipboard-paste-protection",
+    ] {
+        assert!(!serialized.contains(key));
+    }
+    left.configure(plain, with_input);
+    doc.merge(&mut a, &mut left, with_input, 2)?;
+    doc.merge(&mut b, &mut right, plain, 3)?;
+    assert_eq!(b.local["preferences"]["language"], "en");
+    assert_eq!(b.local["preferences"]["glass"], false);
+    assert_eq!(b.local["preferences"]["terminal"]["title"], "Shared title");
+    assert_eq!(
+        b.local["preferences"]["terminal"]["clipboard-trim-trailing-spaces"],
+        "false"
+    );
+    assert!(right.pending.is_empty());
+    right.configure(plain, with_input);
+    for time in [4, 5] {
+        let changes = doc.merge(&mut b, &mut right, with_input, time)?;
+        assert!(!changes.upload);
+        assert_eq!(right.pending.len(), 2);
+        assert_eq!(
+            b.local["preferences"]["terminal"]["keybind"],
+            "ctrl+a=select_all"
+        );
+        assert!(b.local["preferences"]["terminal"]["clipboard-paste-protection"].is_null());
+    }
+    right.approve(&mut b, &Choice::Terminal("terminal.keybind".into()))?;
+    assert!(!doc.merge(&mut b, &mut right, with_input, 6)?.upload);
+    assert_eq!(
+        b.local["preferences"]["terminal"]["keybind"],
+        "ctrl+a=text:review"
+    );
+    assert_eq!(right.pending.len(), 1);
+    right.configure(with_input, plain);
+    assert!(!doc.merge(&mut b, &mut right, plain, 7)?.upload);
+    assert!(right.pending.is_empty());
+    assert!(serde_json::to_string(&doc)?.contains("ctrl+a=text:review"));
+    Ok(())
+}
+
+#[test]
+fn activity_limit_counts_completed_tasks_with_up_to_a_hundred_steps_each() -> Result<()> {
+    let (mut a, mut b) = (Vault::default(), Vault::default());
+    for task in 0..205 {
+        for step in 0..if task == 204 { 125 } else { 2 } {
+            a.catalog.activity.push(Step {
+                time: task * 200 + step + 1,
+                task: format!("Task {task}"),
+                id: id(),
+                outcome: if step == 124 { "Pending" } else { "Done" }.into(),
+                ..Default::default()
+            });
+        }
+    }
+    let mut doc = Document::default();
+    doc.merge(&mut a, &mut State::default(), Kinds::default(), 1)?;
+    doc.merge(&mut b, &mut State::default(), Kinds::default(), 2)?;
+    let received = &b.catalog.activity;
+    let groups = Step::groups(received);
+    assert_eq!(groups.len(), 200);
+    assert_eq!(groups.last().unwrap().len(), 100);
+    assert_eq!(received.len(), 199 * 2 + 100);
+    assert_eq!(received[0].task, "Task 5");
+    assert_eq!(received.last().unwrap().time, 204 * 200 + 124);
+    assert!(received.iter().all(|s| s.outcome != "Pending"));
+    Ok(())
+}
+
+#[test]
+fn provider_conflict_copies_pause_writes_without_opening_other_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = Folder::select(&temp.path().to_string_lossy(), None)?;
+    fs::write(temp.path().join("TamioX.sync.bak"), b"unrelated")?;
+    assert!(!folder.read()?.exists());
+    for name in [
+        "TamioX (conflicted copy).sync",
+        "TamioX.sync (2)",
+        "TamioX.sync-conflict-1.sync",
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, b"untouched")?;
+        assert_eq!(Issue::from(&folder.read().err().unwrap()), Issue::Conflict);
+        assert!(folder
+            .prepare_publish(file::ABSENT, Change::Replace(folder.stage(b"new")?))
+            .is_err());
+        assert!(!temp.path().join("TamioX.sync").exists());
+        assert_eq!(fs::read(&path)?, b"untouched");
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_sync_passphrases_use_unambiguous_groups() {
+    let phrase = sync_generate();
+    let groups: Vec<_> = phrase.split('-').collect();
+    assert_eq!(groups.len(), 13);
+    assert!(groups.iter().all(|g| g.len() == 4
+        && g.chars()
+            .all(|c| "abcdefghjkmnpqrstuvwxyz23456789".contains(c))));
+}
+
+#[test]
+fn legacy_language_and_glass_are_preserved_in_the_file_but_do_not_apply() -> Result<()> {
+    let mut data = serde_json::to_value(Document::default())?;
+    data["settings"]["language"] = json!({ "value":"en", "modified":1 });
+    data["settings"]["glass"] = json!({ "value":false, "modified":1 });
+    let mut doc: Document = serde_json::from_value(data.clone())?;
+    let mut vault = Vault::default();
+    let local = json!({ "language":"zh", "glass":true });
+    vault.local.insert("preferences".into(), local.clone());
+    let mut state = State::default();
+    for now in [2, 3] {
+        let changes = doc.merge(&mut vault, &mut state, Kinds::default(), now)?;
+        assert!(changes.preferences.is_none());
+        assert!(!changes.upload);
+        assert_eq!(vault.local["preferences"], local);
+        assert_eq!(serde_json::to_value(&doc)?, data);
+    }
+    Ok(())
+}
+
+#[test]
+fn server_only_identity_change_does_not_reuse_the_old_login() -> Result<()> {
+    let (mut a, mut b) = (populated()?, Vault::default());
+    let (mut left, mut right) = (State::default(), State::default());
+    let mut document = Document::default();
+    let all = Kinds::default();
+    document.merge(&mut a, &mut left, all, 1)?;
+    let mut next = a.catalog.identities[0].clone();
+    next.id = id();
+    let host_id = a.catalog.hosts[0].id.clone();
+    a.edit(Edit::Identity(next.clone()), Some(secret()))?;
+    a.catalog.hosts[0].identity = next.id;
+    let partial = Kinds {
+        identities: false,
+        ..all
+    };
+    left.configure(all, partial);
+    document.merge(&mut a, &mut left, partial, 2)?;
+    document.merge(&mut b, &mut right, all, 3)?;
+    assert!(b.host(&host_id)?.auth == Auth::Pending);
+    assert!(right.pending.iter().any(|p| p.kind == "loginMissing"));
+    assert!(!document.merge(&mut b, &mut right, all, 4)?.upload);
+    Ok(())
+}
+
+#[test]
+fn a_shortcut_containing_a_saved_credential_neither_uploads_nor_deletes_the_prior_value(
+) -> Result<()> {
+    let mut vault = populated()?;
+    let mut state = State::default();
+    let mut doc = Document::default();
+    let kinds = Kinds {
+        identities: false,
+        terminal_input: true,
+        ..Kinds::default()
+    };
+    let secret = vault.credentials.values().next().unwrap().value.clone();
+    doc.merge(&mut vault, &mut state, kinds, 1)?;
+    vault.local.get_mut("preferences").unwrap()["terminal"]["keybind"] =
+        json!(format!("ctrl+a=text:{secret}"));
+    for now in [2, 3] {
+        assert!(!doc.merge(&mut vault, &mut state, kinds, now)?.upload);
+        assert!(state
+            .pending
+            .iter()
+            .any(|p| p.kind == "sensitive" && p.review.is_none()));
+        let data = serde_json::to_string(&doc)?;
+        assert!(!data.contains(&secret));
+        assert!(data.contains("private-binding"));
+    }
     Ok(())
 }

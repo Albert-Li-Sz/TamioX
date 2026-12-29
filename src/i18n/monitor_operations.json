@@ -1,0 +1,15 @@
+{
+  "Loading containers…": "正在加载容器…",
+  "Loading processes…": "正在加载进程…",
+  "Retrying query…": "正在重试查询…",
+  "Start time unavailable. This process is read-only.": "无法核对启动时间，该进程仅可查看。",
+  "Docker was not found. Check that it is installed and on the SSH account’s PATH.": "未找到 Docker。请检查是否已安装，并确认 SSH 账户的 PATH 包含 Docker。",
+  "Docker denied access. Ask the administrator to check this account’s Docker socket and group permissions.": "Docker 拒绝访问。请联系管理员检查此账户的 Docker 套接字和用户组权限。",
+  "Could not list containers. Check that the Docker daemon is running.": "无法列出容器。请检查 Docker 守护进程是否运行。",
+  "The container list exceeds 8 MiB or 32,768 rows.": "容器列表超过 8 MiB 或 32,768 行。",
+  "Some container statistics are unavailable. Retrying…": "部分容器统计暂不可用，正在重试…",
+  "Docker statistics timed out after 30 seconds. Retrying…": "读取 Docker 统计已超过 30 秒，正在重试…",
+  "Short ID only. Container controls are disabled.": "仅返回了短 ID，无法安全执行容器操作。",
+  "Previous containers": "上一页容器",
+  "Next containers": "下一页容器"
+}

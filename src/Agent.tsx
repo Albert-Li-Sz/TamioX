@@ -9,12 +9,25 @@ import {
   type ReactNode,
 } from "react"
 import { listen } from "@tauri-apps/api/event"
-import { ChevronRight, ShieldCheck } from "lucide-react"
+import { ChevronRight, ShieldCheck, Sparkles } from "lucide-react"
 import { call, desktop, language, load, t, writeClipboard } from "./api"
 import { Modal } from "./EditorFrame"
 import { displayName, usePreferences } from "./preferences"
 import { formatPlan } from "./mcpPlan"
-import { groupActivity, mcpConfig, visible, type Step, type SkillClient } from "./agentModel"
+import {
+  activityHosts,
+  activityPreview,
+  approvalSeconds,
+  completedQuery,
+  groupActivity,
+  mcpConfig,
+  relativeActivityTime,
+  taskId,
+  taskTime,
+  visible,
+  type Step,
+  type SkillClient,
+} from "./agentModel"
 import { empty, type Catalog } from "./model"
 import "./agent.css"
 
@@ -30,17 +43,25 @@ type Request = {
   detail: string
 }
 type Decision = "deny" | "once" | "hour" | "always"
-type Grant = { id: string; client: string; source: string; expiresAt: number | null }
+type Grant = { id: string; client: string; source: string; expiresAt: number | null; superseded: boolean }
 type Status = {
   enabled: boolean
   running: boolean
   executable: string
   request?: Request | null
+  queued: number
+  deadline: number
   grants: Grant[]
   error?: string | null
 }
 
-const readStatus = () => call<Status>("agent_status")
+async function readStatus(): Promise<Status> {
+  // Native expiry uses a monotonic clock. Avoid moving a deadline when
+  // the user changes the system date while the approval sheet is open.
+  const start = performance.now()
+  const data = await call<Omit<Status, "deadline"> & { remainingMs: number | null }>("agent_status")
+  return { ...data, deadline: start + (data.remainingMs ?? 0) }
+}
 const AgentContext = createContext<ReturnType<typeof useDesktopData<Status>> | null>(null)
 
 // The event carries no request details. Always reread native state, and ignore
@@ -99,21 +120,50 @@ export function AgentMode({ standard }: { standard: ReactNode }) {
   return (
     <AgentContext.Provider value={state}>
       {standard}
-      {request && <Approval key={request.id} request={request} refresh={state.refresh} />}
+      {request && state.data && (
+        <Approval
+          key={request.id}
+          request={request}
+          deadline={state.data.deadline}
+          queued={state.data.queued}
+          refresh={state.refresh}
+        />
+      )}
     </AgentContext.Provider>
   )
 }
 
-function Approval({ request, refresh }: { request: Request; refresh: () => void }) {
+function Approval({
+  request,
+  deadline,
+  queued,
+  refresh,
+}: Pick<Status, "deadline" | "queued"> & { request: Request; refresh: () => void }) {
   usePreferences()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [resolved, setResolved] = useState(false)
+  const [left, setLeft] = useState(() => approvalSeconds(deadline, performance.now()))
+  useEffect(() => {
+    let timer: number | undefined
+    function tick() {
+      const remaining = approvalSeconds(deadline, performance.now())
+      setLeft(remaining)
+      if (remaining > 0) timer = window.setTimeout(tick, 250)
+      else timer = window.setTimeout(refresh, 250)
+    }
+    tick()
+    return () => window.clearTimeout(timer)
+  }, [deadline, refresh])
+  const { summary, detail } = useMemo(
+    () => formatPlan(request.tool, request.summary, request.detail),
+    [request, language],
+  )
   if (resolved) return null
-  const { summary, detail } = formatPlan(request.tool, request.summary, request.detail)
   const remember = request.remember && !!request.source
   const decide = async (decision: Decision) => {
     if (busy) return
+    if (performance.now() >= deadline) return refresh()
     setBusy(true)
     try {
       await call("decide", { id: request.id, decision })
@@ -126,7 +176,14 @@ function Approval({ request, refresh }: { request: Request; refresh: () => void 
     }
   }
   return (
-    <Modal title={t("Review MCP request")} wide close={busy ? undefined : () => void decide("deny")}>
+    <Modal
+      title={t("Review MCP request")}
+      subtitle={t("{seconds} s left · {count} more waiting")
+        .replace("{seconds}", String(left))
+        .replace("{count}", String(queued))}
+      wide
+      close={busy ? undefined : () => void decide("deny")}
+    >
       <div className="sheetBody mcpApproval">
         <div className="mcpHeading">
           <ShieldCheck aria-hidden />
@@ -135,7 +192,9 @@ function Approval({ request, refresh }: { request: Request; refresh: () => void 
         <dl>
           <dt>{t("Client name")}</dt>
           <dd>
-            <bdi>{visible(request.client)}</bdi>
+            <bdi>
+              {request.client === "Unnamed MCP client" ? t("Unnamed MCP client") : visible(request.client)}
+            </bdi>
           </dd>
           <dt>{t("Application")}</dt>
           <dd>
@@ -175,7 +234,7 @@ function Approval({ request, refresh }: { request: Request; refresh: () => void 
         <p>
           {remember
             ? t(
-                "Allow for 1 Hour and Always Allow cover future commands and changes on all servers for this client. Revoke access in Settings → MCP.",
+                "Allow for 1 Hour and Always Allow cover reads, commands and changes on all servers for this client version. Revoke access in Settings → MCP.",
               )
             : t("This request requires a separate approval. Only one-time access is available.")}
         </p>
@@ -186,21 +245,21 @@ function Approval({ request, refresh }: { request: Request; refresh: () => void 
         )}
       </div>
       <footer className="mcpDecisions">
-        <button className="border" disabled={busy} onClick={() => void decide("deny")}>
-          {t("Deny")}
+        <button className="primary" disabled={busy || !left} onClick={() => void decide("once")}>
+          {t("Allow once")}
         </button>
         {remember && (
           <>
-            <button className="border" disabled={busy} onClick={() => void decide("hour")}>
+            <button className="border" disabled={busy || !left} onClick={() => void decide("hour")}>
               {t("Allow for 1 Hour")}
             </button>
-            <button className="border" disabled={busy} onClick={() => void decide("always")}>
+            <button className="border" disabled={busy || !left} onClick={() => void decide("always")}>
               {t("Always Allow")}
             </button>
           </>
         )}
-        <button className="primary" disabled={busy} onClick={() => void decide("once")}>
-          {t("Allow once")}
+        <button className="border" disabled={busy || !left} onClick={() => void decide("deny")}>
+          {t("Deny")}
         </button>
       </footer>
     </Modal>
@@ -208,9 +267,9 @@ function Approval({ request, refresh }: { request: Request; refresh: () => void 
 }
 
 const serverDescription =
-  "Agents (Claude Code, Codex, any MCP client) can list your servers and their live status and, with your approval, run commands and manage servers, keys, snippets and port forwards. TamioX never shares saved passwords or private keys."
+  "With your approval, agents can read server details, live status and activity, run commands and manage servers, SSH identities, snippets and port forwards. TamioX logs access and never shares saved passwords or private keys."
 const approvalDescription =
-  "Every command and change asks you first. “Allow for 1 Hour” lets that agent continue without asking for an hour. “Always Allow” lets it work while you are away until you revoke access here."
+  "Reads and activity reports also require approval. Each request expires after two minutes in the queue. Remembered access applies to one client version on all servers. Some actions always require separate approval. Turning off MCP clears one-hour grants."
 const skillDescription =
   "Teaches an agent to read server activity first, run commands through TamioX and report changes made by other means."
 const sections = [
@@ -238,6 +297,8 @@ const sections = [
     "Codex",
     "TamioX skill",
     "Install Skill",
+    "Update Skill…",
+    "Moving from Tamio",
     "Copy Command",
     "Prompt",
     "Other MCP clients",
@@ -248,9 +309,10 @@ const sections = [
   ],
   ["Agent Activity", "Server", "Task", "Device", "Clear Activity…", "History", "Log", "Search activity"],
 ]
-function matches(words: string[], query: string) {
+function matches(words: string[], query: string, grants?: Grant[]) {
   const terms = ["MCP", "AI agent", ...words]
     .flatMap((word) => [word, t(word)])
+    .concat(words === sections[0] ? (grants ?? []).map((grant) => grant.client) : [])
     .join(" ")
     .toLowerCase()
   return query
@@ -259,7 +321,10 @@ function matches(words: string[], query: string) {
     .split(/\s+/)
     .every((word) => terms.includes(word))
 }
-export const matchesMcpSettings = (query: string) => sections.some((words) => matches(words, query))
+export function useMatchesMcpSettings() {
+  const grants = useContext(AgentContext)?.data?.grants
+  return useCallback((query: string) => sections.some((words) => matches(words, query, grants)), [grants])
+}
 
 export function AgentSettings({ catalog, query = "" }: { catalog?: Catalog; query?: string }) {
   const shared = useContext(AgentContext)
@@ -269,7 +334,7 @@ export function AgentSettings({ catalog, query = "" }: { catalog?: Catalog; quer
     <>
       {sections.map(
         (words, index) =>
-          matches(words, query) && (
+          matches(words, query, state.data?.grants) && (
             <section className="settingsGroup mcpGroup" key={words[0]}>
               <h2>
                 {query.trim() && "MCP · "}
@@ -341,6 +406,11 @@ function ServerSettings({ data, refresh, error }: ReturnType<typeof useDesktopDa
     }
   }
   const problem = failure || error || data?.error
+  const status = error || data?.error || !desktop
+    ? "Unavailable"
+    : !data || (data.enabled && !data.running)
+      ? "Checking…"
+      : data.running ? "Running" : "Off"
   return (
     <>
       <Row title={t("MCP server")} help={t(serverDescription)}>
@@ -368,7 +438,7 @@ function ServerSettings({ data, refresh, error }: ReturnType<typeof useDesktopDa
       >
         <div className="settingsActions">
           <span role="status" className={"mcpStatus" + (data?.running && !error ? " running" : "")}>
-            {t(error || !desktop ? "Unavailable" : !data ? "Checking…" : data.running ? "Running" : "Off")}
+            {t(status)}
           </span>
           {error && (
             <button className="settingsButton" onClick={refresh}>
@@ -384,16 +454,18 @@ function ServerSettings({ data, refresh, error }: ReturnType<typeof useDesktopDa
           title={<bdi title={visible(grant.source)}>{visible(grant.client)}</bdi>}
           help={
             <>
-              {grant.expiresAt === null
-                ? t("Always allowed to run commands and make changes without asking.")
-                : t("Allowed to run commands and make changes without asking until {time}.").replace(
-                    "{time}",
-                    new Date(grant.expiresAt).toLocaleTimeString(language, {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    }),
-                  )}
-              {(count.get(grant.client) ?? 0) > 1 && (
+              {grant.superseded
+                ? t("Inactive. The application changed. Review the new version before granting access again.")
+                : grant.expiresAt === null
+                  ? t("Always allowed for this version of the application.")
+                  : t("Allowed for this version until {time}.").replace(
+                      "{time}",
+                      new Date(grant.expiresAt).toLocaleTimeString(language, {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      }),
+                    )}
+              {(grant.superseded || (count.get(grant.client) ?? 0) > 1) && (
                 <code dir="ltr" className="mcpSource">
                   {visible(grant.source)}
                 </code>
@@ -415,7 +487,7 @@ function ServerSettings({ data, refresh, error }: ReturnType<typeof useDesktopDa
   )
 }
 
-function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+function CopyButton({ text, label = "Copy", copied }: { text: string; label?: string; copied?: () => void }) {
   const [result, setResult] = useState("")
   useEffect(() => {
     if (!result) return
@@ -426,6 +498,7 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
     try {
       await writeClipboard(text)
       setResult("Copied")
+      copied?.()
     } catch {
       setResult("Copy failed")
     }
@@ -437,79 +510,136 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   )
 }
 
-function CopyRow({ title, help, text }: { title: string; help: string; text: string }) {
+function CopyRow({ title, help, text, copied }: { title: string; help: string; text: string; copied?: () => void }) {
   return (
     <Row title={t(title)} help={t(help)} className="mcpCopyRow">
       <div className="mcpCopy">
         <pre dir="ltr">{text}</pre>
-        <CopyButton text={text} />
+        <CopyButton key={text} text={text} copied={copied} />
       </div>
     </Row>
   )
 }
 
+type SkillStatus = { state: "installed" | "missing" } | { state: "different"; revision: string }
+
 function Setup({ data, error: unavailable, refresh }: ReturnType<typeof useDesktopData<Status>>) {
-  const executable = data?.executable
+  const executable = data?.executable ?? ""
   const [client, setClient] = useState<SkillClient>("claude")
   const [busy, setBusy] = useState(false)
-  const [installed, setInstalled] = useState(false)
+  const [status, setStatus] = useState<SkillStatus>()
+  const [checkFailure, setCheckFailure] = useState("")
+  const [confirm, setConfirm] = useState<string>()
+  const [backup, setBackup] = useState("")
   const [error, setError] = useState("")
-  if (!executable)
-    return (
-      <Row
-        title={t("Other MCP clients")}
-        help={t(
-          !desktop
-            ? "Open the desktop app to use this feature."
-            : unavailable || (data ? "MCP executable unavailable" : "Checking…"),
-        )}
-      >
-        {desktop && (unavailable || data) && (
-          <button className="settingsButton" onClick={refresh}>
-            {t("Retry")}
-          </button>
-        )}
-      </Row>
-    )
-  const { windows, claude, codex, command, skill, config } = mcpConfig(executable, client)
+  const { windows, claude, codex, command, guide, skill, config } = mcpConfig(executable, client)
+  useEffect(() => {
+    if (!desktop || busy) return
+    let current = true
+    const check = () => {
+      void call<SkillStatus>("agent_skill_status", { client })
+        .then((value) => {
+          if (current) {
+            setStatus(value)
+            setCheckFailure("")
+          }
+        })
+        .catch((e) => {
+          if (current) {
+            setStatus(undefined)
+            setCheckFailure(String(e))
+          }
+        })
+    }
+    check()
+    window.addEventListener("focus", check)
+    return () => {
+      current = false
+      window.removeEventListener("focus", check)
+    }
+  }, [client, busy])
+  function choose(next: SkillClient) {
+    if (busy || client === next) return
+    setClient(next)
+    setCheckFailure("")
+    setError("")
+    setStatus(undefined)
+    setConfirm(undefined)
+    setBackup("")
+  }
+  const fields: Record<string, string> = {
+    skill,
+    guide,
+    config: JSON.stringify({ command: executable, args: ["--mcp"] }),
+    url: "https://github.com/Albert-Li-Sz/TamioX/blob/main/skills/tamiox/SKILL.md",
+  }
   const prompt = t(
-    "My SSH servers are in TamioX. Connect to its stdio MCP server using {config}. Read the TamioX skill at {skill} if installed. Check get_activity before working on each server. Use run_command or run_snippet and give related steps the same task. Report changes made outside TamioX with log_activity. Ask me to approve changes and keep credentials out of commands and logs.",
-  )
-    .replace("{skill}", skill)
-    .replace("{config}", () => JSON.stringify({ command: executable, args: ["--mcp"] }))
-  async function install() {
+    "Connect to the TamioX stdio MCP server using {config}. Read the skill at {skill}. If it is missing, run {guide} to read the bundled guide or see {url}. Check get_activity before working on each server. Use run_command or run_snippet and give related steps the same task. Report changes made outside TamioX with log_activity. Wait for my approval and keep credentials out of commands and logs.",
+  ).replace(/\{(skill|guide|config|url)\}/g, (_, key: string) => fields[key])
+  async function install(revision?: string) {
+    if (busy) return
     setBusy(true)
     setError("")
-    setInstalled(false)
+    setConfirm(undefined)
+    setBackup("")
     try {
-      await call("agent_install_skill", { client })
-      setInstalled(true)
+      const saved = await call<string | null>("agent_install_skill", { client, revision })
+      if (saved) setBackup(skill.replace(/SKILL\.md$/, "") + saved)
+      setStatus({ state: "installed" })
     } catch (e) {
-      setError(t(String(e)))
+      setError(String(e))
     } finally {
       setBusy(false)
     }
   }
   return (
     <>
-      <CopyRow
-        title="Claude Code"
-        help={windows ? "Run once in PowerShell." : "Run once in Terminal."}
-        text={claude}
-      />
-      <CopyRow title="Codex" help="Add to ~/.codex/config.toml." text={codex} />
+      {executable ? (
+        <>
+          <Row
+            title={t("Moving from Tamio")}
+            help={t("Replace your client's old tamio entry with tamiox and the --mcp argument. Copying a client configuration selects its skill below.")}
+          />
+          <CopyRow
+            title="Claude Code"
+            help={windows ? "Run once in PowerShell." : "Run once in Terminal."}
+            text={claude}
+            copied={() => choose("claude")}
+          />
+          <CopyRow title="Codex" help="Add to ~/.codex/config.toml." text={codex} copied={() => choose("codex")} />
+        </>
+      ) : (
+        <Row
+          title={t("Other MCP clients")}
+          help={t(
+            !desktop
+              ? "Open the desktop app to use this feature."
+              : unavailable || (data ? "MCP executable unavailable" : "Checking…"),
+          )}
+        >
+          {desktop && (unavailable || data) && (
+            <button className="settingsButton" onClick={refresh}>
+              {t("Retry")}
+            </button>
+          )}
+        </Row>
+      )}
       <Row
         title={t("TamioX skill")}
         help={
           <>
             {t(skillDescription)}
             <span className="mcpSkillPath" role="status">
-              {installed && t("Installed") + " · "}
+              {status?.state === "installed" && t("Installed") + " · "}
+              {status?.state === "different" && t("A different version is installed.") + " "}
               {skill}
             </span>
-            {error && (
+            {backup && (
+              <span className="mcpSkillPath">{t("Saved a backup at {path}").replace("{path}", backup)}</span>
+            )}
+            {(error || checkFailure) && (
               <span className="mcpError" role="alert">
-                {error}
+                {t(error || checkFailure)}
               </span>
             )}
           </>
@@ -520,31 +650,47 @@ function Setup({ data, error: unavailable, refresh }: ReturnType<typeof useDeskt
             aria-label={t("Install skill for")}
             disabled={busy}
             value={client}
-            onChange={(e) => {
-              setClient(e.currentTarget.value === "codex" ? "codex" : "claude")
-              setError("")
-              setInstalled(false)
-            }}
+            onChange={(e) => choose(e.currentTarget.value === "codex" ? "codex" : "claude")}
           >
             <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
           </select>
-          <CopyButton key={client} text={command} label="Copy Command" />
-          <button className="primary" disabled={busy} onClick={() => void install()}>
-            {t(busy ? "Installing…" : "Install Skill")}
+          {executable && <CopyButton key={client} text={command} label="Copy Command" />}
+          <button
+            className="primary"
+            disabled={!desktop || busy}
+            onClick={() => status?.state === "different" ? setConfirm(status.revision) : void install()}
+          >
+            {t(busy ? "Installing…" : status?.state === "different" ? "Update Skill…" : "Install Skill")}
           </button>
         </div>
       </Row>
-      <CopyRow
-        title="Prompt"
-        help="Paste into any agent to explain where to find the TamioX MCP server and skill and how to use them."
-        text={prompt}
-      />
-      <CopyRow
-        title="Other MCP clients"
-        help="Use these command and argument fields for a stdio server."
-        text={config}
-      />
+      {executable && (
+        <>
+          <CopyRow
+            title="Prompt"
+            help="Paste into any agent to explain where to find the TamioX MCP server and skill and how to use them."
+            text={prompt}
+          />
+          <CopyRow
+            title="Other MCP clients"
+            help="Use these command and argument fields for a stdio server."
+            text={config}
+          />
+        </>
+      )}
+      {confirm && (
+        <Modal title={t("Update the TamioX skill?")} close={() => setConfirm(undefined)}>
+          <div className="sheetBody">
+            <p>{t("TamioX will keep your current file in a backup folder and install the bundled version. Your edits will only be in the backup.")}</p>
+            <code>{skill}</code>
+          </div>
+          <footer>
+            <button className="border" onClick={() => setConfirm(undefined)}>{t("Cancel")}</button>
+            <button className="primary" onClick={() => void install(confirm)}>{t("Back Up and Update")}</button>
+          </footer>
+        </Modal>
+      )}
     </>
   )
 }
@@ -557,22 +703,25 @@ const relativeTime = {
 function ActivityTime({ time }: { time: number }) {
   const date = new Date(time)
   const seconds = Math.round((time - Date.now()) / 1000)
-  const relative = relativeTime[language]
-  const label =
-    Math.abs(seconds) < 60
-      ? relative.format(0, "second")
-      : Math.abs(seconds) < 3600
-        ? relative.format(Math.round(seconds / 60), "minute")
-        : Math.abs(seconds) < 86400
-          ? relative.format(Math.round(seconds / 3600), "hour")
-          : date.toLocaleDateString(language)
+  const label = relativeActivityTime(seconds, relativeTime[language])
   return <time title={date.toLocaleString(language)}>{label}</time>
 }
 
 function outcome(step: Step, host: string) {
   const result = host && step.results?.find((result) => result.host === host)
   if (result) return result.exitCode == null ? t("No exit code") : t("Exit code") + " " + result.exitCode
-  if (step.tool === "report" && !["reported", "Pending", "Declined", "Interrupted"].includes(step.outcome))
+  if (
+    step.tool === "report" &&
+    ![
+      "reported",
+      "Pending",
+      "Declined",
+      "Interrupted",
+      "Timed out",
+      "Cancelled",
+      "Authorization revoked",
+    ].includes(step.outcome)
+  )
     return step.outcome
   if (language !== "zh" || !step.tool.startsWith("run_")) return t(step.outcome)
   if (!/^(?:exit -?\d+|failed) on \d+(?:, (?:exit -?\d+|failed) on \d+)*$/.test(step.outcome))
@@ -590,69 +739,92 @@ function outcome(step: Step, host: string) {
     .join(" / ")
 }
 
+function activityPlan(step: Step) {
+  return formatPlan(step.tool, step.summary || "", step.detail)
+}
+
 function ActivityEntry({ steps, names, host }: { steps: Step[]; names: Map<string, string>; host: string }) {
   const first = steps[0]
-  const targets = [...new Set(steps.flatMap((s) => s.hosts))].map((id) => names.get(id)).join(", ")
-  const title = first.task || formatPlan(first.tool, first.summary || "", first.detail).summary || first.tool
+  const last = steps[steps.length - 1]
+  const targets = [...new Set(steps.flatMap(activityHosts))]
+  const scope = targets.length > 1 ? "" : host
+  const title = first.task || activityPlan(first).summary || first.tool
   const [open, setOpen] = useState(false)
+  const preview = useMemo(() => (open ? "" : activityPreview(steps, activityPlan)), [steps, open, language])
   const meta = [
     first.client,
     first.device,
-    !host && targets,
+    !scope && targets.map((id) => names.get(id)).join(", "),
     steps.some((step) => step.tool === "report") && t("Client report"),
-    outcome(first, host),
+    outcome(last, scope),
   ]
     .filter(Boolean)
     .join(" · ")
   return (
-    <details className="mcpEntry" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>
-        <div className="mcpActivityLabel">
-          <strong>
-            <ChevronRight aria-hidden />
-            {visible(title)}
-            {steps.length > 1 && <small>{steps.length}</small>}
-          </strong>
-          <small className={/^(declin|deni|fail|error)/i.test(first.outcome) ? "mcpDeclined" : undefined}>
-            {visible(meta)}
-          </small>
-        </div>
-        <ActivityTime time={first.time} />
-      </summary>
-      {open &&
-        steps.map((step) => {
-          const { summary, detail } = formatPlan(step.tool, step.summary || "", step.detail)
-          return (
-            <div className="mcpStep" key={step.id}>
-              <strong>{visible(summary || step.tool)}</strong>
-              <small>
-                {visible(
-                  [
-                    step.tool === "report" ? t("Client report") : step.summary && step.tool,
-                    new Date(step.time).toLocaleString(language),
-                    !host && step.hosts.map((id) => names.get(id)).join(", "),
-                    outcome(step, host),
-                  ]
-                    .filter(Boolean)
-                    .join(" · "),
-                )}
-              </small>
-              {detail && <pre dir="ltr">{visible(detail)}</pre>}
-              {step.results
-                ?.filter((result) => !host || result.host === host)
-                .map((result, i) => (
+    <div className="mcpEntry">
+      <details onToggle={(e) => setOpen(e.currentTarget.open)}>
+        <summary>
+          <div className="mcpActivityLabel">
+            <strong>
+              <ChevronRight aria-hidden />
+              {visible(title)}
+              {steps.length > 1 && <small>{steps.length}</small>}
+            </strong>
+            <small
+              className={
+                /^(declin|deni|fail|error|timed out|cancelled|authorization revoked)/i.test(last.outcome)
+                  ? "mcpDeclined"
+                  : undefined
+              }
+            >
+              {visible(meta)}
+            </small>
+          </div>
+          <ActivityTime time={taskTime(steps)} />
+        </summary>
+        {open &&
+          steps.map((step) => {
+            const { summary, detail } = activityPlan(step)
+            return (
+              <div className="mcpStep" key={step.id}>
+                <strong>{visible(summary || step.tool)}</strong>
+                <small>
+                  {visible(
+                    [
+                      step.tool === "report" ? t("Client report") : step.summary && step.tool,
+                      new Date(step.time).toLocaleString(language),
+                      !scope && step.hosts.map((id) => names.get(id)).join(", "),
+                      outcome(step, scope),
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                  )}
+                </small>
+                {detail && <pre dir="ltr">{visible(detail)}</pre>}
+                {step.results?.map((result, i) => (
                   <div key={i} className="mcpResult">
                     <span>{visible(names.get(result.host) || t("Server"))}</span>
                     <small>
                       {result.exitCode == null ? t("No exit code") : t("Exit code") + " " + result.exitCode}
                     </small>
-                    {result.tail && <pre dir="ltr">{visible(result.tail)}</pre>}
+                    {result.tail && (
+                      <>
+                        <small>{t("Output tail")}</small>
+                        <pre dir="ltr">{visible(result.tail)}</pre>
+                      </>
+                    )}
                   </div>
                 ))}
-            </div>
-          )
-        })}
-    </details>
+              </div>
+            )
+          })}
+      </details>
+      {preview && (
+        <pre className="mcpPreview" dir="ltr">
+          {visible(preview)}
+        </pre>
+      )}
+    </div>
   )
 }
 
@@ -662,6 +834,7 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
   const { redact, language: preferenceLanguage } = usePreferences()
   const [selected, setSelected] = useState("")
   const [query, setQuery] = useState("")
+  const [showReads, setShowReads] = useState(false)
   const [limit, setLimit] = useState(50)
   const [, tick] = useState(0)
   const hasActivity = !!data.activity?.length
@@ -675,14 +848,15 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
   const [error, setError] = useState("")
   const names = useMemo(() => {
     const names = new Map<string, string>()
-    for (const step of data.activity ?? []) {
-      step.hosts.forEach((id, i) => {
+    const steps: Step[] = data.activity ?? []
+    for (const step of steps) {
+      const remember = (id: string, name?: string) => {
         const fallback =
-          redact === "none"
-            ? step.hostNames?.[i] || names.get(id) || id
-            : t("Server") + " · " + id.slice(0, 5)
+          redact === "none" ? name || names.get(id) || id : t("Server") + " · " + id.slice(0, 5)
         names.set(id, fallback)
-      })
+      }
+      step.priorHosts?.forEach(([id, name]) => remember(id, name))
+      step.hosts.forEach((id, i) => remember(id, step.hostNames?.[i]))
     }
     for (const h of data.hosts) {
       if (names.has(h.id)) names.set(h.id, displayName(h, redact))
@@ -690,11 +864,13 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
     return names
   }, [data, redact, preferenceLanguage])
   const server = host ?? (names.has(selected) ? selected : "")
-  const groups = useMemo(
+  const matching = useMemo(
     () => groupActivity(data.activity ?? [], server, query, names),
     [data, server, query, names],
   )
-  useEffect(() => setLimit(50), [server, query])
+  const actions = useMemo(() => matching.filter((group) => !completedQuery(group)), [matching])
+  const groups = showReads ? matching : actions
+  useEffect(() => setLimit(50), [server, query, showReads])
   async function clear() {
     if (busy) return
     setBusy(true)
@@ -726,7 +902,15 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
         {t("Checking…")}
       </p>
     )
-  if (!hasActivity || (host && !names.has(host)))
+  if (host && !names.has(host))
+    return (
+      <div className="empty mcpServerEmpty">
+        <Sparkles aria-hidden />
+        <strong>{t("No activity yet")}</strong>
+        <span>{t("Commands, changes and reports involving this server appear here.")}</span>
+      </div>
+    )
+  if (!hasActivity)
     return (
       <div className="mcpActivity">
         <Row
@@ -738,7 +922,10 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
   return (
     <div className="mcpActivity">
       {!host && (
-        <Row title={t("Server")} help={t("Show what agents did on one server or all servers.")}>
+        <Row
+          title={t("Server")}
+          help={t("Filter by server to see complete tasks, including steps on other servers.")}
+        >
           <select
             aria-label={t("Server")}
             value={server}
@@ -765,10 +952,34 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
         placeholder={t("Search tasks, clients, devices or commands")}
         onChange={(e) => setQuery(e.currentTarget.value)}
       />
-      {groups.length === 0 && <p className="muted">{t("No matching activity")}</p>}
+      {matching.length > actions.length && (
+        <label className="mcpReads">
+          <input
+            type="checkbox"
+            checked={showReads}
+            onChange={(e) => setShowReads(e.currentTarget.checked)}
+          />
+          {t("Show successful read-only tasks ({count})").replace(
+            "{count}",
+            String(matching.length - actions.length),
+          )}
+        </label>
+      )}
+      {groups.length === 0 && (
+        <p className="muted">
+          {matching.length ? t("Only read-only tasks match.") : t("No matching activity")}
+        </p>
+      )}
       {groups.slice(0, limit).map((group) => (
-        <ActivityEntry key={group[0].id} steps={group} names={names} host={server} />
+        <ActivityEntry key={taskId(group)} steps={group} names={names} host={server} />
       ))}
+      {!host && (
+        <p className="muted mcpRetention">
+          {t(
+            "This device keeps up to 5,000 tasks and the last 100 steps per task. Older history is removed sooner if it reaches 16 MiB.",
+          )}
+        </p>
+      )}
       <div className="mcpActivityActions">
         {groups.length > limit && (
           <button className="settingsButton" onClick={() => setLimit((v) => v + 50)}>

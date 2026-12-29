@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { empty, endpoint, newHost } from "../src/model.ts"
+import { empty, endpoint, metric, newHost } from "../src/model.ts"
 import { currentMetrics, metricTargets, syncMetricWatches } from "../src/metricWatches.ts"
 import { trayEntries, trayReading } from "../src/trayModel.ts"
 
@@ -164,7 +164,7 @@ test("a reconnect records the new connection once and cannot run duplicate retry
   first.emit({ type: "end", value: "ended" })
   first.emit({ type: "end", value: "again" })
   sync({ ...catalog, generation: 10 })
-  t.mock.timers.tick(29999)
+  t.mock.timers.tick(4999)
   assert.equal(connections.length, 1)
   t.mock.timers.tick(1)
   assert.equal(connections.length, 2)
@@ -176,4 +176,71 @@ test("a reconnect records the new connection once and cannot run duplicate retry
   ])
   sync(empty)
   assert.ok(connections[1].stopped)
+})
+
+test("watch retries empty samples in one second and backs off connection failures", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { sync, connections, samples } = harness()
+  sync(catalog)
+  const verifyDelay = (seconds, empty = false) => {
+    const count = connections.length
+    const active = connections.at(-1)
+    if (empty) {
+      active.emit({ type: "banner", value: "SSH example" })
+      active.emit({ type: "status", value: "sample-error" })
+    }
+    active.emit({ type: "end", value: "failed" })
+    t.mock.timers.tick(seconds * 1000 - 1)
+    assert.equal(connections.length, count)
+    t.mock.timers.tick(1)
+    assert.equal(connections.length, count + 1)
+  }
+  for (const seconds of [1, 5, 10, 15, 20, 25, 30, 30]) verifyDelay(seconds, true)
+  for (const seconds of [5, 10, 15, 20, 25, 30, 30]) verifyDelay(seconds)
+  connections.at(-1).emit({ type: "status", value: "cpu=20" })
+  verifyDelay(5)
+  verifyDelay(1, true)
+  assert.deepEqual(samples, [[pin.id, "cpu=20"]])
+  sync(empty)
+})
+
+test("changing the refresh interval keeps the watch and its latest sample", () => {
+  const { sync, connections } = harness()
+  sync(catalog, true, 3)
+  assert.deepEqual(sync(catalog, true, 7), [])
+  assert.equal(connections.length, 2)
+  assert.ok(connections.every((c) => !c.stopped))
+  const targets = (seconds) => metricTargets(catalog, true, seconds, endpoint)
+  const reading = { cpu: 10 }
+  const samples = new Map([[pin.id, { reading, signature: targets(3).get(pin.id).signature }]])
+  assert.equal(currentMetrics(targets(7), samples)[pin.id], reading)
+  sync(empty)
+})
+
+test("automatic monitoring follows the native set of locally approved identities", () => {
+  const { sync, connections } = harness()
+  const automatic = {
+    ...catalog,
+    hosts: [{ ...pin, auth: "auto" }],
+    identities: [{ id: "login", username: "root", auth: "agent", automatic: true }],
+  }
+  sync({ ...automatic, automaticIdentities: [] })
+  assert.equal(connections.length, 0)
+  sync({ ...automatic, automaticIdentities: ["login"] })
+  assert.equal(connections.length, 1)
+  sync({ ...automatic, automaticIdentities: [] })
+  assert.ok(connections[0].stopped)
+})
+
+test("server measurements preserve exact capacity and per-interface rates", () => {
+  const first = metric("rx=10\ntx=20", undefined, 1000)
+  const next = metric(
+    "disk=1\ncapacity=1000000\ndiskUsed=17\nram=2048\nramUsed=117\nrx=15\ntx=30\ndown=300\nup=400",
+    first,
+    2000,
+  )
+  assert.equal(next.ramUsed, 117)
+  assert.equal(next.diskUsed, 17)
+  assert.equal(next.down, 300)
+  assert.equal(next.up, 400)
 })

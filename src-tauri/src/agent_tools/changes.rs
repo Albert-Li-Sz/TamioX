@@ -1,10 +1,10 @@
 //! Proposed changes are inert until approved. Use Vault::edit, never the
 //! editor's path importer or device-permission grants, for all MCP writes.
-use super::{field, records, strings, unchanged, Action, Active, Plan};
+use super::{field, records, scope, strings, Action, Active, Plan};
 use crate::{
     agent::scrub,
     forward, keys,
-    store::{Auth, Credential, Edit, Forward, Host, Identity, Snippet, Vault},
+    store::{Auth, Credential, Edit, Forward, Host, Identity, RemovalHost, Snippet, Vault},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -58,6 +58,7 @@ impl Change {
         mut self,
         app: &AppHandle,
         approved: &Vault,
+        args: &Value,
         active: &Active<'_>,
     ) -> Result<Value> {
         self.prepare_keys()?;
@@ -67,7 +68,7 @@ impl Change {
         if let Self::Forward(rule, true) = &self {
             launch = Some(rule.clone());
         }
-        let remove_rules = match &self {
+        let stop_rules = match &self {
             Self::DeleteHost(id) => approved
                 .catalog
                 .forwards
@@ -80,7 +81,12 @@ impl Change {
         };
         let mut result = Value::Null;
         let catalog = store.update(|v| {
-            unchanged(approved, v)?;
+            scope::change(approved, v, &self)?;
+            if approved.credentials != v.credentials
+                || approved.local.get("sync") != v.local.get("sync")
+            {
+                check_fields(v, args)?;
+            }
             result = self.apply(v)?;
             Ok(())
         })?;
@@ -89,22 +95,18 @@ impl Change {
         crate::reconcile_connections(app, &catalog);
         let _ = app.emit("catalog-changed", ());
         // Reconciliation signals cancellation. Wait for the listener to
-        // release its port before reporting that a rule was removed.
-        for id in remove_rules {
-            forward::stop(app, id).context("Rule removed. Its port forward is still stopping.")?;
+        // release its port before reporting that a rule was stopped.
+        for id in stop_rules {
+            forward::stop(app, id).context("Removal saved. A port forward is still stopping.")?;
         }
         if let Some(rule) = launch {
             let attempt = (|| {
                 let fresh = store.snapshot()?;
-                let mut expected = approved.clone();
-                expected.catalog.forwards.push(rule.clone());
-                unchanged(&expected, &fresh)?;
+                scope::forward(approved, &fresh, &rule)?;
                 ensure!(active(), "Cancelled");
-                forward::start(app, rule.clone(), fresh.login(&rule.host)?)
+                forward::start_mcp(app, rule.clone(), fresh.login(&rule.host)?)
             })();
-            let status = attempt
-                .with_context(|| format!("Saved forward {} but could not start it", rule.id))?;
-            result = records::forward_info(approved, &rule, Some(&status));
+            result = launch_result(approved, &rule, attempt);
         }
         Ok(result)
     }
@@ -125,11 +127,8 @@ impl Change {
                     .filter(|f| f.host == id)
                     .map(|f| f.id.clone())
                     .collect::<Vec<_>>();
-                for rule in rules {
-                    v.edit(Edit::Delete(rule), None)?;
-                }
                 v.edit(Edit::Delete(id), None)?;
-                Ok(json!({"removed":name}))
+                Ok(json!({"removed":name,"retainedForwards":rules}))
             }
             Self::Identity(i, secret) => {
                 let id = i.id.clone();
@@ -139,17 +138,23 @@ impl Change {
             Self::DeleteIdentity(id) => {
                 let identity = records::identity(v, &id)?;
                 let name = identity.name.clone();
-                let users = records::users(v, identity)
+                let hosts = records::users(v, identity)
                     .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for mut h in users {
-                    // Losing a credential never silently enables agent login.
-                    h.identity.clear();
-                    h.auth = Auth::Pending;
-                    v.edit(Edit::Host(h), None)?;
-                }
-                v.edit(Edit::Delete(id), None)?;
+                    .map(|h| RemovalHost {
+                        id: h.id.clone(),
+                        name: h.name.clone(),
+                        username: h.username.clone(),
+                        endpoint: h.endpoint(),
+                    })
+                    .collect();
+                v.edit(
+                    Edit::RemoveIdentity {
+                        id,
+                        name: name.clone(),
+                        hosts,
+                    },
+                    None,
+                )?;
                 Ok(json!({"removed":name}))
             }
             Self::Snippet(snippet) => {
@@ -175,6 +180,28 @@ impl Change {
     }
 }
 
+// Once the save commits, a retry must refer to this rule instead of creating
+// a second one. Surface both the saved ID and any listener error in one result.
+fn launch_result(vault: &Vault, rule: &Forward, attempt: Result<forward::Status>) -> Value {
+    let status = attempt.unwrap_or_else(|error| forward::Status {
+        id: rule.id.clone(),
+        state: forward::Stage::Failed,
+        port: None,
+        error: Some(scrub(vault, error.to_string())),
+    });
+    let mut result = records::forward_info(vault, rule, Some(&status));
+    result["saved"] = json!(true);
+    result
+}
+
+fn tags(args: &Value) -> impl Iterator<Item = &str> {
+    strings(args, "tags")
+        .chain(args["tags"].as_str())
+        .flat_map(|tag| tag.split([',', '，']))
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+}
+
 pub(super) fn check_fields(vault: &Vault, args: &Value) -> Result<()> {
     // An incoming password and a public label can be identical even when the
     // vault was initially empty. Check all proposed catalog fields before
@@ -196,16 +223,21 @@ pub(super) fn check_fields(vault: &Vault, args: &Value) -> Result<()> {
         "target_host",
     ] {
         if let Some(value) = args[key].as_str() {
-            ensure!(safe(value), "Credentials are not allowed in public fields");
+            ensure!(
+                safe(value) && (!value.contains("\r\n") || safe(&value.replace("\r\n", "\n"))),
+                "Credentials are not allowed in public fields"
+            );
         }
     }
-    let tags = strings(args, "tags").map(str::trim).collect::<Vec<_>>();
+    let tags = tags(args).collect::<Vec<_>>();
     ensure!(
         tags.iter().all(|tag| single_line(tag)),
         "Use a single line for each tag"
     );
     ensure!(
-        tags.iter().all(|tag| safe(tag)) && safe(&tags.join(", ")),
+        strings(args, "tags").chain(args["tags"].as_str()).all(safe)
+            && tags.iter().all(|tag| safe(tag))
+            && safe(&tags.join(", ")),
         "Credentials are not allowed in tags"
     );
     Ok(())
@@ -239,7 +271,7 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
             "Delete the server and any private login".into()
         } else {
             format!(
-                "Delete the server, its private login and these forwards:\n{}",
+                "Delete the server and its private login. Stop these forwards and keep their rules:\n{}",
                 rules.join("\n")
             )
         };
@@ -249,7 +281,7 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
             &[h],
             format!("Remove server {}", h.name),
             detail,
-            false,
+            true,
         );
     }
     let mut h = before.cloned().unwrap_or_else(|| Host {
@@ -258,7 +290,9 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
         auth: Auth::Pending,
         ..Host::default()
     });
-    assign(args, "address", &mut h.address);
+    if !field(args, "address").is_empty() {
+        assign(args, "address", &mut h.address);
+    }
     assign(args, "name", &mut h.name);
     assign(args, "username", &mut h.username);
     assign(args, "group", &mut h.group);
@@ -276,13 +310,7 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
         h.name.clone_from(&h.address);
     }
     if args.get("tags").is_some() {
-        let tags = strings(args, "tags").map(str::trim).collect::<Vec<_>>();
-        ensure!(
-            tags.iter()
-                .all(|tag| !tag.is_empty() && !tag.contains([',', '，'])),
-            "Supply each tag as a separate string"
-        );
-        h.tags = tags.join(", ");
+        h.tags = tags(args).collect::<Vec<_>>().join(", ");
     }
     let auth_fields = ["identity", "password", "auth"]
         .iter()
@@ -363,7 +391,7 @@ pub(super) fn identity(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> 
             &users,
             format!("Remove SSH identity {}", i.name),
             detail,
-            false,
+            true,
         );
     }
     let generate = args["generate"] == true;
@@ -431,13 +459,17 @@ pub(super) fn snippet(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
         .filter(|h| h.startup == snippet.id)
         .collect::<Vec<_>>();
     if tool == "remove_snippet" {
+        ensure!(
+            crate::agent::safe_field(vault, args, &snippet.code),
+            "A snippet containing a stored credential cannot be approved"
+        );
         return Plan::new(
             vault,
             Change::DeleteSnippet(snippet.id).action(),
             &hosts,
             format!("Remove snippet {}", snippet.name),
-            snippet.code,
-            false,
+            snippet.code.replace("\r\n", "\n"),
+            !hosts.is_empty(),
         );
     }
     assign(args, "name", &mut snippet.name);
@@ -445,11 +477,16 @@ pub(super) fn snippet(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
     assign(args, "group", &mut snippet.group);
     assign(args, "comment", &mut snippet.comment);
     ensure!(
-        !snippet.name.trim().is_empty() && !snippet.code.trim().is_empty(),
-        "A name and snippet code are required"
+        !snippet.name.trim().is_empty(),
+        "A snippet name is required"
+    );
+    let code = snippet.code.replace("\r\n", "\n");
+    ensure!(
+        code.len() <= super::schema::SCRIPT_LIMIT,
+        "Snippet code exceeds 1 MiB"
     );
     ensure!(
-        scrub(vault, snippet.code.clone()) == snippet.code,
+        scrub(vault, snippet.code.clone()) == snippet.code && scrub(vault, code.clone()) == code,
         "A snippet containing a stored credential cannot be approved"
     );
     let label = if !hosts.is_empty() {
@@ -462,7 +499,9 @@ pub(super) fn snippet(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
     let summary = format!("{label} {}", snippet.name);
     let detail = format!(
         "Group: {}\nComment: {}\n\n{}",
-        snippet.group, snippet.comment, snippet.code
+        snippet.group,
+        snippet.comment.replace("\r\n", "\n"),
+        code
     );
     Plan::new(
         vault,
@@ -524,7 +563,11 @@ pub(super) fn port_forward(vault: &Vault, tool: &str, args: &Value) -> Result<Pl
         );
     }
     let rule = records::forward(vault, field(args, "forward"))?;
-    let h = vault.host(&rule.host)?;
+    let hosts = match vault.host(&rule.host) {
+        Ok(h) => vec![h],
+        Err(_) if tool != "start_port_forward" => vec![],
+        Err(_) => bail!("Assign a server to this rule in TamioX before starting it."),
+    };
     let id = rule.id.clone();
     let (action, summary, force) = match tool {
         "start_port_forward" => (
@@ -544,5 +587,35 @@ pub(super) fn port_forward(vault: &Vault, tool: &str, args: &Value) -> Result<Pl
         ),
         _ => bail!("Unknown port forward action"),
     };
-    Plan::new(vault, action, &[h], summary, forward_label(rule), force)
+    Plan::new(
+        vault,
+        action,
+        &hosts,
+        summary,
+        forward_label(rule),
+        force || hosts.is_empty(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_start_includes_the_saved_rule_id_and_error() {
+        let rule = Forward {
+            id: id(),
+            ..Forward::default()
+        };
+        let result = launch_result(
+            &Vault::default(),
+            &rule,
+            Err(anyhow::anyhow!("Port occupied")),
+        );
+        assert_eq!(result["saved"], true);
+        assert_eq!(result["id"], rule.id);
+        assert_eq!(result["running"], false);
+        assert_eq!(result["state"], "failed");
+        assert_eq!(result["error"], "Port occupied");
+    }
 }

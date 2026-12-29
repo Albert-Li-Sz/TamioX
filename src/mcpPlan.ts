@@ -83,7 +83,7 @@ function localDetail(tool: string, value: string) {
       return localRoute(value)
     case "get_activity":
       return value.replace(
-        /^(All servers|Selected server) · (\d+) entries$/,
+        /^(All servers|Selected server|Tasks involving this server, including steps and outputs from other servers) · (\d+) entries$/,
         (_, scope: string, count: string) => [t(scope), t("{n} entries").replace("{n}", count)].join(" · "),
       )
     default:

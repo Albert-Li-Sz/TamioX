@@ -7,6 +7,22 @@ use rustix::{
 };
 use std::{fs::File, path::Path};
 
+#[cfg(target_os = "macos")]
+pub(super) fn case_sensitive(path: &Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let dir = directory(path).ok()?;
+    // SAFETY: the live directory handle is valid throughout fpathconf.
+    match unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } {
+        -1 => None,
+        value => Some(value != 0),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn case_sensitive(_: &Path) -> Option<bool> {
+    None
+}
+
 // Resolve every parent without following symlinks and keep its descriptor
 // through the operation. A check by pathname alone races a directory swap.
 fn directory(path: &Path) -> Result<OwnedFd> {
@@ -50,9 +66,11 @@ fn entry(name: &str, stat: Stat) -> Option<Entry> {
         dir,
         link,
         size: stat.st_size.max(0) as u64,
-        modified: stat.st_mtime.max(0) as u64,
+        modified: Some(stat.st_mtime),
         hidden,
+        unavailable: None,
         permissions: permissions(mode, dir, link),
+        unix_mode: Some(mode & 0o777),
         stamp: (
             EntryId::Unix(((stat.st_dev as u128) << 64) | u128::from(stat.st_ino)),
             u64::from(stat.st_mtime_nsec as u32),
@@ -76,32 +94,44 @@ pub(super) fn contents(path: &Path, strict: bool) -> Result<Vec<Entry>> {
     for item in Dir::read_from(&dir)? {
         let item = item?;
         let Ok(name) = item.file_name().to_str() else {
-            ensure!(!strict, "Unsupported filename");
+            items.push(Entry::undecodable(item.file_name().to_bytes(), strict)?);
             continue;
         };
         if matches!(name, "." | "..") {
             continue;
         }
         if safe_name(name).is_err() {
-            ensure!(!strict, "Invalid filename");
+            items.push(Entry::unavailable(name, "Invalid filename", strict)?);
             continue;
         }
         let stat = match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
-            Err(Errno::NOENT | Errno::ACCESS) if !strict => continue,
+            Err(Errno::NOENT) if !strict => continue,
+            Err(Errno::ACCESS | Errno::PERM) if !strict => {
+                items.push(Entry::unavailable(
+                    name,
+                    "File attributes unavailable",
+                    strict,
+                )?);
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         if let Some(item) = entry(name, stat) {
             items.push(item);
         } else {
-            ensure!(!strict, "Special file");
+            items.push(Entry::unavailable(name, "Special file", strict)?);
         }
     }
     Ok(items)
 }
 
-pub(super) fn mkdir(path: &Path) -> Result<()> {
-    fs::mkdirat(directory(parent(path)?)?, name_of(path)?, Mode::RWXU)?;
+pub(super) fn mkdir(path: &Path, mode: u32) -> Result<()> {
+    fs::mkdirat(
+        directory(parent(path)?)?,
+        name_of(path)?,
+        Mode::from_raw_mode(mode as _),
+    )?;
     Ok(())
 }
 

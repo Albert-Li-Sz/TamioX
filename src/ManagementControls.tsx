@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
 import { createPortal } from "react-dom"
 import {
   Check,
@@ -22,12 +22,14 @@ import { hostPort, matchesHost, selectedRange, toggleVisible } from "./managemen
 import type { Host, Forward } from "./model"
 import type { MonitorProps } from "./Monitor"
 
+type MenuEvent = MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>
+
 export interface ServerActions {
   open: (host: Host) => void
   files: (host: Host) => void
   monitor: (host: Host) => void
   container: MonitorProps["onContainer"]
-  more: (host: Host) => void
+  more: (host: Host, event: MenuEvent) => void
   enable: (host: Host, act: () => void) => void
   openMany: (hosts: Host[]) => void
   removeMany: (hosts: Host[]) => void
@@ -54,6 +56,7 @@ export function pinStatus() {
 
 interface MenuLocation {
   id: string
+  contextual: boolean
   x: number
   y: number
   trigger: HTMLElement
@@ -63,6 +66,7 @@ export interface MenuAction {
   icon?: LucideIcon
   checked?: boolean
   danger?: boolean
+  separator?: boolean
   disabled?: boolean
   title?: string
   run: () => void
@@ -125,10 +129,10 @@ function ActionMenu({
         e.preventDefault()
       }}
     >
-      {entries.map(({ label, icon: Icon, run, danger, disabled, title, checked }) => (
+      {entries.map(({ label, icon: Icon, run, danger, separator, disabled, title, checked }) => (
         <button
           key={label}
-          className={danger ? "danger" : ""}
+          className={danger ? "danger" : separator ? "separated" : ""}
           role={checked === undefined ? "menuitem" : "menuitemradio"}
           aria-checked={checked}
           disabled={disabled}
@@ -150,25 +154,34 @@ function ActionMenu({
 
 export function useMenu() {
   const [location, setLocation] = useState<MenuLocation>()
-  function show(e: MouseEvent<HTMLElement>, id = "") {
+  function show(e: MenuEvent, id = "") {
     e.preventDefault()
     e.stopPropagation()
     const trigger = e.currentTarget
     const rect = trigger.getBoundingClientRect()
-    const pointer = e.type === "contextmenu" && (e.clientX || e.clientY)
+    const pointer = e.type === "contextmenu" && "clientX" in e && (e.clientX || e.clientY) ? e : undefined
     setLocation({
       id,
-      x: pointer ? e.clientX : rect.left,
-      y: pointer ? e.clientY : rect.bottom + 3,
+      contextual: e.type === "contextmenu" || e.type === "keydown",
+      x: pointer?.clientX ?? rect.left,
+      y: pointer?.clientY ?? rect.bottom + 3,
       trigger,
     })
   }
   return {
     id: location?.id,
+    contextual: location?.contextual,
     show,
-    render: (entries: MenuAction[]) =>
+    render: (entries: MenuAction[], onClose?: () => void) =>
       location && location.trigger.isConnected && entries.length > 0 ? (
-        <ActionMenu location={location} entries={entries} close={() => setLocation(undefined)} />
+        <ActionMenu
+          location={location}
+          entries={entries}
+          close={() => {
+            setLocation(undefined)
+            onClose?.()
+          }}
+        />
       ) : null,
   }
 }
@@ -190,7 +203,7 @@ export function useCopy() {
     }
   }
 
-  async function copySSH(hosts: Host[], rule?: Forward) {
+  async function copySSH(hosts: Host[], rule?: Forward, mode: "tunnel" | "shell" = "tunnel") {
     const commands: string[] = []
     try {
       for (const h of hosts) {
@@ -200,7 +213,7 @@ export function useCopy() {
           setFeedback({ label: t("Review and allow the proxy command in Edit Server first."), failed: true })
           return
         }
-        const command = rule ? forwardCommand(rule, h, trusted) : sshCommand(h, trusted)
+        const command = rule ? forwardCommand(rule, h, trusted, mode) : sshCommand(h, trusted)
         if (!command) {
           setFeedback({ label: t("This configuration cannot be copied as an SSH command."), failed: true })
           return
@@ -234,16 +247,17 @@ export function useHostSelection(hosts: Host[], { act, selected, select }: HostS
   const selection = new Set(selected)
   const chosen = hosts.filter((h) => selection.has(h.id))
   const multiple = chosen.length > 1
-  function pick(id: string, e: React.MouseEvent | React.KeyboardEvent) {
+  function pick(id: string, e: React.MouseEvent | React.KeyboardEvent, from?: string) {
     e.stopPropagation()
-    if (e.metaKey || e.ctrlKey) {
+    if (!from && (e.metaKey || e.ctrlKey)) {
       anchor.current = id
       select(selected.includes(id) ? selected.filter((v) => v !== id) : [...selected, id])
-    } else if (e.shiftKey && chosen.length) {
+    } else if (e.shiftKey && (chosen.length || from)) {
+      if (!selection.has(anchor.current)) anchor.current = from ?? chosen[0].id
       select(
         selectedRange(
           hosts.map((h) => h.id),
-          anchor.current || chosen[0].id,
+          anchor.current,
           id,
         ),
       )
@@ -253,7 +267,7 @@ export function useHostSelection(hosts: Host[], { act, selected, select }: HostS
     }
   }
 
-  function context(h: Host, e: MouseEvent<HTMLElement>) {
+  function context(h: Host, e: MenuEvent) {
     e.preventDefault()
     if (multiple && selection.has(h.id)) menu.show(e, h.id)
     else {
@@ -261,7 +275,7 @@ export function useHostSelection(hosts: Host[], { act, selected, select }: HostS
         anchor.current = h.id
         select([h.id])
       }
-      act.more(h)
+      act.more(h, e)
     }
   }
 
@@ -301,7 +315,10 @@ export function useHostSelection(hosts: Host[], { act, selected, select }: HostS
     overlay: (
       <>
         {clipboard.notice}
-        {multiple && menu.render(entries)}
+        {multiple && menu.render(entries.map((entry) => ({
+          ...entry,
+          label: entry.icon === X ? entry.label : entry.label + " (" + chosen.length + ")",
+        })))}
       </>
     ),
   }
@@ -313,12 +330,14 @@ export function ServerChoices({
   setSelected,
   disabled = false,
   requireLogin = false,
+  terminal = false,
 }: {
   hosts: Host[]
   selected: Set<string>
   setSelected: (next: Set<string>) => void
   disabled?: boolean
   requireLogin?: boolean
+  terminal?: boolean
 }) {
   const [query, setQuery] = useState("")
   const { redact } = usePreferences()
@@ -347,7 +366,7 @@ export function ServerChoices({
           {t(all ? "Deselect All" : "Select All")}
         </button>
       </div>
-      <div className="managementChoices">
+      <div className={"managementChoices" + (terminal ? " terminalChoices" : "")}>
         {!visible.length && <p className="muted">{t("No matches")}</p>}
         {visible.map((h) => (
           <label key={h.id} className={selected.has(h.id) ? "chosen" : ""}>
@@ -357,11 +376,12 @@ export function ServerChoices({
               checked={selected.has(h.id)}
               onChange={() => setSelected(toggleVisible(selected, [h]))}
             />
+            {terminal && <Check className="terminalCheck" aria-hidden="true" />}
             <span className="grow">
               <span>{displayName(h, redact)}</span>
               <small>{redact === "none" ? hostPort(h.address, h.port) : displayAddress(h, redact)}</small>
             </span>
-            {requireLogin && h.auth === "pending" && <small>{t("Set up login")}</small>}
+            {(terminal || requireLogin) && h.auth === "pending" && <small>{t("Set up login")}</small>}
             {h.group && <span className="managementTag">{h.group}</span>}
           </label>
         ))}
@@ -370,7 +390,7 @@ export function ServerChoices({
   )
 }
 
-function TerminalPicker({
+export function TerminalPicker({
   hosts,
   openMany,
   close,
@@ -380,10 +400,10 @@ function TerminalPicker({
   close: () => void
 }) {
   const [selected, setSelected] = useState(new Set<string>())
-  const chosen = hosts.filter((h) => h.auth !== "pending" && selected.has(h.id))
+  const chosen = hosts.filter((h) => selected.has(h.id))
   return (
     <Modal title={t("Open Terminals")} wide close={close}>
-      <ServerChoices hosts={hosts} selected={selected} setSelected={setSelected} requireLogin />
+      <ServerChoices hosts={hosts} selected={selected} setSelected={setSelected} terminal />
       <footer>
         <span className="grow">{t("{count} selected").replace("{count}", String(chosen.length))}</span>
         <button className="border" onClick={close}>
@@ -408,13 +428,6 @@ export function ServerToolbar({ hosts, openMany }: { hosts: Host[]; openMany: Se
   const { redact } = usePreferences()
   const [picking, setPicking] = useState(false)
   const menu = useMenu()
-  useLayoutEffect(() => {
-    function openPicker() {
-      if (hosts.length && !document.querySelector("dialog[open]")) setPicking(true)
-    }
-    window.addEventListener("open-terminals", openPicker)
-    return () => window.removeEventListener("open-terminals", openPicker)
-  }, [hosts.length])
   const options = [
     ["none", "Show All Details"],
     ["sensitive", "Hide Addresses"],

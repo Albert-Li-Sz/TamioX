@@ -3,17 +3,21 @@
 #[path = "openssh_native.rs"]
 mod native;
 
+#[cfg(windows)]
+pub(crate) use native::windows_route;
+
 use crate::{
     keys,
     store::{Auth, Credential, Edit, Host, Identity, Vault},
     tamio_import::Summary,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use glob::{MatchOptions, Pattern};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Read,
@@ -29,10 +33,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 const SYNTAX: &str = "Check SSH configuration syntax, quoting and line lengths.";
 const PATH: &str = "Choose a local, regular SSH configuration file.";
-const INCLUDE: &str = "Only local Include paths inside the configuration folder are supported.";
+const INCLUDE: &str =
+    "Choose the Include folder first. Only local configuration files without links are supported.";
 const LIMIT: &str = "SSH configuration exceeds the file, size or nesting limit.";
 const INVALID: &str = "Review the selected SSH servers and credentials again.";
-const STALE: &str = "Saved servers or identities changed. Scan the configuration again.";
+const STALE: &str = "Saved servers, identities or snippets changed. Scan the configuration again.";
 const PROXY: &str = "Unsupported proxy command or jump host. Check the route before importing.";
 const CONDITION: &str = "This server depends on a Match condition that cannot be evaluated safely.";
 const PUBLIC: &str = "Choose a valid local OpenSSH .pub file.";
@@ -40,10 +45,26 @@ const MATCH_INFO: &str =
     "Static scanning evaluates Match rules once without running commands or network checks.";
 const EXEC_INFO: &str =
     "Static scanning skips Match exec. Servers that depend on it require trusted OpenSSH resolution.";
-const JUMP_INFO: &str = "Static ProxyJump routes keep addresses, users and ports. Trusted resolution can preserve jump host IdentityFile and IdentityAgent settings.";
+const JUMP_INFO: &str =
+    "ProxyJump uses a snapshot of the reviewed settings. Import again after changing a jump host.";
+const CERTIFICATE: &str = "SSH certificates and external key providers are unsupported.";
+const SYSTEM_UNAVAILABLE: &str =
+    "System SSH defaults were unavailable or invalid. Only the selected configuration was used.";
+const COMPLEXITY: &str =
+    "Too many SSH rules to evaluate safely. Split the configuration into smaller files.";
+const NO_ALIASES: &str =
+    "No literal Host aliases were found. Wildcards set defaults and do not create servers.";
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_TOTAL: usize = 4 * MAX_FILE;
 const MAX_FILES: usize = 128;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ScanOptions {
+    selected_folder: bool,
+    include_folder: Option<PathBuf>,
+    inspect_key_paths: bool,
+}
 
 #[derive(Default, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +73,15 @@ pub(crate) struct Scan {
     pub(crate) includes: BTreeSet<PathBuf>,
     pub(crate) native_files: BTreeSet<PathBuf>,
     pub(crate) native: bool,
+    missing_aliases: Vec<String>,
+    #[serde(skip)]
+    source_digest: String,
+    #[serde(skip)]
+    system: bool,
+    #[serde(skip)]
+    selected_folder: bool,
+    #[serde(skip)]
+    inspect_key_paths: bool,
     #[serde(skip)]
     snapshot: Option<Arc<native::Snapshot>>,
     #[serde(skip)]
@@ -81,8 +111,26 @@ struct Candidate {
     suggested_identity: Option<String>,
     agent_socket: Option<String>,
     existing: Option<Host>,
-    warning: Option<&'static str>,
+    previous_source: Option<SourceReview>,
+    diagnostics: BTreeSet<&'static str>,
+    missing_keys: Vec<usize>,
     error: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceReview {
+    changed: Option<bool>,
+    native: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedSource {
+    path: String,
+    aliases: Vec<String>,
+    system: bool,
+    selected_folder: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -92,6 +140,8 @@ pub(crate) struct Selection {
     alias: String,
     #[serde(default)]
     replace_existing: bool,
+    #[serde(default)]
+    retain_startup: bool,
     #[serde(default)]
     reviewed: bool,
     #[serde(default)]
@@ -127,9 +177,10 @@ enum Line {
     Option(String, String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scanner {
     snapshot: native::Snapshot,
+    files_digest: Sha256,
     files: usize,
     bytes: usize,
     directives: usize,
@@ -139,6 +190,7 @@ struct Scanner {
     seen: HashSet<String>,
     active: HashSet<PathBuf>,
     approved: HashSet<PathBuf>,
+    include_folder: Option<PathBuf>,
     final_pass: bool,
     scan: Scan,
 }
@@ -244,6 +296,18 @@ fn safe_address(s: &str) -> bool {
         && (!s.contains(':') || s.parse::<Ipv6Addr>().is_ok())
 }
 
+// Unicode aliases can name a Host block. Resolved network addresses and
+// values substituted into proxy commands still use the narrower syntax.
+fn safe_alias(alias: &str) -> bool {
+    safe_address(alias)
+        || (!alias.is_empty()
+            && alias.len() <= 255
+            && !alias.starts_with('-')
+            && alias
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-".contains(c)))
+}
+
 fn key_like(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -261,6 +325,22 @@ fn key_like(path: &Path) -> bool {
 }
 
 impl Scanner {
+    fn system_defaults(&mut self, system: &Path) -> Option<Vec<Line>> {
+        // A bad Include must not leave a partial system policy in either the
+        // static rule set or the approved native snapshot.
+        if local_path(system) && system.is_file() {
+            let mut attempt = self.clone();
+            attempt.snapshot.push(0, "Match all");
+            attempt.snapshot.include(0, attempt.files);
+            if let Ok(lines) = attempt.visit(system, system.parent()?, 0, false) {
+                *self = attempt;
+                return Some(lines);
+            }
+        }
+        self.scan.warnings.insert(SYSTEM_UNAVAILABLE);
+        None
+    }
+
     fn includes(&mut self, base: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         ensure!(
             !pattern.is_empty() && !pattern.contains(['%', '$']) && pattern.len() <= 4096,
@@ -272,8 +352,16 @@ impl Scanner {
             Err(_) => base.join(path),
         };
         ensure!(local_path(&expanded), INCLUDE);
-        let relative = expanded.strip_prefix(base).map_err(|_| anyhow!(INCLUDE))?;
-        let mut paths = vec![base.to_owned()];
+        let root = if expanded.starts_with(base) {
+            base
+        } else {
+            self.include_folder
+                .as_deref()
+                .filter(|folder| expanded.starts_with(folder))
+                .context(INCLUDE)?
+        };
+        let relative = expanded.strip_prefix(root).map_err(|_| anyhow!(INCLUDE))?;
+        let mut paths = vec![root.to_owned()];
         for component in relative.components() {
             let Component::Normal(part) = component else {
                 bail!(INCLUDE)
@@ -350,6 +438,12 @@ impl Scanner {
         self.snapshot.begin();
         self.scan.native_files.insert(path.to_owned());
         let contents = read_file(path)?;
+        // Include path and encounter order as well as bytes. Only a digest
+        // of the files already approved for this scan goes into the vault.
+        for part in [path.as_os_str().as_encoded_bytes(), contents.as_bytes()] {
+            self.files_digest.update((part.len() as u64).to_be_bytes());
+            self.files_digest.update(part);
+        }
         let lines = self.parse(&contents, Some((path, base)), depth, collect)?;
         self.active.remove(path);
         Ok(lines)
@@ -364,31 +458,38 @@ impl Scanner {
     ) -> Result<Vec<Line>> {
         self.bytes += text.len();
         ensure!(text.len() <= MAX_FILE && self.bytes <= MAX_TOTAL, LIMIT);
-        ensure!(!text.contains("PRIVATE KEY-----"), SYNTAX);
         let mut lines = Vec::new();
         let file = self.files.checked_sub(1);
         for (offset, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let syntax = || {
+                let file = paths
+                    .map(|(p, _)| p.display().to_string())
+                    .unwrap_or_default();
+                anyhow!("{SYNTAX} {file}:{}", offset + 1)
+            };
             ensure!(
-                line.len() <= 32768 && !line.chars().any(|c| c.is_control() && c != '\t'),
-                SYNTAX
+                line.len() <= 32768
+                    && !line.contains("PRIVATE KEY-----")
+                    && !line.chars().any(|c| c.is_control() && c != '\t'),
+                syntax()
             );
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             self.directives += 1;
-            ensure!(self.directives <= 32768, LIMIT);
-            let split = line.find([' ', '\t', '=']).context(SYNTAX)?;
+            ensure!(self.directives <= 32768, COMPLEXITY);
+            let split = line.find([' ', '\t', '=']).ok_or_else(syntax)?;
             let key = line[..split].to_ascii_lowercase();
             ensure!(
                 !key.is_empty()
                     && key.len() <= 64
                     && key.bytes().all(|b| b.is_ascii_alphanumeric()),
-                SYNTAX
+                syntax()
             );
             let rest = line[split..].trim_start();
             let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
-            let (args, raw) = words(rest)?;
+            let (args, raw) = words(rest).map_err(|_| syntax())?;
             if let Some(index) = file.filter(|_| key != "include") {
                 self.snapshot.push(index, line);
             }
@@ -429,7 +530,7 @@ impl Scanner {
                             if name.starts_with('!') || name.contains(['*', '?', '[', ']']) {
                                 continue;
                             }
-                            if !safe_address(name) {
+                            if !safe_alias(name) {
                                 self.scan
                                     .warnings
                                     .insert("An invalid SSH alias was skipped.");
@@ -465,12 +566,16 @@ impl Scanner {
                 | "port"
                 | "identityfile"
                 | "identityagent"
+                | "identitiesonly"
                 | "proxyjump"
                 | "proxyusefdpass"
                 | "certificatefile"
                 | "pkcs11provider"
                 | "securitykeyprovider" => {
-                    ensure!(args.len() == 1 && !args[0].is_empty(), SYNTAX);
+                    ensure!(args.len() == 1 && !args[0].is_empty(), syntax());
+                    if !collect && key == "port" {
+                        ensure!(args[0].parse::<u16>().is_ok_and(|port| port != 0), syntax());
+                    }
                     if key == "proxyjump" && !args[0].eq_ignore_ascii_case("none") {
                         self.scan.warnings.insert(JUMP_INFO);
                     }
@@ -478,11 +583,35 @@ impl Scanner {
                 }
                 _ => {
                     ensure!(self.scan.ignored.len() < 256, LIMIT);
+                    // Keep only policy names and whether they are enabled.
+                    // Command lines and forwarding destinations stay out of the review.
+                    if ignored_policy(&key).is_some() {
+                        let enabled = !matches!(
+                            raw.to_ascii_lowercase().as_str(),
+                            "none" | "no" | "false" | "0"
+                        );
+                        lines.push(Line::Option(
+                            key.clone(),
+                            if enabled { "yes" } else { "no" }.into(),
+                        ));
+                    }
                     self.scan.ignored.insert(key);
                 }
             }
         }
         Ok(lines)
+    }
+}
+
+fn ignored_policy(key: &str) -> Option<&'static str> {
+    match key {
+        "forwardagent" | "addkeystoagent" | "usekeychain" =>
+            Some("Agent forwarding, adding keys to the agent and macOS Keychain lookup are not imported."),
+        "localforward" | "remoteforward" | "dynamicforward" | "forwardx11" | "forwardx11trusted" | "tunnel" =>
+            Some("Port, X11 and tunnel forwarding settings are not imported."),
+        "localcommand" | "remotecommand" =>
+            Some("Local and remote commands are not imported."),
+        _ => None,
     }
 }
 
@@ -529,14 +658,18 @@ fn matches_patterns<'a>(patterns: impl Iterator<Item = &'a str>, value: &str, fo
 struct Options<'a> {
     first: HashMap<&'a str, &'a str>,
     files: Vec<&'a str>,
+    identity_none: bool,
     error: Option<&'static str>,
 }
+
+type RouteCache = HashMap<(String, bool, bool), (String, bool)>;
 
 struct Config {
     sources: Vec<Vec<Line>>,
     local_user: String,
     final_pass: bool,
     resolutions: Cell<usize>,
+    routes: RefCell<RouteCache>,
 }
 
 fn parse_jump(hop: &str) -> Result<(&str, Option<&str>, Option<&str>)> {
@@ -557,7 +690,7 @@ fn parse_jump(hop: &str) -> Result<(&str, Option<&str>, Option<&str>)> {
             .split_once(':')
             .map_or((server, None), |(h, p)| (h, Some(p)))
     };
-    ensure!(safe_address(alias), PROXY);
+    ensure!(safe_alias(alias), PROXY);
 
     ensure!(
         user.is_none_or(|u| safe_address(u) && !u.contains(':')),
@@ -574,9 +707,26 @@ fn parse_jump(hop: &str) -> Result<(&str, Option<&str>, Option<&str>)> {
 
 impl Config {
     fn resolve(&self, alias: &str) -> Options<'_> {
+        self.resolve_for(alias, None, None)
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        alias: &str,
+        user: Option<&'a str>,
+        port: Option<&'a str>,
+    ) -> Options<'a> {
         let mut result = Options::default();
+        // The user and port on a ProxyJump hop take precedence over Host
+        // defaults, including when evaluating Match user for the jump key.
+        if let Some(user) = user {
+            result.first.insert("user", user);
+        }
+        if let Some(port) = port {
+            result.first.insert("port", port);
+        }
         let Some(left) = self.resolutions.get().checked_sub(1) else {
-            result.error = Some(LIMIT);
+            result.error = Some(COMPLEXITY);
             return result;
         };
         self.resolutions.set(left);
@@ -588,93 +738,35 @@ impl Config {
         result
     }
 
-    fn proxy(&self, options: &Options<'_>, address: &str) -> Result<String> {
-        if let Some(command) = options.get("proxycommand") {
-            if command.eq_ignore_ascii_case("none") {
-                return Ok(String::new());
-            }
+    fn proxy(
+        &self,
+        options: &Options<'_>,
+        address: &str,
+        local_file: bool,
+    ) -> Result<(String, bool)> {
+        if let Some(command) = options
+            .get("proxycommand")
+            .filter(|p| !p.eq_ignore_ascii_case("none"))
+        {
             ensure!(valid_proxy(command, address), PROXY);
-            return Ok(command.into());
+            return Ok((command.into(), false));
         }
         let Some(jumps) = options
             .get("proxyjump")
-            .filter(|s| !s.eq_ignore_ascii_case("none"))
+            .filter(|p| !p.eq_ignore_ascii_case("none"))
         else {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         };
-        let hops: Vec<_> = jumps.split(',').collect();
-        ensure!(hops.len() <= 32, PROXY);
-        let mut route = Vec::new();
-        for hop in hops {
-            let (alias, user, port) = parse_jump(hop)?;
-            let jump = self.resolve(alias);
-            ensure!(
-                jump.error.is_none() && !jump.enabled("proxycommand") && !jump.enabled("proxyjump"),
-                PROXY
-            );
-            let host = jump.address(alias);
-            ensure!(safe_address(&host), PROXY);
-            let user = user.or(jump.get("user"));
-            ensure!(
-                user.is_none_or(|u| safe_address(u) && !u.contains(':')),
-                PROXY
-            );
-            let port = port.or(jump.get("port"));
-            ensure!(
-                port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit())
-                    && p.parse::<u16>().is_ok_and(|n| n > 0)),
-                PROXY
-            );
-            route.push((user, host, port));
+        // Shared bastions are common in large configurations. The final
+        // destination remains a placeholder, apart from IPv6 brackets.
+        ensure!(safe_address(address), PROXY);
+        let key = (jumps.to_owned(), address.contains(':'), local_file);
+        if let Some(route) = self.routes.borrow().get(&key) {
+            return Ok(route.clone());
         }
-        // Do not pass the imported config back to ssh. A later edit could add
-        // Match exec, LocalCommand or a key file that was never reviewed.
-        let (user, last, port) = route.pop().context(PROXY)?;
-        let mut command = format!(
-            "{} -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -W ",
-            native::proxy_binary()?
-        );
-        command.push_str(if address.contains(':') {
-            r#""[%h]:%p""#
-        } else {
-            "%h:%p"
-        });
-        if !route.is_empty() {
-            command.push_str(" -J \"");
-            for (idx, (user, host, port)) in route.iter().enumerate() {
-                if idx != 0 {
-                    command.push(',');
-                }
-                if let Some(user) = user {
-                    command.push_str(user);
-                    command.push('@');
-                }
-                if host.contains(':') {
-                    command.push('[');
-                    command.push_str(host);
-                    command.push(']');
-                } else {
-                    command.push_str(host);
-                }
-                if let Some(port) = port {
-                    command.push(':');
-                    command.push_str(port);
-                }
-            }
-            command.push('"');
-        }
-        if let Some(user) = user {
-            command.push_str(" -l ");
-            command.push_str(user);
-        }
-        if let Some(port) = port {
-            command.push_str(" -p ");
-            command.push_str(port);
-        }
-        command.push_str(" -- ");
-        command.push_str(&last);
-        ensure!(valid_proxy(&command, address), PROXY);
-        Ok(command)
+        let route = native::static_route(self, jumps, address, local_file)?;
+        self.routes.borrow_mut().insert(key, route.clone());
+        Ok(route)
     }
 }
 
@@ -783,13 +875,14 @@ impl<'a> Options<'a> {
                 }
                 Line::Option(key, value) => match key.as_str() {
                     "identityfile" => {
+                        self.identity_none |= value.eq_ignore_ascii_case("none");
                         if !value.eq_ignore_ascii_case("none")
                             && !self.files.contains(&value.as_str())
                         {
                             if self.files.len() < 64 {
                                 self.files.push(value);
                             } else {
-                                self.error = Some(LIMIT);
+                                self.error = Some("A server has more than 64 identity files. Narrow its IdentityFile rules.");
                             }
                         }
                     }
@@ -811,6 +904,7 @@ fn revision(vault: &Vault) -> Result<[u8; 32]> {
     let data = Zeroizing::new(serde_json::to_vec(&(
         &vault.catalog.hosts,
         &vault.catalog.identities,
+        &vault.catalog.snippets,
         &vault.credentials,
     ))?);
     Ok(Sha256::digest(&*data).into())
@@ -906,11 +1000,59 @@ pub(crate) fn remember_source(
     );
 }
 
+// Migration can supply source metadata from another device. Listing it must
+// never open a file or grant permission to follow any of its Includes.
+pub(crate) fn saved_sources(vault: &Vault) -> Vec<SavedSource> {
+    let mut sources = std::collections::BTreeMap::new();
+    for host in &vault.catalog.hosts {
+        let Some(info) = vault.local.get(&format!("openssh:{}", host.id)) else {
+            continue;
+        };
+        let (Some(path), Some(alias)) = (info["path"].as_str(), info["alias"].as_str()) else {
+            continue;
+        };
+        let file = Path::new(path);
+        if !safe_alias(alias)
+            || path.len() > 4096
+            || !local_path(file)
+            || key_like(file)
+            || path.contains("PRIVATE KEY-----")
+        {
+            continue;
+        }
+        let system = info["system"].as_bool().unwrap_or(true);
+        let selected_folder = info["selectedFolder"].as_bool().unwrap_or(false);
+        let group = sources
+            .entry((path, system, selected_folder))
+            .or_insert_with(|| SavedSource {
+                path: path.into(),
+                aliases: Vec::new(),
+                system,
+                selected_folder,
+            });
+        group.aliases.push(alias.into());
+    }
+    sources.into_values().collect()
+}
+
 impl Candidate {
-    fn plan(config: &Config, alias: String, location: String, source: &str, vault: &Vault) -> Self {
+    fn plan(
+        config: &Config,
+        alias: String,
+        location: String,
+        source: &str,
+        vault: &Vault,
+        inspect_key_paths: bool,
+    ) -> Self {
         let options = config.resolve(&alias);
         let mut error = options.error;
-        let mut warning = None;
+        let mut diagnostics = BTreeSet::new();
+        let mut missing_keys = Vec::new();
+        for name in options.first.keys() {
+            if let Some(message) = ignored_policy(name).filter(|_| options.enabled(name)) {
+                diagnostics.insert(message);
+            }
+        }
         let address = options.address(&alias);
         let username = options.get("user").unwrap_or(&config.local_user).to_owned();
         let port = options
@@ -926,10 +1068,12 @@ impl Candidate {
         {
             error = Some("Check the address, port and username");
         }
-        let proxy = config.proxy(&options, &address).unwrap_or_else(|_| {
-            error = Some(PROXY);
-            String::new()
-        });
+        let (proxy, jump_credentials) = config
+            .proxy(&options, &address, !source.is_empty())
+            .unwrap_or_else(|_| {
+                error = Some(PROXY);
+                (String::new(), false)
+            });
         if options.enabled("proxyusefdpass") {
             error = Some(PROXY);
         }
@@ -939,12 +1083,16 @@ impl Candidate {
                 && options.get("securitykeyprovider") != Some("internal")
             || options.files.iter().any(|f| f.ends_with("-cert.pub"))
         {
-            error = Some("SSH certificates and external key providers are unsupported.");
+            error = Some(CERTIFICATE);
+        }
+        if options.files.len() > 1 {
+            diagnostics
+                .insert("Several IdentityFile paths apply. Select one credential for this server.");
         }
         let agent_socket = options.get("identityagent").filter(|s| !s.eq_ignore_ascii_case("none")).and_then(|s| {
             let socket = agent_socket(s);
             if socket.is_none() {
-                warning = Some("Choose an agent identity manually. This socket uses unsupported expansion.");
+                diagnostics.insert("Choose an agent identity manually. This socket uses unsupported expansion.");
             }
             socket
         });
@@ -957,12 +1105,35 @@ impl Candidate {
             .map(|(index, raw)| {
                 let hint =
                     identity_hint(raw, &address, &alias, &username, port, &config.local_user);
+                if hint.is_none() {
+                    diagnostics.insert(
+                        "An IdentityFile path uses unsupported expansion. Choose the key manually.",
+                    );
+                } else if !source.is_empty()
+                    && !hint
+                        .as_deref()
+                        .is_some_and(|path| local_path(Path::new(path)))
+                {
+                    diagnostics.insert(
+                        "An IdentityFile path is relative or not local. Choose the key manually.",
+                    );
+                }
                 if !source.is_empty()
                     && hint
                         .as_deref()
                         .is_some_and(|path| local_path(Path::new(path)))
                 {
                     let path = hint.as_deref().unwrap();
+                    if inspect_key_paths {
+                        // The file picker separately asks for metadata access. Never
+                        // open a private key or certificate during the scan.
+                        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+                            missing_keys.push(index);
+                        }
+                        if fs::symlink_metadata(format!("{path}-cert.pub")).is_ok() {
+                            error = Some(CERTIFICATE);
+                        }
+                    }
                     if path.ends_with(".pub") {
                         public_key_paths.push(path.to_string());
                     } else {
@@ -973,10 +1144,11 @@ impl Candidate {
                 hint.unwrap_or_else(|| raw.into())
             })
             .collect();
-        // A remembered path is only a hint. The user still selects the login.
         let suggested_identity = if let [path] = identity_files.as_slice() {
             let mut matching = vault.catalog.identities.iter().filter(|i| {
-                i.auth == Auth::Key
+                !source.is_empty()
+                    && i.auth == Auth::Key
+                    && vault.credentials.contains_key(&i.id)
                     && vault
                         .local
                         .get(&format!("openssh:{}", i.id))
@@ -999,12 +1171,7 @@ impl Candidate {
                 vault
                     .local
                     .get(&format!("openssh:{}", h.id))
-                    .is_some_and(|v| {
-                        v["path"] == source
-                            && v["alias"]
-                                .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(&alias))
-                    })
+                    .is_some_and(|v| v["path"] == source && v["alias"] == alias)
             })
             .collect();
         if existing.is_empty() {
@@ -1012,8 +1179,11 @@ impl Candidate {
                 .catalog
                 .hosts
                 .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(&alias))
+                .filter(|h| h.name == alias)
                 .collect();
+            if !existing.is_empty() {
+                diagnostics.insert("The name matches a saved server from a different source. Verify both destinations before replacing it.");
+            }
         }
         if existing.len() > 1 {
             error = Some("Several saved servers match this alias. Resolve the duplicates first.");
@@ -1028,21 +1198,45 @@ impl Candidate {
             identity_files,
             selectable_keys,
             public_key_paths,
-            jump_credentials: false,
+            jump_credentials,
             suggested_identity,
             agent_socket,
             existing: existing.first().copied().cloned(),
-            warning,
+            previous_source: None,
+            diagnostics,
+            missing_keys,
             error,
         }
     }
 }
 
-pub(crate) fn scan(
+#[cfg(test)]
+fn scan(
     path: Option<PathBuf>,
     text: String,
     approved: Vec<PathBuf>,
     system: bool,
+    vault: &Vault,
+) -> Result<Scan> {
+    scan_with_options(
+        path,
+        text,
+        approved,
+        system,
+        ScanOptions {
+            selected_folder: true,
+            ..Default::default()
+        },
+        vault,
+    )
+}
+
+pub(crate) fn scan_with_options(
+    path: Option<PathBuf>,
+    text: String,
+    approved: Vec<PathBuf>,
+    system: bool,
+    options: ScanOptions,
     vault: &Vault,
 ) -> Result<Scan> {
     ensure!(approved.len() <= MAX_FILES, LIMIT);
@@ -1057,24 +1251,37 @@ pub(crate) fn scan(
             Err(_) => path,
         };
         ensure!(local_path(&path) && !key_like(&path), PATH);
-        let base = path.parent().context(PATH)?;
+        let parent = path.parent().context(PATH)?;
+        let base = if options.selected_folder {
+            parent.to_path_buf()
+        } else {
+            std::env::home_dir().context(PATH)?.join(".ssh")
+        };
+        ensure!(local_path(&base), PATH);
+        if let Some(folder) = options.include_folder {
+            ensure!(
+                local_path(&folder)
+                    && folder.parent().is_some()
+                    && fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()),
+                INCLUDE
+            );
+            scanner.include_folder = Some(folder);
+        } else if base != parent && parent.parent().is_some() {
+            scanner.include_folder = Some(parent.to_path_buf());
+        }
+        scanner.scan.inspect_key_paths = options.inspect_key_paths;
+        scanner.scan.system = system;
+        scanner.scan.selected_folder = options.selected_folder;
         scanner.scan.source = path.to_str().context(PATH)?.to_owned();
-        sources.push(scanner.visit(&path, base, 0, true)?);
+        sources.push(scanner.visit(&path, &base, 0, true)?);
         if system {
             #[cfg(windows)]
-            let system = PathBuf::from(std::env::var_os("ProgramData").context(PATH)?)
+            let system = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_default())
                 .join("ssh/ssh_config");
             #[cfg(not(windows))]
             let system = PathBuf::from("/etc/ssh/ssh_config");
-            if local_path(&system) && system.is_file() {
-                scanner.snapshot.push(0, "Match all");
-                scanner.snapshot.include(0, scanner.files);
-                sources.push(scanner.visit(&system, system.parent().context(PATH)?, 0, false)?);
-            } else {
-                scanner
-                    .scan
-                    .warnings
-                    .insert("System SSH defaults were unavailable.");
+            if let Some(defaults) = scanner.system_defaults(&system) {
+                sources.push(defaults);
             }
         }
     } else {
@@ -1085,16 +1292,31 @@ pub(crate) fn scan(
         // List the exact paths for approval before opening even the first file.
         return Ok(scanner.scan);
     }
-    ensure!(
-        !scanner.aliases.is_empty(),
-        "No literal Host aliases were found."
-    );
+    if !scanner.scan.source.is_empty() {
+        scanner.scan.source_digest = STANDARD_NO_PAD.encode(scanner.files_digest.finalize());
+        for source in saved_sources(vault)
+            .into_iter()
+            .filter(|s| s.path == scanner.scan.source)
+        {
+            for alias in source.aliases {
+                if !scanner.aliases.iter().any(|(current, _)| *current == alias) {
+                    scanner.scan.missing_aliases.push(alias);
+                }
+            }
+        }
+    }
+    if scanner.aliases.is_empty() {
+        scanner.scan.warnings.insert(NO_ALIASES);
+        scanner.scan.native_files.clear();
+        return Ok(scanner.scan);
+    }
     // Each alias and each ProxyJump hop can revisit every Host and Match.
     // Bound the combined work as well as each individual input file.
     let cost = (scanner.directives * 8 + scanner.match_bytes).max(1)
         * (1 + usize::from(scanner.final_pass));
     let config = Config {
         resolutions: Cell::new(256 * 1024 * 1024 / cost),
+        routes: RefCell::default(),
         sources,
         local_user: std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" })
             .ok()
@@ -1104,8 +1326,32 @@ pub(crate) fn scan(
     };
     let mut size = 0;
     for (alias, location) in scanner.aliases {
-        ensure!(config.resolutions.get() > 0, LIMIT);
-        let item = Candidate::plan(&config, alias, location, &scanner.scan.source, vault);
+        ensure!(config.resolutions.get() > 0, COMPLEXITY);
+        let mut item = Candidate::plan(
+            &config,
+            alias,
+            location,
+            &scanner.scan.source,
+            vault,
+            scanner.scan.inspect_key_paths,
+        );
+        let saved = item
+            .existing
+            .as_ref()
+            .and_then(|existing| vault.local.get(&format!("openssh:{}", existing.id)))
+            .filter(|saved| {
+                !scanner.scan.source.is_empty()
+                    && saved["path"] == scanner.scan.source
+                    && saved["alias"] == item.alias
+            });
+        if let Some(saved) = saved {
+            item.previous_source = Some(SourceReview {
+                changed: saved["digest"]
+                    .as_str()
+                    .map(|old| old != scanner.scan.source_digest),
+                native: saved["native"].as_bool().unwrap_or(false),
+            });
+        }
         size += serde_json::to_vec(&item)?.len();
         ensure!(size <= MAX_TOTAL, LIMIT);
         scanner.scan.hosts.push(item);
@@ -1138,6 +1384,9 @@ impl Selection {
             self.import_key && local_path(&self.key_file),
             "Choose and approve a private key file first."
         );
+        let mut certificate = self.key_file.as_os_str().to_owned();
+        certificate.push("-cert.pub");
+        ensure!(fs::symlink_metadata(certificate).is_err(), CERTIFICATE);
         let mut text =
             read_file(&self.key_file).map_err(|_| anyhow!("Invalid private key file"))?;
         ensure!(
@@ -1397,8 +1646,17 @@ impl Scan {
                 || host.username != item.username
                 || host.proxy != item.proxy
             {
-                counts.disabled_startup += usize::from(!host.startup.is_empty());
-                host.startup.clear();
+                if selection.retain_startup {
+                    ensure!(
+                        item.existing.is_some()
+                            && !host.startup.is_empty()
+                            && dest.catalog.snippets.iter().any(|s| s.id == host.startup),
+                        INVALID
+                    );
+                } else {
+                    counts.disabled_startup += usize::from(!host.startup.is_empty());
+                    host.startup.clear();
+                }
                 host.last_used = 0;
                 host.banner.clear();
             }
@@ -1413,6 +1671,16 @@ impl Scan {
             let id = host.id.clone();
             dest.edit(Edit::Host(host), secret)?;
             remember_source(dest, &id, &self.source, &item.alias, &item.location);
+            if !self.source.is_empty() {
+                let info = dest
+                    .local
+                    .get_mut(&format!("openssh:{id}"))
+                    .context(INVALID)?;
+                info["digest"] = serde_json::json!(self.source_digest);
+                info["native"] = serde_json::json!(self.native);
+                info["system"] = serde_json::json!(self.system);
+                info["selectedFolder"] = serde_json::json!(self.selected_folder);
+            }
         }
         Ok(counts)
     }
@@ -1557,14 +1825,12 @@ mod tests {
             .all(|item| item.error == Some(CONDITION)));
         assert!(review.ignored.contains("localcommand"));
         assert!(!serde_json::to_string(&review)?.contains("touch"));
-        for bad in [
-            "Host \"unterminated",
-            "Host h\0ost",
-            "Host x\nPort 22 23",
-            "Host *\nUser x",
-        ] {
+        for bad in ["Host \"unterminated", "Host h\0ost", "Host x\nPort 22 23"] {
             assert!(pasted(bad, &v).is_err());
         }
+        let defaults = pasted("Host *\nUser x", &v)?;
+        assert!(defaults.hosts.is_empty() && defaults.warnings.contains(NO_ALIASES));
+        assert!(defaults.token.is_empty() && defaults.snapshot.is_none());
         let large: String = (0..513).map(|i| format!("Host srv-{i}\n")).collect();
         assert!(pasted(&large, &v).is_err());
         assert!(pasted(&"x".repeat(MAX_FILE + 1), &v).is_err());
@@ -1575,7 +1841,13 @@ mod tests {
     fn jump_aliases_and_ipv6_are_resolved_without_reopening_configuration() -> Result<()> {
         let v = Vault::default();
         let config = pasted("Host first\n HostName bastion.test\n User alice\n Port 2201\nHost prod\n HostName 2001:db8::1\n ProxyJump first,bob@[::1]:2202\n ProxyCommand ignored\nHost x\n ProxyCommand nc '%h' '%p' # comment", &v)?;
-        assert_eq!(config.hosts[1].proxy, format!("{} -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -W \"[%h]:%p\" -J \"alice@bastion.test:2201\" -l bob -p 2202 -- ::1", native::proxy_binary()?));
+        let proxy = &config.hosts[1].proxy;
+        assert!(proxy.starts_with(&format!(
+            "{} -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -J ",
+            native::proxy_binary()?
+        )));
+        assert!(proxy.contains("alice@bastion.test:2201"));
+        assert!(proxy.ends_with(" -W \"[%h]:%p\" -l bob -p 2202 -- ::1"));
         assert_eq!(config.hosts[2].proxy, "nc '%h' '%p'");
         for invalid in [
             "-oProxyCommand=bad",
@@ -1599,6 +1871,297 @@ mod tests {
                 .error
                 .is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_aliases_match_exact_server_names_and_keep_policy_warnings_local() -> Result<()> {
+        let mut v = Vault::default();
+        let mut saved = Host {
+            id: Uuid::new_v4().to_string(),
+            name: "EDGE".into(),
+            address: "old.test".into(),
+            port: 22,
+            username: "alice".into(),
+            auth: Auth::None,
+            ..Default::default()
+        };
+        v.edit(Edit::Host(saved.clone()), None)?;
+        let review = pasted("Host edge\nHost 生产\n HostName example.test\n ForwardAgent yes\n LocalForward 9999 localhost:1\n RemoteCommand never-show-this", &v)?;
+        assert!(review.hosts[0].existing.is_none() && review.hosts[0].diagnostics.is_empty());
+        assert_eq!(review.hosts[1].alias, "生产");
+        assert_eq!(review.hosts[1].address, "example.test");
+        assert_eq!(review.hosts[1].diagnostics.len(), 3);
+        assert!(!serde_json::to_string(&review)?.contains("never-show-this"));
+        saved.name = "edge".into();
+        v.edit(Edit::Host(saved), None)?;
+        let review = pasted("Host edge", &v)?;
+        assert!(review.hosts[0].existing.is_some() && !review.hosts[0].diagnostics.is_empty());
+        assert!(!safe_alias("bad;name") && !safe_alias("-参数"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_system_rules_do_not_partially_change_the_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("config");
+        let system = dir.path().join("system");
+        fs::write(&file, "Host dev\n User first")?;
+        fs::write(&system, "Host *\n Port 2020\n User \"unterminated")?;
+        let mut scanner = Scanner::default();
+        let user = scanner.visit(&file, dir.path(), 0, true)?;
+        assert!(scanner.system_defaults(&system).is_none());
+        assert!(scanner.scan.warnings.contains(SYSTEM_UNAVAILABLE));
+        assert_eq!(scanner.scan.native_files, BTreeSet::from([file]));
+        assert_eq!(scanner.files, 1);
+        fs::write(&system, "Host *\n Port 2022\n User ignored")?;
+        let defaults = scanner.system_defaults(&system).unwrap();
+        let cfg = Config {
+            sources: vec![user, defaults],
+            local_user: "local".into(),
+            final_pass: false,
+            resolutions: Cell::new(1),
+            routes: RefCell::default(),
+        };
+        let options = cfg.resolve("dev");
+        assert_eq!(options.get("user"), Some("first"));
+        assert_eq!(options.get("port"), Some("2022"));
+        Ok(())
+    }
+
+    #[test]
+    fn additional_include_folder_needs_approval_and_errors_identify_the_child() -> Result<()> {
+        let main = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let file = main.path().join("config");
+        let child = other.path().join("work.conf");
+        fs::write(&child, "Host web\n User \"broken")?;
+        fs::write(&file, format!("Include \"{}\"", child.display()))?;
+        let v = Vault::default();
+        assert!(scan(Some(file.clone()), String::new(), vec![], false, &v).is_err());
+        let review = |approved| {
+            scan_with_options(
+                Some(file.clone()),
+                String::new(),
+                approved,
+                false,
+                ScanOptions {
+                    include_folder: Some(other.path().to_owned()),
+                    ..Default::default()
+                },
+                &v,
+            )
+        };
+        assert_eq!(review(vec![])?.includes, BTreeSet::from([child.clone()]));
+        let error = review(vec![child.clone()]).err().unwrap().to_string();
+        assert!(error.ends_with(&format!("{}:2", child.display())));
+        fs::write(&child, "Host web\n User ok")?;
+        assert_eq!(review(vec![child])?.hosts[0].username, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn file_metadata_checks_are_opt_in_and_detect_adjacent_certificates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("config");
+        let key = dir.path().join("missing");
+        let text = format!(
+            "Host web\n IdentityFile \"{}\"\n IdentityFile %x",
+            key.display()
+        );
+        fs::write(&file, &text)?;
+        fs::write(dir.path().join("missing-cert.pub"), "fixture")?;
+        let v = Vault::default();
+        let review = |inspect_key_paths| {
+            scan_with_options(
+                Some(file.clone()),
+                String::new(),
+                vec![],
+                false,
+                ScanOptions {
+                    inspect_key_paths,
+                    ..Default::default()
+                },
+                &v,
+            )
+        };
+        assert!(pasted(&text, &v)?.hosts[0].error.is_none());
+        assert!(review(false)?.hosts[0].error.is_none());
+        let inspected = review(true)?;
+        assert_eq!(inspected.hosts[0].error, Some(CERTIFICATE));
+        assert_eq!(inspected.hosts[0].diagnostics.len(), 2);
+        assert_eq!(inspected.hosts[0].missing_keys, [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn static_route_preserves_approved_credentials_and_rejects_cycles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("config");
+        let key = dir.path().join("jump key");
+        let text = format!("Host edge\n User operator\n IdentityFile \"{}\"\n IdentityAgent none\n IdentitiesOnly yes\nHost internal\n User next\n ProxyJump edge\nHost web\n ProxyJump internal", key.display());
+        fs::write(&file, &text)?;
+        let mut v = Vault::default();
+        let review = scan(Some(file), String::new(), vec![], false, &v)?;
+        let web = &review.hosts[2];
+        assert!(web.jump_credentials && web.error.is_none() && web.proxy.contains("jump key"));
+        assert!(
+            web.proxy.contains("IdentitiesOnly=yes") && web.proxy.contains("IdentityAgent=none")
+        );
+        assert!(review
+            .merge(vec![choose("web", "pending")], &mut v)
+            .is_err());
+        let mut selected = choose("web", "pending");
+        selected.approve_jump_credentials = true;
+        review.merge(vec![selected], &mut v)?;
+        assert!(!crate::ssh::proxy_permitted(&v, &v.catalog.hosts[0]));
+        assert!(pasted(&text, &v)?.hosts[2].error.is_some());
+        let cycle = pasted("Host a\n ProxyJump b\nHost b\n ProxyJump a", &v)?;
+        assert!(cycle.hosts.iter().all(|item| item.error == Some(PROXY)));
+        Ok(())
+    }
+
+    #[test]
+    fn source_comparison_detects_include_changes_and_never_updates_implicitly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("config");
+        let child = dir.path().join("hops.conf");
+        let marker = dir.path().join("not-executed");
+        fs::write(&file, format!("Include hops.conf\nHost web old\n User ops\n ProxyJump relay\nMatch originalhost unused exec \"touch {}\"\n Port 23", marker.display()))?;
+        fs::write(&child, "Host relay\n User jump\n HostName first.test")?;
+        let mut vault = Vault::default();
+        let inspect = |v: &Vault| {
+            scan(
+                Some(file.clone()),
+                String::new(),
+                vec![child.clone()],
+                false,
+                v,
+            )
+        };
+        let first = inspect(&vault)?;
+        first.merge(
+            vec![choose("web", "none"), choose("old", "none")],
+            &mut vault,
+        )?;
+        let id = vault.catalog.hosts[0].id.clone();
+        let saved = vault.host(&id)?.clone();
+        crate::ssh::permit_proxy(&mut vault, &saved)?;
+        assert!(crate::ssh::proxy_permitted(&vault, &saved));
+        let sources = saved_sources(&vault);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].aliases, ["web", "old"]);
+        assert!(!sources[0].system && sources[0].selected_folder);
+        let source_json = serde_json::to_string(&sources)?;
+        assert!(!source_json.contains("digest") && !source_json.contains("touch"));
+        let unchanged = inspect(&vault)?;
+        let reviewed = unchanged.hosts.iter().find(|h| h.alias == "web").unwrap();
+        assert_eq!(
+            reviewed.previous_source.as_ref().unwrap().changed,
+            Some(false)
+        );
+        fs::write(&child, "Host relay\n User jump\n HostName second.test")?;
+        let changed = inspect(&vault)?;
+        let reviewed = changed.hosts.iter().find(|h| h.alias == "web").unwrap();
+        assert_eq!(
+            reviewed.previous_source.as_ref().unwrap().changed,
+            Some(true)
+        );
+        assert!(reviewed.proxy.contains("second.test") && saved.proxy.contains("first.test"));
+        assert!(!serde_json::to_string(&changed)?.contains(&first.source_digest));
+        assert_eq!(vault.host(&id)?.proxy, saved.proxy);
+        assert!(changed
+            .merge(vec![choose("web", "keep")], &mut vault)
+            .is_err());
+        let mut approved = choose("web", "keep");
+        approved.replace_existing = true;
+        changed.merge(vec![approved], &mut vault)?;
+        assert!(vault.host(&id)?.proxy.contains("second.test"));
+        assert!(!crate::ssh::proxy_permitted(&vault, vault.host(&id)?));
+        fs::write(&file, "Host web\n User ops")?;
+        let removed = inspect(&vault)?;
+        assert_eq!(removed.missing_aliases, ["old"]);
+        assert_eq!(vault.catalog.hosts.len(), 2);
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_sources_can_be_listed_without_reading_files_or_asserting_a_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.conf");
+        let mut vault = Vault::default();
+        pasted("Host before", &vault)?.merge(vec![choose("before", "none")], &mut vault)?;
+        let id = vault.catalog.hosts[0].id.clone();
+        assert!(saved_sources(&vault).is_empty());
+        remember_source(&mut vault, &id, path.to_str().unwrap(), "web", "");
+        let sources = saved_sources(&vault);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].aliases, ["web"]);
+        assert!(!path.exists());
+        fs::write(&path, "Host web\n HostName current.test")?;
+        let review = scan(Some(path), String::new(), vec![], false, &vault)?;
+        assert_eq!(review.hosts[0].existing.as_ref().unwrap().id, id);
+        assert_eq!(
+            review.hosts[0].previous_source.as_ref().unwrap().changed,
+            None
+        );
+        assert!(!review.hosts[0].previous_source.as_ref().unwrap().native);
+        remember_source(&mut vault, &id, "../untrusted", "web", "");
+        assert!(saved_sources(&vault).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_jump_routes_use_match_user_and_cache_identical_resolutions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config");
+        let key = dir.path().join("matched-key");
+        fs::write(&path, format!(
+            "Host edge\n User fallback\nMatch originalhost edge user other\n IdentityFile \"{}\"\nHost web db\n ProxyJump other@edge",
+            key.display()))?;
+        let mut scanner = Scanner::default();
+        let config = Config {
+            sources: vec![scanner.visit(&path, dir.path(), 0, true)?],
+            local_user: "local".into(),
+            final_pass: false,
+            resolutions: Cell::new(3),
+            routes: RefCell::default(),
+        };
+        for alias in ["web", "db"] {
+            let options = config.resolve(alias);
+            let (command, review) = config.proxy(&options, alias, true)?;
+            assert!(review && command.contains("matched-key") && command.contains("-l other"));
+        }
+        assert_eq!(config.resolutions.get(), 0);
+        assert_eq!(config.routes.borrow().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_retention_requires_explicit_review_and_an_unchanged_snippet() -> Result<()> {
+        let mut v = Vault::default();
+        pasted("Host existing\n User ops", &v)?.merge(vec![choose("existing", "none")], &mut v)?;
+        let id = Uuid::new_v4().to_string();
+        v.catalog.snippets.push(crate::store::Snippet {
+            id: id.clone(),
+            name: "start".into(),
+            code: "pwd".into(),
+            ..Default::default()
+        });
+        v.catalog.hosts[0].startup = id.clone();
+        let updated = pasted("Host existing\n HostName new.test\n User ops", &v)?;
+        let select = || {
+            let mut selection = choose("existing", "keep");
+            selection.replace_existing = true;
+            selection.retain_startup = true;
+            selection
+        };
+        v.catalog.snippets[0].code = "changed".into();
+        assert!(updated.merge(vec![select()], &mut v).is_err());
+        v.catalog.snippets[0].code = "pwd".into();
+        updated.merge(vec![select()], &mut v)?;
+        assert_eq!(v.catalog.hosts[0].startup, id);
         Ok(())
     }
 

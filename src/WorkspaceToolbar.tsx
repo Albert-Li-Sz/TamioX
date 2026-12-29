@@ -17,9 +17,9 @@ import {
   X,
 } from "lucide-react"
 import { t } from "./api"
-import { kinds, Modal } from "./Editor"
-import { ForwardToolbar, ServerToolbar, labels } from "./Home"
-import type { ServerActions } from "./ManagementControls"
+import { kinds } from "./Editor"
+import { ForwardToolbar, ServerToolbar, SlidingSegments, labels } from "./Home"
+import type { MenuAction, ServerActions, useMenu } from "./ManagementControls"
 import type { Catalog, Forward, Host, Kind } from "./model"
 import { displayName } from "./preferences"
 import type { Owner, RouteKind } from "./sessionModel"
@@ -54,7 +54,6 @@ interface Props {
   changeSearch: (value: string) => void
   showImport: () => void
   create: () => void
-  enter: () => void
 }
 
 export function WorkspaceToolbar({
@@ -80,25 +79,40 @@ export function WorkspaceToolbar({
   changeSearch,
   showImport,
   create,
-  enter,
 }: Props) {
   const route = owner?.routes.find((r) => r.id === page)
   const host = owner?.host
   return (
     <header data-tauri-drag-region="" className="workspaceToolbar">
       {!sidebar && (
-        <button title={t("Toggle Sidebar")} className="icon reveal" onClick={reveal}>
+        <button
+          title={t("Toggle Sidebar") + (navigator.platform.startsWith("Mac") ? " · ⌃⌘S" : " · Ctrl+Shift+S")}
+          className="icon reveal"
+          onClick={reveal}
+        >
           <PanelLeft />
         </button>
       )}
       {groups.length > 0 && (
-        <div className="groups segments">
+        <SlidingSegments className="groups">
           {["", ...groups].map((g) => (
-            <button key={g} className={group === g ? "active" : ""} onClick={() => groupBy(g)}>
+            <button
+              key={g}
+              title={
+                kind === "host"
+                  ? t("{count} servers").replace(
+                      "{count}",
+                      String(g ? catalog.hosts.filter((h) => h.group === g).length : catalog.hosts.length),
+                    )
+                  : undefined
+              }
+              className={group === g ? "active" : ""}
+              onClick={() => groupBy(g)}
+            >
               {g || t("All")}
             </button>
           ))}
-        </div>
+        </SlidingSegments>
       )}
       <span data-tauri-drag-region="" className="grow" />
       {owner ? (
@@ -119,6 +133,9 @@ export function WorkspaceToolbar({
               {(["terminal", "files", "monitor"] as const).map((tool) => (
                 <button
                   key={tool}
+                  title={t(
+                    tool === "terminal" ? "Terminal" : tool === "files" ? "Open Files" : "Open Monitor",
+                  )}
                   className={route?.tool === tool ? "active" : ""}
                   onClick={() => selectTool(owner, tool)}
                 >
@@ -128,19 +145,22 @@ export function WorkspaceToolbar({
             </div>
           )}
           <span className="grow" data-tauri-drag-region="" />
-          {host && (
+          {route?.tool === "terminal" && <span id="terminal-tools" />}
+          {host && route?.tool === "monitor" && (
             <button className="icon" title={pinLabel(host)} onClick={() => pin(host)}>
               {host.pinned ? <PinOff /> : <Pin />}
             </button>
           )}
-          <button
-            className="icon"
-            disabled={!canDuplicate}
-            title={t("Duplicate Terminal")}
-            onClick={() => duplicate(owner, page)}
-          >
-            <CopyPlus />
-          </button>
+          {route?.shell && (
+            <button
+              className="icon"
+              disabled={!canDuplicate}
+              title={t("Duplicate Terminal")}
+              onClick={() => duplicate(owner, page)}
+            >
+              <CopyPlus />
+            </button>
+          )}
           <button className="icon" title={t("Close Session")} onClick={() => close(page)}>
             <X />
           </button>
@@ -149,18 +169,22 @@ export function WorkspaceToolbar({
         <>
           {page === "host" && (
             <>
-              <ServerToolbar hosts={catalog.hosts} openMany={openMany} />
-              <button className="icon" title={t("Import from Tamio or SSH Config")} onClick={showImport}>
+              <button className="icon" title={t("Import SSH Config")} onClick={showImport}>
                 <FileInput />
               </button>
+              <ServerToolbar hosts={catalog.hosts} openMany={openMany} />
             </>
           )}
           {page === "forward" && (
             <ForwardToolbar rules={catalog.forwards} active={active} toggle={toggle} stopAll={stopAll} />
           )}
-          <button className="primary new" onClick={create} title={t("New " + kinds[kind])}>
+          <button
+            className="primary new"
+            onClick={create}
+            title={kind === "identity" ? t("New SSH Key") : t("New " + kinds[kind])}
+          >
             <Plus />
-            {t("New")}
+            {page === "host" ? t("New Server") : t("New")}
           </button>
           <div className="search">
             <Search />
@@ -170,9 +194,6 @@ export function WorkspaceToolbar({
               autoComplete="off"
               placeholder={t("Search " + labels[kind].toLowerCase())}
               onChange={(e) => changeSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) enter()
-              }}
             />
             {search && (
               <button className="icon" title={t("Clear")} onClick={() => changeSearch("")}>
@@ -187,6 +208,7 @@ export function WorkspaceToolbar({
 }
 
 export function HostActions({
+  menu,
   host,
   act,
   close,
@@ -201,6 +223,7 @@ export function HostActions({
   go,
   newTerminal,
 }: {
+  menu: ReturnType<typeof useMenu>
   forget?: () => void
   existing?: string
   go: (id: string) => void
@@ -215,62 +238,27 @@ export function HostActions({
   duplicate: () => void
   remove: () => void
 }) {
-  const run = (fn: () => void) => () => {
-    close()
-    fn()
+  const entries: MenuAction[] = []
+  if (menu.contextual) {
+    entries.push(
+      {
+        label: t("Open Terminal"),
+        icon: SquareTerminal,
+        run: () => (existing ? go(existing) : act.open(host)),
+      },
+      { label: t("Open Files"), icon: Folder, run: () => act.files(host) },
+      { label: t("Open Monitor"), icon: Activity, run: () => act.monitor(host) },
+    )
   }
-  return (
-    <Modal title={displayName(host)} close={close}>
-      <div className="menu">
-        <button onClick={run(() => (existing ? go(existing) : act.open(host)))}>
-          <SquareTerminal />
-          {t("Open Terminal")}
-        </button>
-        {existing && (
-          <button onClick={run(newTerminal)}>
-            <Plus />
-            {t("New Terminal")}
-          </button>
-        )}
-        <button onClick={run(() => act.files(host))}>
-          <Folder />
-          {t("Files")}
-        </button>
-        <button onClick={run(() => act.monitor(host))}>
-          <Activity />
-          {t("Monitor")}
-        </button>
-        <button onClick={run(() => pin(host))}>
-          {host.pinned ? <PinOff /> : <Pin />}
-          {pinLabel(host)}
-        </button>
-        <button onClick={run(() => copy(host.address))}>
-          <Copy />
-          {t("Copy Address")}
-        </button>
-        <button onClick={run(() => copySSH([host]))}>
-          <Terminal />
-          {t("Copy SSH Command")}
-        </button>
-        <button onClick={run(duplicate)}>
-          <CopyPlus />
-          {t("Duplicate")}
-        </button>
-        <button onClick={run(change)}>
-          <Pencil />
-          {t("Edit")}
-        </button>
-        {forget && (
-          <button onClick={run(forget)}>
-            <KeyRound />
-            {t("Forget Host Key…")}
-          </button>
-        )}
-        <button className="danger" onClick={run(remove)}>
-          <Trash2 />
-          {t("Delete")}
-        </button>
-      </div>
-    </Modal>
+  entries.push(
+    { label: t("New Terminal"), icon: Plus, run: newTerminal },
+    { label: pinLabel(host), icon: host.pinned ? PinOff : Pin, run: () => pin(host) },
+    { label: t("Edit…"), icon: Pencil, separator: true, run: change },
+    { label: t("Duplicate"), icon: CopyPlus, run: duplicate },
+    { label: t("Copy Address"), icon: Copy, run: () => copy(host.address) },
+    { label: t("Copy SSH Command"), icon: Terminal, run: () => copySSH([host]) },
+    { label: t("Forget Host Key…"), icon: KeyRound, disabled: !forget, run: () => forget?.() },
+    { label: t("Delete…"), danger: true, icon: Trash2, run: remove },
   )
+  return menu.render(entries, close)
 }

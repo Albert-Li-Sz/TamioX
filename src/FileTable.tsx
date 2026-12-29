@@ -1,16 +1,20 @@
 import {
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type Dispatch,
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
   type RefObject,
+  type SetStateAction,
 } from "react"
 import {
   ArrowDown,
   ArrowUp,
+  AlertTriangle,
   FileArchive,
   FileAudio,
   FileCode2,
@@ -24,8 +28,8 @@ import {
   SearchX,
 } from "lucide-react"
 import { language, t } from "./api"
-import { bytes } from "./model"
-import { DragFiles } from "./FileTransfers"
+import { CompactName, DragFiles } from "./FileTransfers"
+import { fileRowHeight as rowHeight, fileSize, fileTimestamp, nextSelectable } from "./fileTableModel"
 import {
   child,
   fileKind,
@@ -35,8 +39,9 @@ import {
   type SortKey,
 } from "./fileOperations"
 
-const rowHeight = 38
 const headerHeight = 28
+const minWidths = { name: 120, modified: 90, size: 56, kind: 54 }
+const defaultWidths = { name: minWidths.name, modified: 132, size: 70, kind: 68 }
 const columns: [SortKey, string][] = [
   ["name", "Name"],
   ["modified", "Date Modified"],
@@ -54,8 +59,8 @@ const icons = {
 }
 function dateFormats(locale: string) {
   return {
-    date: new Intl.DateTimeFormat(locale, { year: "2-digit", month: "numeric", day: "numeric" }),
-    time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }),
+    date: new Intl.DateTimeFormat(locale, { year: "numeric", month: "numeric", day: "numeric" }),
+    time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false }),
     full: new Intl.DateTimeFormat(locale, { dateStyle: "full", timeStyle: "medium" }),
   }
 }
@@ -71,6 +76,8 @@ type TableProps = {
   sort: SortKey
   ascending: boolean
   sortBy: (key: SortKey) => void
+  widths: Partial<Record<SortKey, number>>
+  setWidths: Dispatch<SetStateAction<Partial<Record<SortKey, number>>>>
   highlight?: string
   selected: Set<string>
   choose: (selection: Set<string>) => void
@@ -81,24 +88,48 @@ type TableProps = {
   report: (e: unknown) => void
 }
 
-function FileName({ entry }: { entry: FileEntry }) {
+function FileName({ entry, local }: { entry: FileEntry; local: boolean }) {
   const kind = fileKind(entry)
   const Icon = Object.hasOwn(icons, kind) ? icons[kind as keyof typeof icons] : FileText
+  const estimated = local && navigator.platform.startsWith("Win")
   return (
     <>
-      <Icon className={entry.dir ? "fb-folder" : ""} />
+      {entry.unavailable ? (
+        <AlertTriangle className="fb-warning" />
+      ) : kind === "pdf" ? (
+        <span className="fb-pdf">PDF</span>
+      ) : (
+        <Icon className={entry.dir ? "fb-folder" : ""} />
+      )}
       <div className="fb-name-text">
-        <bdi title={entry.name}>{entry.name}</bdi>
-        {entry.permissions && <small title={t("Permissions")}>{entry.permissions}</small>}
+        <CompactName name={entry.name} />
+        {entry.unavailable && (
+          <small className="fb-warning" title={t(entry.unavailable)}>
+            {t(entry.unavailable)}
+          </small>
+        )}
+        {entry.permissions && (
+          <small
+            title={
+              estimated
+                ? t(
+                    "Estimated from the Windows read-only attribute. Actual access depends on the account and permissions.",
+                  )
+                : t("Permissions")
+            }
+          >
+            {entry.permissions}
+          </small>
+        )}
       </div>
     </>
   )
 }
 
-function Timestamp({ modified }: { modified: number }) {
+function Timestamp({ modified }: { modified: number | null }) {
   const { date, time, full } = formats[language]
-  const timestamp = new Date(modified * 1000)
-  if (!modified || !Number.isFinite(timestamp.valueOf())) return <span role="gridcell">—</span>
+  const timestamp = fileTimestamp(modified)
+  if (!timestamp) return <span role="gridcell" />
   return (
     <span role="gridcell" className="fb-modified" title={full.format(timestamp)}>
       {date.format(timestamp)}
@@ -117,6 +148,8 @@ export function FileTable({
   sort,
   ascending,
   sortBy,
+  widths,
+  setWidths,
   highlight,
   selected,
   choose,
@@ -130,10 +163,13 @@ export function FileTable({
   const [scroll, setScroll] = useState(0)
   const [height, setHeight] = useState(600)
   const [cursor, setCursor] = useState<string>()
-  const [widths, setWidths] = useState<Partial<Record<SortKey, number>>>({})
   const resize = useRef<{ key: SortKey; x: number; width: number } | undefined>(undefined)
   const anchor = useRef<string | undefined>(undefined)
   const count = entries.length + (parent ? 1 : 0)
+  const hasSelectedLink = useMemo(
+    () => selected.size > 0 && entries.some((item) => item.link && selected.has(item.name)),
+    [entries, selected],
+  )
   const start = Math.max(0, Math.floor(scroll / rowHeight) - 6)
   const end = Math.min(count, Math.ceil((scroll + height) / rowHeight) + 6)
   const at = (index: number) => entries[index - (parent ? 1 : 0)]
@@ -144,13 +180,15 @@ export function FileTable({
         ? entries.findIndex((item) => item.name === cursor) + (parent ? 1 : 0)
         : -1
   const layout = columns
-    .map(([key]) => (widths[key] ? widths[key] + "px" : "var(--fb-" + key + ")"))
+    .map(([key]) =>
+      key === "name" && !widths.name
+        ? `minmax(${minWidths.name}px, 1fr)`
+        : widths[key]
+          ? widths[key] + "px"
+          : `var(--fb-${key}, ${defaultWidths[key]}px)`,
+    )
     .join(" ")
-  const minimum =
-    columns.reduce(
-      (sum, [key]) => sum + (widths[key] ?? { name: 122, modified: 82, size: 58, kind: 52 }[key]),
-      0,
-    ) + 16
+  const minimum = columns.reduce((sum, [key]) => sum + (widths[key] ?? minWidths[key]), 0) + 16
   const cells = { gridTemplateColumns: layout }
   useLayoutEffect(() => {
     const element = list.current!
@@ -176,6 +214,7 @@ export function FileTable({
       element.scrollTop = bottom - element.clientHeight
   }, [current, list])
   function select(item: FileEntry, toggle: boolean, range: boolean) {
+    if (item.unavailable) return selected
     if (!range || !anchor.current) anchor.current = item.name
     setCursor(item.name)
     const next = selectRows(entries, selected, item.name, anchor.current, toggle, range)
@@ -183,10 +222,12 @@ export function FileTable({
     return next
   }
   function itemsFor(entry: FileEntry, selection = selected) {
-    return selection.has(entry.name) ? entries.filter((item) => selection.has(item.name)) : [entry]
+    return selection.has(entry.name)
+      ? entries.filter((item) => !item.unavailable && selection.has(item.name))
+      : [entry]
   }
   function pointer(event: PointerEvent, item: FileEntry) {
-    if (busy || event.button !== 0) return
+    if (busy || item.unavailable || event.button !== 0) return
     list.current?.focus({ preventScroll: true })
     const toggle = event.ctrlKey || event.metaKey
     const next =
@@ -196,7 +237,7 @@ export function FileTable({
   function context(event: MouseEvent, item?: FileEntry) {
     event.preventDefault()
     event.stopPropagation()
-    if (busy || !folder) return
+    if (busy || !folder || item?.unavailable) return
     if (item && !selected.has(item.name)) select(item, false, false)
     else if (!item) choose(new Set())
     menu(event.clientX, event.clientY, item)
@@ -210,9 +251,10 @@ export function FileTable({
     const key = event.key
     const element = list.current!
     if (command && key.toLowerCase() === "a") {
-      choose(new Set(entries.map((item) => item.name)))
-      setCursor(entries[0]?.name)
-      anchor.current = entries[0]?.name
+      const available = entries.filter((item) => !item.unavailable)
+      choose(new Set(available.map((item) => item.name)))
+      setCursor(available[0]?.name)
+      anchor.current = available[0]?.name
     } else if (key === "Escape") {
       choose(new Set())
       setCursor(undefined)
@@ -233,7 +275,7 @@ export function FileTable({
       if (!count) return
       const page = Math.max(1, Math.floor((height - headerHeight) / rowHeight))
       const delta = key === "ArrowUp" ? -1 : key === "PageDown" ? page : key === "PageUp" ? -page : 1
-      const next =
+      const candidate =
         key === "Home"
           ? 0
           : key === "End"
@@ -243,6 +285,9 @@ export function FileTable({
                 ? count - 1
                 : Number(!!parent && entries.length > 0)
               : Math.min(count - 1, Math.max(0, current + delta))
+      const direction = key === "End" || delta < 0 ? -1 : 1
+      const next = nextSelectable(entries, !!parent, candidate, direction)
+      if (next < 0) return
       const item = at(next)
       if (item) select(item, command, event.shiftKey)
       else {
@@ -296,7 +341,7 @@ export function FileTable({
                 onPointerMove={(e) => {
                   const start = resize.current
                   if (!start || !e.currentTarget.hasPointerCapture(e.pointerId)) return
-                  const width = Math.max(key === "name" ? 106 : 52, start.width + e.clientX - start.x)
+                  const width = Math.max(minWidths[key], start.width + e.clientX - start.x)
                   setWidths((old) => ({ ...old, [key]: width }))
                 }}
                 onLostPointerCapture={() => {
@@ -337,16 +382,23 @@ export function FileTable({
                   </span>
                 </div>
               )
-            const path = item.dir && folder ? child(folder, item.name) : undefined
+            const path =
+              item.dir && !item.unavailable && !item.link && folder ? child(folder, item.name) : undefined
             const kind = fileKind(item)
-            const size = item.dir ? "—" : bytes(item.size)
-            const type = kind === "File" || Object.hasOwn(icons, kind) ? t(kind) : kind
+            const size = item.unavailable ? "" : item.dir ? "- -" : fileSize(item.size)
+            const type = item.unavailable
+              ? t("Unavailable")
+              : kind === "File" || Object.hasOwn(icons, kind)
+                ? t(kind)
+                : kind
             return (
               <div
                 key={item.name}
                 {...common}
                 className="fb-row"
-                aria-selected={selected.has(item.name)}
+                aria-selected={!item.unavailable && selected.has(item.name)}
+                aria-disabled={!!item.unavailable}
+                title={item.unavailable && t(item.unavailable)}
                 data-fb-folder={path}
                 data-hover={!!path && highlight === path}
                 onPointerDown={(e) => pointer(e, item)}
@@ -354,18 +406,22 @@ export function FileTable({
                   if (!busy && !e.metaKey && !e.ctrlKey && !e.shiftKey) select(item, false, false)
                 }}
                 onDoubleClick={() => {
-                  if (!busy) open(item)
+                  if (!busy && !item.unavailable) open(item)
                 }}
                 onContextMenu={(e) => context(e, item)}
               >
                 <div role="gridcell" className="fb-name">
-                  <FileName entry={item} />
-                  {folder?.host === null && !item.link && (
-                    <DragFiles
-                      report={report}
-                      paths={() => itemsFor(item).map((e) => child(folder, e.name))}
-                    />
-                  )}
+                  <FileName entry={item} local={folder?.host === null} />
+                  {folder?.host === null &&
+                    !item.link &&
+                    !item.unavailable &&
+                    !busy &&
+                    !(selected.has(item.name) && hasSelectedLink) && (
+                      <DragFiles
+                        report={report}
+                        paths={() => itemsFor(item).map((e) => child(folder, e.name))}
+                      />
+                    )}
                 </div>
                 <Timestamp modified={item.modified} />
                 <span role="gridcell" className="fb-size" title={size}>
@@ -380,8 +436,24 @@ export function FileTable({
         </div>
         {!entries.length && (
           <div className="fb-empty">
-            {busy ? <LoaderCircle className="spin" /> : filter ? <SearchX /> : <FolderOpen />}
-            {t(busy ? "Loading…" : filter ? "No matches" : "Empty folder")}
+            {busy ? (
+              <LoaderCircle className="spin" />
+            ) : !folder ? (
+              <AlertTriangle />
+            ) : filter ? (
+              <SearchX />
+            ) : (
+              <FolderOpen />
+            )}
+            {t(
+              busy
+                ? "Loading…"
+                : !folder
+                  ? "Could not read this folder."
+                  : filter
+                    ? "No matches"
+                    : "Empty folder",
+            )}
           </div>
         )}
       </div>

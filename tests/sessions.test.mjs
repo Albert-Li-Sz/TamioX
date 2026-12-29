@@ -7,6 +7,7 @@ import {
   lastSession,
   copyName,
   fallbackPage,
+  recentAfterClose,
 } from "../src/sessionModel.ts"
 const catalog = { hosts: [{ id: "a" }, { id: "b" }] }
 const groups = ownersFor(
@@ -31,12 +32,19 @@ test("server tools share an owner but local sessions stay independent", () => {
 test("bulk closing a session and its parent never double counts the session", () => {
   const closed = selectedSessions(groups, ["group-a", "one", "group-local"])
   assert.deepEqual(closed, ["one", "two", "files-a", "monitor-a", "local"])
-  assert.equal(fallbackPage("one", new Set(closed), groups, ["two"], "host"), "host")
-  assert.equal(fallbackPage("one", new Set(["one"]), groups, ["files-a"], "host"), "files-a")
-  assert.equal(fallbackPage("settings", new Set(closed), groups, ["two"], "home"), "settings")
+  assert.equal(fallbackPage("one", new Set(closed), "host"), "host")
+  assert.equal(fallbackPage("one", new Set(["one"]), "host"), "host")
+  assert.equal(fallbackPage("settings", new Set(closed), "home"), "settings")
 })
 test("duplicate names are unique even after deleting a copy", () => {
   assert.equal(copyName([{ name: "A copy" }, { name: "A copy 3" }], "A", "copy"), "A copy 2")
+})
+test("closing the last visited tool resets only its own group's choice", () => {
+  const recent = ["local", "files-a", "files-b", "two", "one"]
+  const left = recentAfterClose(groups, recent, new Set(["files-a"]))
+  assert.deepEqual(left, ["local", "files-b"])
+  assert.equal(lastSession(groups[0], left), "one")
+  assert.deepEqual(recentAfterClose(groups, recent, new Set(["two"])), ["local", "files-a", "files-b", "one"])
 })
 import { desktopShortcut } from "../src/sessionModel.ts"
 test("desktop shortcuts preserve shell input and work with shifted punctuation", () => {
@@ -47,10 +55,13 @@ test("desktop shortcuts preserve shell input and work with shifted punctuation",
       mac,
     )
   assert.equal(pair("Digit1", "!"), "home")
+  assert.equal(pair("Digit1", "!", {}, true, true), undefined)
+  assert.equal(pair("KeyN", "n", { shiftKey: false }, false, true), undefined)
   assert.equal(pair("Digit5", "%"), "forward")
   assert.equal(pair("Comma", "<"), "settings")
   assert.equal(pair("KeyT", "T"), "terminal")
   assert.equal(pair("KeyT", "T", { altKey: true }), "open-terminals")
+  assert.equal(pair("KeyT", "T", { altKey: true }, true, true), undefined)
   assert.equal(pair("KeyT", "T", {}, false), "open-terminals")
   for (const key of ["T", "W", "A", "N", "F"])
     assert.equal(pair("Key" + key, key, { shiftKey: false }), undefined)

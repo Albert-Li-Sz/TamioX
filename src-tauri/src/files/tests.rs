@@ -57,9 +57,12 @@ impl Fixture {
 
 #[test]
 fn names_modes_and_special_files() -> Result<()> {
-    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+    for bad in ["", ".", "..", "a/b", "a\0b"] {
         assert!(safe_name(bad).is_err());
     }
+    assert_eq!(safe_name("a\\b").is_err(), cfg!(windows));
+    assert!(safe_remote_name("CON.txt").is_ok());
+    assert!(safe_remote_name("run:2026").is_ok());
     assert_eq!(permissions(0o755, true, false), "drwxr-xr-x");
     assert_eq!(permissions(0o777, false, true), "lrwxrwxrwx");
     assert_eq!(permissions(0o7644, false, false), "-rwSr-Sr-T");
@@ -69,14 +72,185 @@ fn names_modes_and_special_files() -> Result<()> {
     #[cfg(unix)]
     let _socket = std::os::unix::net::UnixListener::bind(fx.from.path.join("socket"))?;
     let listing = fx.from.listing()?;
-    assert_eq!(listing.entries.len(), 1);
-    let item = &listing.entries[0];
+    assert_eq!(listing.entries.len(), if cfg!(unix) { 2 } else { 1 });
+    #[cfg(unix)]
+    {
+        let socket = listing.entries.iter().find(|e| e.name == "socket").unwrap();
+        assert_eq!(socket.unavailable, Some("Special file"));
+        assert!(fx.from.contents(&fx.from.path, true).is_err());
+    }
+    let item = listing.entries.iter().find(|e| e.name == ".配置").unwrap();
     assert!(item.hidden);
     assert_eq!(item.name, ".配置");
     assert_eq!(item.size, 4);
-    assert_eq!(item.permissions.len(), 10);
+    assert_eq!(item.permissions.starts_with('≈'), cfg!(windows));
+    assert_eq!(item.permissions.trim_start_matches('≈').len(), 10);
     assert!(serde_json::to_value(item)?.get("stamp").is_none());
+    assert_eq!(serde_json::to_value(item)?["version"], item.version());
+    assert_eq!(
+        item.version(),
+        fx.from.entry(&fx.from.path.join(&item.name))?.version()
+    );
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_names_and_modes_round_trip_and_unsupported_rows_stay_visible() -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let fx = Fixture::new()?;
+    let name = r"test\script";
+    let source = fx.from.path.join(name);
+    fs::write(&source, "echo ok")?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+    let file = fs::OpenOptions::new().write(true).open(&source)?;
+    file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+    let listed = fx.from.listing()?;
+    let script = &listed.entries[0];
+    assert_eq!(script.name, name);
+    assert_eq!(script.modified, Some(0));
+    fx.transfer(name, Collision::Fail, false)?;
+    let copied = fx.to.path.join(name);
+    assert_eq!(fs::read(&copied)?, b"echo ok");
+    assert_eq!(fs::metadata(&copied)?.permissions().mode() & 0o777, 0o755);
+    // Not all filesystems support creating non-UTF8 names (including APFS).
+    let bytes = b"bad-\xff";
+    let raw = fx.from.path.join(std::ffi::OsStr::from_bytes(bytes));
+    let invalid = Entry::undecodable(bytes, false)?;
+    assert!(invalid.unavailable.is_some());
+    assert!(safe_name(&invalid.name).is_err());
+    assert!(Entry::undecodable(bytes, true).is_err());
+    if fs::write(raw, "keep").is_ok() {
+        assert!(fx.from.listing()?.entries.contains(&invalid));
+        assert!(fx.from.contents(&fx.from.path, true).is_err());
+    }
+    fx.assert_clean()
+}
+
+#[test]
+fn reviewed_items_cannot_be_replaced_while_waiting_in_the_queue() -> Result<()> {
+    for replace_source in [false, true] {
+        let fx = Fixture::new()?;
+        let src = fx.from.path.join("item");
+        let dst = fx.to.path.join("item");
+        fs::write(&src, "incoming")?;
+        fs::write(&dst, "existing")?;
+        let confirmation: Confirmation = serde_json::from_value(serde_json::json!({
+            "source": serde_json::to_value(fx.from.listing()?)?["entries"][0]["version"],
+            "target": serde_json::to_value(fx.to.listing()?)?["entries"][0]["version"]
+        }))?;
+        if replace_source {
+            let modified = src.metadata()?.modified()?;
+            fs::rename(&src, fx.from.path.join("previous"))?;
+            fs::write(&src, "replaced")?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)?
+                .set_times(fs::FileTimes::new().set_modified(modified))?;
+        } else {
+            fs::remove_file(&dst)?;
+            fs::create_dir(&dst)?;
+            fs::write(dst.join("keep"), "existing")?;
+        }
+        let result = transfer::run_checked(
+            &fx.from,
+            &fx.to,
+            "item",
+            Collision::Replace,
+            false,
+            false,
+            &confirmation,
+            &|_| panic!("unexpected trash"),
+            &mut |_| Ok(()),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            if replace_source {
+                "Source changed, refresh and try again"
+            } else {
+                "Destination changed, refresh and try again"
+            }
+        );
+        assert_eq!(
+            fs::read(if replace_source {
+                dst
+            } else {
+                dst.join("keep")
+            })?,
+            b"existing"
+        );
+        fx.assert_clean()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn overwrite_needs_a_reviewed_existing_target() -> Result<()> {
+    let fx = Fixture::new()?;
+    let name = "document";
+    fs::write(fx.from.path.join(name), "new")?;
+    let source = fx.from.listing()?.entries[0].version();
+    let replace = |target| {
+        transfer::run_checked(
+            &fx.from,
+            &fx.to,
+            name,
+            Collision::Replace,
+            false,
+            false,
+            &Confirmation {
+                source: source.clone(),
+                target,
+            },
+            &|paths| fx.trash(paths),
+            &mut |_| Ok(()),
+        )
+    };
+    assert!(replace(None).is_err());
+    fs::write(fx.to.path.join(name), "old")?;
+    assert!(replace(None).is_err());
+    assert_eq!(
+        replace(Some(fx.to.listing()?.entries[0].version()))?,
+        Some(name.into())
+    );
+    assert_eq!(fs::read(fx.to.path.join(name))?, b"new");
+    assert_eq!(fs::read(fx.bin.join(name))?, b"old");
+    fx.assert_clean()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn volume_case_sensitivity_matches_real_lookups() -> Result<()> {
+    let fx = Fixture::new()?;
+    let target = fx.to.path.join("HELLO.txt");
+    let alternate = fx.to.path.join("hello.txt");
+    fs::write(&target, "keep")?;
+    fs::write(fx.from.path.join("hello.txt"), "second")?;
+    let sensitive = !alternate.exists();
+    let listing = fx.to.listing()?;
+    assert_eq!(listing.case_sensitive, Some(sensitive));
+    assert_eq!(serde_json::to_value(&listing)?["caseSensitive"], sensitive);
+    if !sensitive {
+        assert_eq!(
+            listing.entries[0].version(),
+            fx.to.entry(&alternate)?.version()
+        );
+        assert!(fx.transfer("hello.txt", Collision::Fail, false).is_err());
+    }
+    let placed = fx
+        .transfer("hello.txt", Collision::KeepBoth, false)?
+        .unwrap();
+    assert_eq!(
+        placed,
+        if sensitive {
+            "hello.txt"
+        } else {
+            "hello 2.txt"
+        }
+    );
+    assert_eq!(fs::read(target)?, b"keep");
+    assert_eq!(fs::read(fx.to.path.join(placed))?, b"second");
+    fx.assert_clean()
 }
 
 #[test]
@@ -201,6 +375,119 @@ fn recursive_merge_counts_bytes_and_preserves_unrelated_files() -> Result<()> {
     assert_eq!(fs::read(dst.join("src/main.rs"))?, b"new");
     assert_eq!(fs::read(dst.join("src/extra"))?, b"extra");
     assert_eq!(fs::read(fx.bin.join("main.rs"))?, b"old");
+    fx.assert_clean()
+}
+
+#[test]
+fn swapped_merge_root_never_receives_staged_files() -> Result<()> {
+    let fx = Fixture::new()?;
+    let src = fx.from.path.join("project");
+    let dst = fx.to.path.join("project");
+    fs::create_dir(&src)?;
+    fs::create_dir(&dst)?;
+    fs::write(src.join("incoming"), "new")?;
+    let result = transfer::run(
+        &fx.from,
+        &fx.to,
+        "project",
+        Collision::Merge,
+        false,
+        &|_| panic!("unexpected trash"),
+        &mut |event| {
+            if matches!(event, Pulse::Bytes(_)) {
+                fs::rename(&dst, fx.to.path.join("old"))?;
+                fs::create_dir(&dst)?;
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Destination changed, refresh and try again"
+    );
+    assert_eq!(fs::read_dir(dst)?.count(), 0);
+    fx.assert_clean()
+}
+
+#[test]
+fn nested_merge_conflicts_fail_before_any_destination_change() -> Result<()> {
+    for incoming_dir in [false, true] {
+        let fx = Fixture::new()?;
+        let src = fx.from.path.join("project");
+        let dst = fx.to.path.join("project");
+        fs::create_dir_all(src.join("lib"))?;
+        fs::create_dir_all(dst.join("lib"))?;
+        fs::write(src.join("shared"), "new")?;
+        fs::write(dst.join("shared"), "old")?;
+        let (folder, file) = if incoming_dir {
+            (&src, &dst)
+        } else {
+            (&dst, &src)
+        };
+        fs::create_dir(folder.join("lib/assets"))?;
+        fs::write(folder.join("lib/assets/unique"), "preserve")?;
+        fs::write(file.join("lib/assets"), "text")?;
+        let error = fx.transfer("project", Collision::Merge, false).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Cannot merge a file and a folder"));
+        assert_eq!(fs::read(dst.join("shared"))?, b"old");
+        assert_eq!(fs::read(folder.join("lib/assets/unique"))?, b"preserve");
+        assert_eq!(fs::read(file.join("lib/assets"))?, b"text");
+        assert_eq!(fs::read_dir(&fx.bin)?.count(), 0);
+        fx.assert_clean()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn skipped_links_never_follow_targets_or_remove_an_existing_item() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new()?;
+    let src = fx.from.path.join("folder");
+    let dst = fx.to.path.join("folder");
+    fs::create_dir(&src)?;
+    fs::create_dir(&dst)?;
+    fs::write(src.join("script"), "test")?;
+    fs::write(dst.join("link"), "keep")?;
+    symlink(&fx.bin, src.join("link"))?;
+    let dropped = sources(vec![
+        fx.from.display(&src.join("script")),
+        fx.from.display(&src.join("link")),
+    ])?;
+    assert_eq!(dropped.len(), 2);
+    assert!(dropped[1].entry.link);
+    let mut warnings = Vec::new();
+    let confirmation = Confirmation {
+        source: fx.from.entry(&src)?.version(),
+        target: Some(fx.to.entry(&dst)?.version()),
+    };
+    let mut run = |mode| {
+        transfer::run_checked(
+            &fx.from,
+            &fx.to,
+            "folder",
+            mode,
+            false,
+            true,
+            &confirmation,
+            &|_| panic!("unexpected trash"),
+            &mut |pulse| {
+                if let Pulse::Warning(message) = pulse {
+                    warnings.push(message.to_owned());
+                }
+                Ok(())
+            },
+        )
+    };
+    assert!(run(Collision::Replace).is_err());
+    assert_eq!(run(Collision::Merge)?, Some("folder".into()));
+    assert_eq!(fs::read(dst.join("link"))?, b"keep");
+    assert_eq!(fs::read(dst.join("script"))?, b"test");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].starts_with("Skipped symbolic links\n1\n"));
+    assert!(warnings[0].ends_with("/folder/link"));
     fx.assert_clean()
 }
 
@@ -400,6 +687,7 @@ fn failed_trash_operation_preserves_the_backup() -> Result<()> {
     let fx = Fixture::new()?;
     fs::write(fx.from.path.join("item"), "incoming")?;
     fs::write(fx.to.path.join("item"), "old")?;
+    let mut warnings = Vec::new();
     let result = transfer::run(
         &fx.from,
         &fx.to,
@@ -407,7 +695,13 @@ fn failed_trash_operation_preserves_the_backup() -> Result<()> {
         Collision::Replace,
         false,
         &|_| bail!("Trash unavailable"),
-        &mut |_| Ok(()),
+        &mut |pulse| {
+            if let Pulse::Warning(message) = pulse {
+                warnings.push(message.to_owned());
+                bail!("Renderer closed");
+            }
+            Ok(())
+        },
     );
     let stage = fs::read_dir(&fx.to.path)?
         .filter_map(Result::ok)
@@ -419,10 +713,9 @@ fn failed_trash_operation_preserves_the_backup() -> Result<()> {
         })
         .context("Missing recovery folder")?
         .path();
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains(&fx.to.display(&stage)));
+    assert_eq!(result?, Some("item".into()));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains(&fx.to.display(&stage)));
     assert_eq!(fs::read(stage.join("old-0/item"))?, b"old");
     assert_eq!(fs::read(fx.to.path.join("item"))?, b"incoming");
     Ok(())
@@ -634,6 +927,24 @@ fn sftp_fixture() -> Result<()> {
     assert!(reject(untrusted).is_err());
     browsers.disconnect(Some("unrelated"));
     assert_eq!(browsers.0.lock().unwrap().idle.len(), 1);
+    let batch = uuid::Uuid::new_v4().to_string();
+    let mut reusable = Vec::new();
+    let authorize =
+        || -> Result<Remote> { Ok(browsers.authorize(Some(&vault), &location, false)?.unwrap()) };
+    let open = |reusable: &mut Vec<_>| {
+        browsers.transfer_connection(authorize()?, path, Some(&batch), reusable, &|| {
+            browsers.check(&location)
+        })
+    };
+    let first = open(&mut reusable)?.remote.unwrap();
+    assert!(!Arc::ptr_eq(&connection, &first));
+    for (generation, item) in reusable.drain(..) {
+        browsers.put(generation, item);
+    }
+    assert!(browsers.take(&authorize()?, Some("other"))?.1.is_none());
+    let second = open(&mut reusable)?.remote.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    drop(reusable);
     browsers.disconnect(Some(&host.id));
     assert!(browsers.0.lock().unwrap().idle.is_empty());
     let reconnect = browsers.authorize(Some(&vault), &location, false)?.unwrap();
@@ -652,6 +963,109 @@ fn sftp_fixture() -> Result<()> {
 
     let fx = Fixture::new()?;
     let remote = Pane::remote(connection.clone(), path, "")?;
+    {
+        let first = remote.path.join("first");
+        let folder = remote.path.join("unsupported");
+        fs::write(&first, "keep")?;
+        fs::create_dir(&folder)?;
+        let fifo = folder.join("fifo");
+        // A FIFO in the last folder must abort the whole preflight.
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        // SAFETY: mkfifo reads this NUL-terminated path only during the call.
+        ensure!(
+            unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0,
+            "Could not create test FIFO"
+        );
+        let result = remote.delete(
+            &["first".into(), "unsupported".into()],
+            &|_| panic!("unexpected trash"),
+            &|| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&first)?, b"keep");
+        assert!(fifo.exists());
+        fs::remove_file(first)?;
+        fs::remove_file(fifo)?;
+        fs::remove_dir(folder)?;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src = fx.from.path.join("merge-only");
+        let dst = remote.path.join("merge-only");
+        fs::create_dir_all(src.join("lib"))?;
+        fs::write(src.join("lib/assets"), "new text")?;
+        fs::write(src.join("script.sh"), "echo ok")?;
+        fs::set_permissions(src.join("script.sh"), fs::Permissions::from_mode(0o755))?;
+        fs::create_dir_all(dst.join("lib/assets"))?;
+        fs::write(dst.join("lib/assets/only-in-remote"), "keep")?;
+        fs::write(dst.join("lib/unrelated"), "keep")?;
+        let upload = |collision| {
+            transfer::run(
+                &fx.from,
+                &remote,
+                "merge-only",
+                collision,
+                false,
+                &|_| panic!("unexpected trash"),
+                &mut |_| Ok(()),
+            )
+        };
+        for mode in [Collision::Merge, Collision::Replace] {
+            assert!(upload(mode)
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot merge a file and a folder"));
+            assert_eq!(fs::read(dst.join("lib/assets/only-in-remote"))?, b"keep");
+            assert_eq!(fs::read(dst.join("lib/unrelated"))?, b"keep");
+            assert!(!dst.join("script.sh").exists());
+        }
+        fs::rename(src.join("lib/assets"), src.join("lib/new"))?;
+        upload(Collision::Replace)?;
+        assert_eq!(fs::read(dst.join("lib/new"))?, b"new text");
+        assert_eq!(fs::read(dst.join("lib/assets/only-in-remote"))?, b"keep");
+        assert_eq!(fs::read(dst.join("lib/unrelated"))?, b"keep");
+        assert_eq!(
+            fs::metadata(dst.join("script.sh"))?.permissions().mode() & 0o777,
+            0o755
+        );
+        fs::write(dst.join("visible.txt"), "a")?;
+        fs::write(dst.join(r"hidden\item"), "b")?;
+        let pane = Pane::remote(connection.clone(), dst.to_str().unwrap(), "")?;
+        let list = pane.listing()?;
+        for name in ["visible.txt", r"hidden\item", "script.sh"] {
+            let entry = list
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .context("Missing item")?;
+            assert!(entry.unavailable.is_none());
+            assert_eq!(entry.version(), pane.entry(&dst.join(name))?.version());
+            transfer::run_checked(
+                &pane,
+                &fx.to,
+                name,
+                Collision::Fail,
+                false,
+                false,
+                &Confirmation {
+                    source: entry.version(),
+                    target: None,
+                },
+                &|_| panic!("unexpected trash"),
+                &mut |_| Ok(()),
+            )?;
+        }
+        assert_eq!(fs::read(fx.to.path.join(r"hidden\item"))?, b"b");
+        assert_eq!(
+            fs::metadata(fx.to.path.join("script.sh"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(src)?;
+        fs::remove_dir_all(dst)?;
+    }
     let protected = remote.path.join("protected");
     fs::write(&protected, "keep")?;
     assert!(remote

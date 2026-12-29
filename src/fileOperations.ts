@@ -156,14 +156,22 @@ export function listedFolder(location: FileLocation, listing: Listing): FileLoca
 
 export type FileEntry = {
   name: string
+  version: string
   dir: boolean
   link: boolean
   size: number
-  modified: number
+  modified: number | null
+  unavailable?: string
   hidden: boolean
   permissions: string
 }
-export type Listing = { path: string; parent: string | null; entries: FileEntry[]; binding?: Binding }
+export type Listing = {
+  path: string
+  parent: string | null
+  entries: FileEntry[]
+  binding?: Binding
+  caseSensitive?: boolean
+}
 export type FileSource = { from: FileLocation; entry: FileEntry }
 export type SortKey = "name" | "modified" | "size" | "kind"
 export type History = { paths: string[]; index: number }
@@ -224,7 +232,7 @@ export function fileKind(item: FileEntry) {
   return ext || "File"
 }
 
-const compare = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare
+const compare = new Intl.Collator(undefined, { numeric: true }).compare
 
 export function visibleEntries(
   entries: FileEntry[],
@@ -242,8 +250,15 @@ export function visibleEntries(
     )
     .sort((a, b) => {
       if (a.dir !== b.dir) return a.dir ? -1 : 1
-      const order = key === "kind" ? compare(fileKind(a), fileKind(b)) : key === "name" ? 0 : a[key] - b[key]
-      return (ascending ? 1 : -1) * (order || compare(a.name, b.name))
+      const order =
+        key === "kind"
+          ? compare(fileKind(a), fileKind(b))
+          : key === "modified"
+            ? (a.modified ?? -Infinity) - (b.modified ?? -Infinity)
+            : key === "size" && !a.dir
+              ? a.size - b.size
+              : 0
+      return (ascending ? 1 : -1) * (key === "name" ? compare(a.name, b.name) : order)
     })
 }
 
@@ -256,11 +271,13 @@ export function selectRows(
   range: boolean,
 ) {
   const index = items.findIndex((e) => e.name === name)
-  if (index < 0) return previous
+  if (index < 0 || items[index].unavailable) return previous
   const next = toggle ? new Set(previous) : new Set<string>()
   const start = range && anchor ? items.findIndex((e) => e.name === anchor) : -1
   if (start >= 0) {
-    for (let i = Math.min(start, index); i <= Math.max(start, index); i++) next.add(items[i].name)
+    for (let i = Math.min(start, index); i <= Math.max(start, index); i++) {
+      if (!items[i].unavailable) next.add(items[i].name)
+    }
   } else if (next.has(name)) next.delete(name)
   else next.add(name)
   return next
@@ -280,6 +297,9 @@ export type TransferRequest = FileSource & {
   to: FileLocation
   moveItem: boolean
   collision: Collision
+  confirmation: { source: string; target: string | null }
+  reservation: string
+  skipLinks: boolean
   exported?: boolean
 }
 
@@ -297,10 +317,15 @@ export function planTransfers(
   entries: FileEntry[],
   active: TransferRequest[],
   moveItem: boolean,
+  caseSensitive?: boolean,
 ) {
-  const key = (name: string) => (windowsPath(target) ? name.toLowerCase() : name)
+  const fold =
+    target.host === null && (caseSensitive === false || (caseSensitive === undefined && windowsPath(target)))
+  const key = (name: string) => (fold ? name.normalize().toLowerCase() : name)
+  const destination = (folder: FileLocation) =>
+    sameFolder(folder, target) || (fold && folder.host === null && key(folder.path) === key(target.path))
   const existing = new Map(entries.map((e) => [key(e.name), e]))
-  const reserved = new Set(active.filter((e) => sameFolder(e.to, target)).map((e) => key(e.entry.name)))
+  const reserved = new Set(active.filter((e) => destination(e.to)).map((e) => key(e.entry.name)))
   const plan = sources.map((source) => {
     const { entry, from } = source
     const name = key(entry.name)
@@ -308,10 +333,19 @@ export function planTransfers(
     const pending = reserved.has(name)
     reserved.add(name)
     const conflict = !!taken || pending
-    const same = sameFolder(from, target)
-    const replaceable = !!taken && !pending && !same && !taken.link
+    const same = destination(from)
+    const reservation = JSON.stringify([target.host, key(target.path), name])
+    const remote = target.host !== null || from.host !== null
+    const replaceable =
+      !!taken &&
+      !pending &&
+      !same &&
+      !taken.link &&
+      !taken.unavailable &&
+      (!remote || !taken.dir || (entry.dir && !moveItem))
     const mergeable = replaceable && !moveItem && entry.dir && taken.dir
-    return { source, conflict, replaceable, mergeable }
+    const replaceTree = replaceable && !remote && taken.dir
+    return { source, conflict, replaceable, mergeable, replaceTree, taken, reservation }
   })
   const conflicts = plan.filter((row) => row.conflict)
   return {
@@ -329,8 +363,11 @@ export function transferRequests(
   moveItem: boolean,
   choices: Collision | Collision[],
   exported = false,
+  skipLinks = false,
 ): TransferRequest[] {
-  return plan.map(({ source, conflict, replaceable, mergeable }, index) => {
+  return plan.map(({ source, conflict, replaceable, mergeable, replaceTree, taken, reservation }, index) => {
+    if (source.entry.unavailable) throw source.entry.unavailable
+    if (source.entry.link) throw "Symbolic links cannot be transferred"
     const choice = Array.isArray(choices) ? choices[index] : choices
     let collision: Collision = "fail"
     // Never authorize replacing an item which wasn't in the confirmation.
@@ -340,6 +377,19 @@ export function transferRequests(
       (choice === "skip" || (choice === "replace" && replaceable) || (choice === "merge" && mergeable))
     )
       collision = choice
-    return { from: source.from, entry: source.entry, to: target, owner, moveItem, collision, exported }
+    // A skipped symlink must not cause a target-only file to be deleted.
+    if (collision === "replace" && replaceTree && skipLinks) collision = "fail"
+    return {
+      from: source.from,
+      entry: source.entry,
+      to: target,
+      owner,
+      moveItem,
+      collision,
+      reservation,
+      exported,
+      confirmation: { source: source.entry.version, target: taken?.version ?? null },
+      skipLinks: skipLinks && source.entry.dir && !moveItem,
+    }
   })
 }

@@ -1,6 +1,15 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { groupActivity, mcpConfig, visible } from "../src/agentModel.ts"
+import {
+  activityPreview,
+  completedQuery,
+  groupActivity,
+  mcpConfig,
+  relativeActivityTime,
+  taskId,
+  taskTime,
+  visible,
+} from "../src/agentModel.ts"
 
 test("MCP setup quotes shell paths while stdio receives the executable without shell escaping", () => {
   const exe = "/Applications/Dev's $Lab/TamioX.app/Contents/MacOS/tamiox"
@@ -69,24 +78,94 @@ test("a task continues only for the same device and client within a three-hour g
   assert.deepEqual(ids(steps), [
     ["two"],
     ["one"],
-    ["last", "next", "restart"],
     ["other-client"],
     ["other-device"],
+    ["restart", "next", "last"],
     ["first"],
   ])
   assert.equal(steps[0].id, "first")
 })
 
-test("server filtering limits the steps before searching tasks, commands and devices", () => {
+test("server filtering and search keep the entire task across servers", () => {
   const steps = [
     step("web", 1, { detail: "uptime" }),
     step("db", 2, { hosts: ["db"] }),
     step("both", 3, { hosts: ["web", "db"], task: "Health", device: "desktop" }),
   ]
-  assert.deepEqual(ids(steps, "db"), [["both"], ["db"]])
-  assert.deepEqual(ids(steps, "db", "uptime"), [])
-  assert.deepEqual(ids(steps, "", "UPTIME"), [["db", "web"]])
+  assert.deepEqual(ids(steps, "db"), [["both"], ["web", "db"]])
+  assert.deepEqual(ids(steps, "db", "uptime"), [["web", "db"]])
+  assert.deepEqual(ids(steps, "", "UPTIME"), [["web", "db"]])
   assert.deepEqual(ids(steps, "web", "Desktop"), [["both"]])
-  assert.deepEqual(ids(steps, "", "test database"), [["both"], ["db", "web"]])
-  assert.deepEqual(ids(steps, "web", "review"), [["web"]])
+  assert.deepEqual(ids(steps, "", "test database"), [["both"], ["web", "db"]])
+  assert.deepEqual(ids(steps, "web", "review"), [["web", "db"]])
+  assert.deepEqual(ids(steps, "other"), [])
+})
+
+test("the first step anchors the expansion key and task order as new steps arrive", () => {
+  const a = step("start", 1)
+  const b = step("other", 2, { task: "Another task" })
+  const c = step("next", 3, { hosts: ["db"] })
+  const keys = (steps) => groupActivity(steps, "", "", names).map(taskId)
+  assert.deepEqual(keys([a, b]), ["other", "start"])
+  assert.deepEqual(keys([c, b, a]), ["other", "start"])
+  const rolled = step("new", 100, { taskId: a.id, taskTime: 1, hosts: ["db"], priorHosts: [["web", "Web"]] })
+  assert.deepEqual(keys([b, rolled]), ["other", "start"])
+  assert.deepEqual(ids([rolled], "web", "Web server"), [["new"]])
+  assert.equal(taskTime([rolled]), 1)
+  assert.equal(taskTime([a]), 1)
+})
+
+test("intervening steps on other servers bridge the task gap without merging redacted labels", () => {
+  const hour = 3600_000
+  const steps = [
+    step("web", 10),
+    step("db", 2 * hour, { hosts: ["db"] }),
+    step("web2", 4 * hour),
+    step("hidden", 5 * hour, { task: "[redacted]" }),
+    step("hidden2", 5 * hour, { task: "[redacted]" }),
+  ]
+  assert.deepEqual(ids(steps, "web"), [["hidden2"], ["hidden"], ["web", "db", "web2"]])
+})
+
+test("only entirely successful read-only tasks are hidden by the history filter", () => {
+  const first = step("one", 1, { tool: "list_hosts" })
+  const second = step("two", 2, { tool: "get_activity", outcome: "ok" })
+  assert.equal(completedQuery([first, second]), true)
+  for (const outcome of ["Pending", "Declined", "Timed out", "Cancelled", "Authorization revoked"]) {
+    assert.equal(completedQuery([first, { ...second, outcome }]), false)
+  }
+  assert.equal(completedQuery([first, step("run", 3)]), false)
+  assert.equal(completedQuery([first, { ...second, tool: "report" }]), false)
+})
+
+test("imported task identifiers keep overlapping activity entries separate", () => {
+  const steps = [
+    step("a1", 1, { taskId: "a", taskTime: 1 }),
+    step("b1", 2, { taskId: "b", taskTime: 2 }),
+    step("a2", 3, { taskId: "a", taskTime: 1 }),
+  ]
+  assert.deepEqual(ids(steps), [["b1"], ["a1", "a2"]])
+})
+
+test("the collapsed preview includes multiline commands and the end of a long external report", () => {
+  const steps = [
+    step("a", 0, { detail: "echo one\necho two" }),
+    step("b", 1, { tool: "report", summary: "Done", detail: "界".repeat(17_000) + "\n$ echo last" }),
+  ]
+  const preview = activityPreview(steps, (s) => s)
+  assert.equal(preview, "$ echo one\n$ echo two\nDone\n" + steps[1].detail)
+  assert.equal(
+    activityPreview([step("c", 0, { task: "" })], (s) => s),
+    "df -h /",
+  )
+})
+
+test("activity dates stay relative beyond the first day in English and Chinese", () => {
+  for (const locale of ["en", "zh"]) {
+    const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" })
+    assert.equal(relativeActivityTime(-86400, relative), relative.format(-1, "day"))
+    assert.equal(relativeActivityTime(-3 * 86400, relative), relative.format(-3, "day"))
+    assert.equal(relativeActivityTime(-14 * 86400, relative), relative.format(-2, "week"))
+    assert.equal(relativeActivityTime(-366 * 86400, relative), relative.format(-1, "year"))
+  }
 })

@@ -11,7 +11,14 @@ use tauri::{
 };
 
 extern "C" {
+    fn tx_sidebar_update(
+        window: *mut c_void,
+        label: *const c_char,
+        blocked: bool,
+        action: extern "C" fn(*const c_char),
+    ) -> u8;
     fn tx_tray_main(item: *const c_void);
+    fn tx_tray_terminal_icon(data: *mut u8, size: usize) -> bool;
     fn tx_tray_frame(index: usize, data: *const u8, size: usize);
     fn tx_tray_update(
         item: *const c_void,
@@ -22,9 +29,27 @@ extern "C" {
     fn tx_tray_popover(item: *const c_void, toggle: bool);
 }
 
+pub fn terminal_icon() -> Option<tauri::image::Image<'static>> {
+    let mut rgba = vec![0; 32 * 32 * 4];
+    // The bridge writes a single template glyph into this bounded RGBA buffer.
+    unsafe { tx_tray_terminal_icon(rgba.as_mut_ptr(), rgba.len()) }
+        .then(|| tauri::image::Image::new_owned(rgba, 32, 32))
+}
+
 // AppKit button actions run on the main thread, where the application is set up.
 thread_local! {
     static APPLICATION: OnceCell<AppHandle> = const { OnceCell::new() };
+}
+
+pub fn sidebar(window: &tauri::WebviewWindow, label: &str, blocked: bool) -> Result<u8, String> {
+    use tauri::Manager;
+    let label = std::ffi::CString::new(label).map_err(|e| e.to_string())?;
+    let native = window.ns_window().map_err(|e| e.to_string())?;
+    // This control must also work on a Mac without a status item.
+    APPLICATION.with(|slot| {
+        slot.get_or_init(|| window.app_handle().clone());
+    });
+    Ok(unsafe { tx_sidebar_update(native, label.as_ptr(), blocked, navigate) })
 }
 
 extern "C" fn navigate(action: *const c_char) {
@@ -76,7 +101,9 @@ pub fn setup(tray: &TrayIcon) -> tauri::Result<()> {
     })
 }
 
-pub struct Presentation;
+pub struct Presentation {
+    history: super::TrafficHistory,
+}
 impl Presentation {
     pub fn new(tray: &TrayIcon) -> tauri::Result<Self> {
         tray.on_tray_icon_event(|tray, event| {
@@ -93,7 +120,9 @@ impl Presentation {
                 }
             }
         });
-        Ok(Self)
+        Ok(Self {
+            history: super::TrafficHistory::default(),
+        })
     }
 
     pub fn refresh(
@@ -104,10 +133,13 @@ impl Presentation {
         theme: &str,
         reading: &Reading,
     ) -> tauri::Result<()> {
+        self.history
+            .update(reading.retain_history, reading.time, reading.traffic);
         let state = serde_json::to_vec(&serde_json::json!({
             "server": server,
             "labels": labels,
             "reading": reading,
+            "curves": self.history.curves(),
             "theme": theme,
             "interval": frame_interval(reading.gauges[0]),
         }))?;

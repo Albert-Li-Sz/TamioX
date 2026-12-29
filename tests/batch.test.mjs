@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { BatchOutput, loginNames, reviewBatch, runBatch } from "../src/batch.ts"
+import { BatchOutput, loginNames, reviewBatch, runBatch, watchBatchOutput } from "../src/batch.ts"
 import { newHost } from "../src/model.ts"
 
 const snippet = { id: "s", name: "Check", code: "printf ok\n", group: "" }
@@ -145,6 +145,36 @@ test("Stop reaches each active server once, skips queued jobs and blocks late re
   assert.ok(rows.slice(1).every((row) => row.state === "Cancelled" && row.ended !== undefined))
 })
 
+test("stopping a slow server frees its slot and preserves the remaining queue", async () => {
+  const plan = await reviewBatch(snippet, hosts(3), [], 1, pin)
+  let rows
+  const events = []
+  const aborted = []
+  const stop = runBatch(
+    plan,
+    ({ host }, receive) => {
+      events.push(receive)
+      return () => aborted.push(host.id)
+    },
+    (next) => (rows = next),
+  )
+  stop("0")
+  stop("0")
+  events[0]({ type: "ready" })
+  assert.equal(rows[0].state, "Stopping…")
+  assert.equal(rows[0].executed, true)
+  events[0]({ type: "end", value: "" })
+  await Promise.resolve()
+  assert.deepEqual(rows.map((r) => r.state), ["Cancelled", "Connecting…", "Queued"])
+  stop("1")
+  stop()
+  events[1]({ type: "end", value: "connection failed" })
+  assert.deepEqual(aborted, ["0", "1"])
+  assert.equal(rows[1].state, "Failed")
+  assert.equal(rows[1].error, "connection failed")
+  assert.equal(rows[2].state, "Cancelled")
+})
+
 test("a failed IPC start frees the worker and does not retry or skip the next server", async () => {
   let rows,
     started = 0
@@ -188,4 +218,84 @@ test("bounded server buffers preserve split UTF-8 and never replay evicted outpu
   oversized.set([7, 8, 9], limit + 501)
   output.append(oversized)
   assert.deepEqual(output.read(), oversized.slice(-limit))
+})
+
+test("batch retention counts whole Unicode characters across packets and wrapped buffers", () => {
+  const output = new BatchOutput()
+  const encode = (s) => new TextEncoder().encode(s)
+  const limit = 1024 * 1024
+  const full = "中".repeat(limit)
+  output.append(encode(full))
+  assert.equal(output.truncated, false)
+  assert.equal(output.text(), full)
+  const cursor = output.length
+  const next = "🙂e\u0301👩‍💻\r\n"
+  for (const byte of encode(next)) output.append(Uint8Array.of(byte))
+  assert.equal(output.truncated, true)
+  assert.equal(output.text(), full.slice(4) + next)
+  assert.deepEqual(output.read(cursor), encode(next))
+  output.append(encode(full + "好"))
+  assert.equal(output.text(), full.slice(1) + "好")
+  assert.deepEqual(output.read(cursor), output.read())
+})
+
+test("short packets do not drop complete UTF-8 when the character limit is reached", () => {
+  const output = new BatchOutput()
+  const complete = "a".repeat(1024 * 1024)
+  output.append(new TextEncoder().encode(complete))
+  output.append(Uint8Array.of(0xe4, 0xb8))
+  assert.equal(output.truncated, false)
+  assert.equal(output.text(), complete)
+  output.append(Uint8Array.of(0xad))
+  assert.equal(output.truncated, true)
+  assert.equal(output.text(), complete.slice(1) + "中")
+})
+
+test("visited batch terminals keep independent live cursors, status lines and raw copy buffers", () => {
+  function pane() {
+    const output = new BatchOutput()
+    const writes = []
+    const queue = []
+    const watcher = watchBatchOutput(output, (chunk, done) => {
+      writes.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+      queue.push(done)
+    })
+    return {
+      output, writes, watcher,
+      flush: () => {
+        while (queue.length) queue.shift()()
+      },
+    }
+  }
+  const a = pane()
+  const b = pane()
+  const bytes = (s) => new TextEncoder().encode(s)
+  a.watcher.update("begin", "")
+  a.output.append(bytes("a"))
+  b.watcher.update("begin", "")
+  b.output.append(bytes("b"))
+  b.flush()
+  a.flush()
+  a.output.append(bytes("c"))
+  a.watcher.update("begin", "done")
+  a.watcher.update("begin", "done")
+  a.flush()
+  assert.deepEqual(a.writes, ["begin\r\n", "a", "c", "\r\ndone\r\n"])
+  assert.deepEqual(b.writes, ["begin\r\n", "b"])
+  assert.equal(a.output.text(), "ac")
+  b.watcher.dispose()
+  b.output.append(bytes("ignored after close"))
+  assert.equal(b.writes.length, 2)
+  a.watcher.dispose()
+})
+
+test("the secondary byte ceiling still evicts complete emoji clusters", () => {
+  const output = new BatchOutput()
+  const emoji = "👨‍👩‍👧‍👧"
+  const encoded = new TextEncoder().encode(emoji)
+  const count = Math.floor((8 * 1024 * 1024) / encoded.length)
+  output.append(new TextEncoder().encode(emoji.repeat(count + 50)))
+  assert.equal(output.truncated, true)
+  assert.equal(output.read().length, encoded.length * count)
+  assert.ok(output.text() === emoji.repeat(count))
 })

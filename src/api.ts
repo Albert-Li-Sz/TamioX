@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core"
 import { open, save } from "@tauri-apps/plugin-dialog"
 import { openUrl as launch } from "@tauri-apps/plugin-opener"
 import { empty, type Catalog } from "./model"
+import { translateSshDiagnostic } from "./sshDiagnostics"
 import zh from "./zh.json"
 export const desktop = isTauri()
 const dictionaries = import.meta.glob<Record<string, string>>("./i18n/*.json", {
@@ -19,9 +20,11 @@ export function applyLanguage(pref: string | null) {
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en"
 }
 applyLanguage(localStorage.getItem("language"))
-export const t = (s: string) => (language === "zh" ? (translations[s] ?? s) : s)
+export const t = (s: string) =>
+  language === "zh" ? (translations[s] ?? translateSshDiagnostic(s, translations)) : s
 export type JobEvent =
   | { type: "data" | "banner" | "account" | "status" | "end"; value: string }
+  | { type: "authentication"; value: { username: string; identity: string | null } }
   | { type: "ready" }
   | { type: "progress"; value: number }
 export function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -76,8 +79,12 @@ export async function openUrl(url: string) {
   if (desktop) return launch(dest.href)
   window.open(dest.href, "_blank", "noopener,noreferrer")
 }
-export function writeClipboard(text: string): Promise<void> {
-  return desktop ? call("clipboard_write", { text }) : navigator.clipboard.writeText(text)
+export function writeClipboard(text: string, html?: string): Promise<void> {
+  if (desktop) return call("clipboard_write", { text, html })
+  if (!html) return navigator.clipboard.writeText(text)
+  const content: Record<string, Blob> = { "text/html": new Blob([html], { type: "text/html" }) }
+  if (text) content["text/plain"] = new Blob([text], { type: "text/plain" })
+  return navigator.clipboard.write([new ClipboardItem(content)])
 }
 export function readClipboard(): Promise<string> {
   return desktop ? call("clipboard_read") : navigator.clipboard.readText()

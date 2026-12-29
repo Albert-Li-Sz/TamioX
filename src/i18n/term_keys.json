@@ -1,0 +1,11 @@
+{
+  "Use the pressed arrow key": "使用按下的方向键",
+  "Send text with escapes": "发送带转义符的文本",
+  "Backslash escapes such as \\x17 send control characters. A line break may run a command.": "可用 \\x17 等转义序列发送控制字符。换行可能执行命令。",
+  "Clear screen and scrollback": "清除屏幕和回滚记录",
+  "Plain text": "纯文本",
+  "Could not format the selection. Try copying plain text.": "无法保留选区格式，请尝试拷贝为纯文本。",
+  "VT sequences": "VT 转义序列",
+  "HTML": "HTML",
+  "Text and HTML": "纯文本和 HTML"
+}

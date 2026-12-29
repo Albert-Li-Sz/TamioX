@@ -9,14 +9,17 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use ssh2::{ErrorCode, ExtendedData, Session};
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
+
+const PER_HOST: usize = 1_000_000;
+const BATCH_LIMIT: usize = 32 * PER_HOST;
 
 pub(super) struct Command {
     pub(super) code: String,
@@ -27,22 +30,51 @@ pub(super) struct Command {
 
 impl Command {
     pub(super) fn new(args: &Value, snippet: Option<&str>) -> Result<Self> {
-        let code = snippet.unwrap_or_else(|| field(args, "command"));
+        let code = snippet
+            .unwrap_or_else(|| field(args, "command"))
+            .replace("\r\n", "\n");
         ensure!(
-            !code.trim().is_empty() && code.len() <= 65536 && crate::agent::readable(code),
+            code.len() <= super::schema::SCRIPT_LIMIT,
+            "Command exceeds 1 MiB"
+        );
+        ensure!(
+            !code.trim().is_empty() && crate::agent::readable(&code),
             "Invalid command"
         );
         Ok(Self {
-            code: code.into(),
+            code,
             sudo: args["sudo"] == true,
             timeout: args["timeout"].as_u64().unwrap_or(300),
             concurrency: args["concurrency"].as_u64().unwrap_or(8) as usize,
         })
     }
 
-    pub(super) fn detail(&self) -> String {
+    fn transport(&self) -> (String, &str) {
         let sudo = if self.sudo { "sudo -n " } else { "" };
-        format!("{sudo}sh -c '{}'", self.code.replace('\'', "'\\''"))
+        let command = format!("{sudo}sh -c '{}'", self.code.replace('\'', "'\\''"));
+        if command.len() <= 65536 {
+            return (command, "");
+        }
+        // Long arguments can exceed the remote kernel's exec limit. Buffer
+        // stdin in the shell and verify the complete byte count before running
+        // anything. The final dot preserves trailing newlines in substitution.
+        let wrapper = format!(
+            r#"{sudo}sh -c '_tamiox_body=$(cat && printf .) || exit 125
+[ "$(printf %s "$_tamiox_body" | wc -c)" -eq {} ] || exit 125
+eval "unset _tamiox_body
+${{_tamiox_body%.}}"'"#,
+            self.code.len() + 1
+        );
+        (wrapper, &self.code)
+    }
+
+    pub(super) fn detail(&self) -> String {
+        let (command, input) = self.transport();
+        if input.is_empty() {
+            command
+        } else {
+            format!("{command}\n\nstdin\n{input}")
+        }
     }
 }
 
@@ -86,6 +118,32 @@ pub(super) fn parallel<T: Sync>(
     Ok(values)
 }
 
+// Keep a guaranteed tail for every server, then share the remaining bytes.
+// A large fleet with only a few verbose servers still gets full output.
+struct OutputBudget {
+    guaranteed: usize,
+    available: Mutex<usize>,
+}
+
+impl OutputBudget {
+    fn new(hosts: usize) -> Self {
+        let guaranteed = (BATCH_LIMIT / 2 / hosts.max(1)).min(PER_HOST);
+        Self {
+            guaranteed,
+            available: Mutex::new(BATCH_LIMIT - guaranteed * hosts),
+        }
+    }
+
+    fn claim(&self, length: usize) -> usize {
+        let wanted = length.min(PER_HOST);
+        let mut available = self.available.lock().unwrap();
+        *available += self.guaranteed;
+        let length = (*available).min(wanted);
+        *available -= length;
+        length
+    }
+}
+
 struct Tail {
     bytes: Vec<u8>,
     limit: usize,
@@ -127,7 +185,10 @@ impl Tail {
         if self.sensitive {
             return ("[redacted]".into(), truncated);
         }
-        let clean = scrub(vault, String::from_utf8_lossy(&self.bytes).into_owned());
+        // Normalize after checking the original bytes so CRLF inside a saved
+        // credential cannot turn it into unrecognized sensitive output.
+        let raw = scrub(vault, String::from_utf8_lossy(&self.bytes).into_owned());
+        let clean = scrub(vault, raw.replace("\r\n", "\n"));
         let mut start = clean.len().saturating_sub(self.limit);
         while !clean.is_char_boundary(start) {
             start += 1;
@@ -147,6 +208,7 @@ fn remaining(session: &Session, deadline: Instant) -> Result<()> {
 fn execute(
     session: &Session,
     script: &str,
+    input: &str,
     deadline: Instant,
     tail: &mut Tail,
     active: &Active<'_>,
@@ -157,7 +219,13 @@ fn execute(
     remaining(session, deadline)?;
     ensure!(active(), "Cancelled");
     channel.exec(script)?;
+    for bytes in input.as_bytes().chunks(16384) {
+        remaining(session, deadline)?;
+        ensure!(active(), "Cancelled");
+        channel.write_all(bytes)?;
+    }
     remaining(session, deadline)?;
+    ensure!(active(), "Cancelled");
     channel.send_eof()?;
     // An I/O timeout alone would reset on each chunk. Poll against one
     // monotonic deadline so continuous output cannot defeat the timeout.
@@ -206,6 +274,22 @@ pub(super) struct Batch<'a> {
     pub(super) active: &'a Active<'a>,
 }
 
+fn run_result(
+    host: &Host,
+    status: Result<i32, String>,
+    output: &str,
+    truncated: bool,
+    seconds: f64,
+) -> Value {
+    let mut result = json!({"host":host.name,"hostID":host.id,"ok":status == Ok(0),
+        "output":output,"truncated":truncated,"seconds":seconds});
+    match status {
+        Ok(code) => result["exitCode"] = json!(code),
+        Err(message) => result["error"] = json!(message),
+    }
+    result
+}
+
 impl Batch<'_> {
     fn connect_command(&self, h: &Host, deadline: Instant) -> Result<Session> {
         ensure!((self.active)(), "Cancelled");
@@ -227,18 +311,17 @@ impl Batch<'_> {
 
     pub(super) fn run(&self, hosts: &[&Host], command: Command) -> Result<Value> {
         let vault = self.vault;
-        let script = command.detail();
-        let budget = (8_000_000 / hosts.len().max(1)).min(1_000_000);
+        let (script, input) = command.transport();
+        let budget = OutputBudget::new(hosts.len());
         let results = parallel(hosts, command.concurrency, |h| {
             let start = Instant::now();
             let deadline = start + Duration::from_secs(command.timeout);
-            let mut tail = Tail::new(budget);
-            let result = self
-                .connect_command(h, deadline)
-                .and_then(|session| execute(&session, &script, deadline, &mut tail, self.active));
+            let mut tail = Tail::new(PER_HOST);
+            let result = self.connect_command(h, deadline).and_then(|session| {
+                execute(&session, &script, input, deadline, &mut tail, self.active)
+            });
             let seconds = start.elapsed().as_secs_f64();
-            let exit = result.as_ref().ok().copied();
-            let error = result.err().map(|e| {
+            let status = result.map_err(|e| {
                 if Instant::now() >= deadline {
                     format!("Timed out after {} s.", command.timeout)
                 } else {
@@ -246,8 +329,11 @@ impl Batch<'_> {
                 }
             });
             let (output, truncated) = tail.finish(vault);
-            json!({"host":h.name,"hostID":h.id,"ok":exit == Some(0),"exitCode":exit,
-               "output":output,"truncated":truncated,"error":error,"seconds":seconds})
+            let mut start = output.len() - budget.claim(output.len());
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            run_result(h, status, &output[start..], truncated || start > 0, seconds)
         })?;
         Ok(Value::Array(results))
     }
@@ -258,7 +344,14 @@ pub(crate) fn check_loopback(login: &crate::ssh::Login) {
     let invoke = |script: &str, limit: Duration, active: &Active<'_>| {
         let session = login.connect().unwrap();
         let mut tail = Tail::new(256);
-        let code = execute(&session, script, Instant::now() + limit, &mut tail, active);
+        let code = execute(
+            &session,
+            script,
+            "",
+            Instant::now() + limit,
+            &mut tail,
+            active,
+        );
         (code, tail.finish(&Vault::default()).0)
     };
     let command = Command::new(
@@ -269,6 +362,23 @@ pub(crate) fn check_loopback(login: &crate::ssh::Login) {
     let (code, output) = invoke(&command.detail(), Duration::from_secs(5), &|| true);
     assert_eq!(code.unwrap(), 7);
     assert!(output.contains("stdout") && output.contains("stderr"));
+    let long = format!(
+        "# {}\r\nprintf 'done\\r\\n'; exit 9\r\n",
+        "中".repeat(50000)
+    );
+    let command = Command::new(&json!({}), Some(&long)).unwrap();
+    let (wrapper, input) = command.transport();
+    let mut tail = Tail::new(256);
+    let code = execute(
+        &login.connect().unwrap(),
+        &wrapper,
+        input,
+        Instant::now() + Duration::from_secs(10),
+        &mut tail,
+        &|| true,
+    );
+    assert_eq!(code.unwrap(), 9);
+    assert_eq!(tail.finish(&Vault::default()).0, "done\n");
     let (timeout, _) = invoke("sleep 2", Duration::from_millis(300), &|| true);
     assert!(timeout.is_err());
     let calls = AtomicUsize::new(0);
@@ -318,5 +428,87 @@ mod tests {
         tail.push(b"TE KEY-----");
         tail.push(&vec![0; 2 * 1024 * 1024]);
         assert_eq!(tail.finish(&v), ("[redacted]".into(), true));
+    }
+
+    #[test]
+    fn output_budget_shares_unused_capacity_and_preserves_each_tail() {
+        for n in [1, 16, 32] {
+            let budget = OutputBudget::new(n);
+            for _ in 0..n {
+                assert_eq!(budget.claim(PER_HOST + 1), PER_HOST);
+            }
+        }
+        let large = OutputBudget::new(128);
+        assert_eq!(large.claim(PER_HOST), PER_HOST);
+        for _ in 0..100 {
+            assert_eq!(large.claim(25), 25);
+        }
+        assert_eq!(large.claim(PER_HOST), PER_HOST);
+        let all = OutputBudget::new(128);
+        let claimed: Vec<_> = (0..128).map(|_| all.claim(PER_HOST)).collect();
+        assert_eq!(claimed.iter().sum::<usize>(), BATCH_LIMIT);
+        assert!(claimed.iter().all(|n| *n >= all.guaranteed));
+    }
+
+    #[test]
+    fn output_crlf_across_chunks_and_before_redaction() {
+        let mut vault = Vault::default();
+        let mut tail = Tail::new(128);
+        tail.push(b"hello\r");
+        tail.push(b"\nworld\r\n");
+        assert_eq!(tail.finish(&vault), ("hello\nworld\n".into(), false));
+        for value in ["first\r\nlast", "first\nlast"] {
+            vault.credentials.insert(
+                "saved".into(),
+                crate::store::Credential {
+                    value: value.into(),
+                    passphrase: String::new(),
+                },
+            );
+            let mut tail = Tail::new(128);
+            tail.push(b"first\r\nlast");
+            assert_eq!(tail.finish(&vault).0, "[redacted]");
+        }
+    }
+
+    #[test]
+    fn exit_codes_and_transport_errors_are_mutually_exclusive() {
+        let h = Host::default();
+        let exit = run_result(&h, Ok(7), "log", false, 0.5);
+        assert_eq!(exit["exitCode"], 7);
+        assert_eq!(exit["ok"], false);
+        assert!(exit.get("error").is_none());
+        let cancelled = run_result(&h, Err("Cancelled".into()), "", false, 0.5);
+        assert_eq!(cancelled["error"], "Cancelled");
+        assert!(cancelled.get("exitCode").is_none());
+        assert_eq!(run_result(&h, Ok(0), "", false, 0.5)["ok"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_script_waits_for_complete_input_before_execution() -> Result<()> {
+        use std::process::{Command as Process, Stdio};
+        let code = format!(
+            "printf 'ready\\n'\r\n# {}\r\nexit 7\r\n",
+            "界".repeat(50000)
+        );
+        let command = Command::new(&json!({}), Some(&code))?;
+        let (wrapper, input) = command.transport();
+        assert!(input.len() > 131072);
+        assert_eq!(input, code.replace("\r\n", "\n"));
+        for (body, expected, stdout) in [(input, 7, "ready\n"), ("printf 'ready\\n'\n", 125, "")] {
+            let mut process = Process::new("/bin/sh")
+                .args(["-c", &wrapper])
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            process.stdin.take().unwrap().write_all(body.as_bytes())?;
+            let output = process.wait_with_output()?;
+            assert_eq!(output.status.code(), Some(expected));
+            assert_eq!(output.stdout, stdout.as_bytes());
+        }
+        Ok(())
     }
 }

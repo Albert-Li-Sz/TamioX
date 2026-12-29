@@ -31,6 +31,7 @@ fn select(data: GitHubRelease, os: &str, arch: &str, appimage: bool) -> Result<U
         data,
         &Version::new(0, 9, 9),
         packages(os, arch, appimage),
+        None,
         |_| panic!("API digests must not require an extra request"),
     )?
     .ok_or_else(|| anyhow!("expected an update"))
@@ -51,6 +52,7 @@ fn picks_only_the_expected_package_and_architecture() {
         let update = select(latest(), os, arch, appimage).unwrap();
         assert_eq!(update.version, "0.10.0");
         assert_eq!(update.notes, "What changed");
+        assert!(!update.notes_truncated);
         assert_eq!(
             update
                 .packages
@@ -64,11 +66,20 @@ fn picks_only_the_expected_package_and_architecture() {
 }
 
 #[test]
+fn indicates_when_the_release_notes_preview_omits_text() {
+    let mut release = latest();
+    release.body = Some("测".repeat(32_769));
+    let update = select(release, "macos", "aarch64", false).unwrap();
+    assert!(update.notes_truncated);
+    assert_eq!(update.notes.chars().count(), 32_768);
+}
+
+#[test]
 fn requires_a_newer_stable_semantic_version() {
     for current in ["0.10.0", "1.0.0", "0.10.0+build"] {
         let current = Version::parse(current).unwrap();
         assert!(
-            select_release(latest(), &current, vec![], |_| unreachable!())
+            select_release(latest(), &current, vec![], None, |_| unreachable!())
                 .unwrap()
                 .is_none()
         );
@@ -154,6 +165,7 @@ fn fallback_checks_the_checksum_file_and_requires_one_exact_entry() {
         data,
         &Version::new(0, 9, 0),
         packages("linux", "x86_64", false),
+        None,
         |url| {
             calls += 1;
             assert_eq!(url, format!("{ASSETS}/v0.10.0/SHA256SUMS"));
@@ -182,9 +194,66 @@ fn fallback_checks_the_checksum_file_and_requires_one_exact_entry() {
         data,
         &Version::new(0, 9, 0),
         packages("linux", "x86_64", false),
+        None,
         |_| { Ok(damaged.as_bytes().to_owned()) }
     )
     .is_err());
+}
+
+#[test]
+fn verifies_ed25519_signature_and_rejects_changes_without_a_private_key() {
+    // RFC 8032 section 7.1, test 2. Only public test-vector data is needed.
+    let unhex = |text: &str| -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let key = STANDARD.encode(unhex(concat!(
+        "302a300506032b6570032100",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    )));
+    let signature = unhex(concat!(
+        "92a009a9f0d4cab8720e820b5f642540",
+        "a2b27b5416503f8fb3762223ebdb69da",
+        "085ac1e43e15996e458f3613d0f11d8c",
+        "387b2eaeb4302aeeb00d291612bb0c00"
+    ));
+    verify_signature(&key, b"r", &signature).unwrap();
+    assert!(verify_signature(&key, b"s", &signature).is_err());
+    assert!(verify_signature(&key, b"r", &signature[..63]).is_err());
+    assert!(verify_signature("", b"r", &signature).is_err());
+}
+
+#[test]
+fn pinned_builds_never_fall_back_to_api_hashes_or_unsigned_checksums() {
+    let sums = format!("{}  {DMG}\n", hex(&Sha256::digest(DATA)));
+    for extra in 0..3 {
+        let mut release = latest();
+        if extra >= 1 {
+            release.assets.push(file("SHA256SUMS", sums.as_bytes()));
+        }
+        if extra >= 2 {
+            release.assets.push(file("SHA256SUMS.sig", &[1; 64]));
+        }
+        let result = select_release(
+            release,
+            &Version::new(0, 9, 9),
+            packages("macos", "aarch64", false),
+            Some("invalid"),
+            |url| {
+                Ok(if url.ends_with(".sig") {
+                    vec![1; 64]
+                } else {
+                    sums.as_bytes().to_vec()
+                })
+            },
+        );
+        assert!(result.is_err());
+    }
+    let update = select(latest(), "macos", "aarch64", false).unwrap();
+    assert!(!update.signed);
+    assert!(!update.can_install_on_quit);
 }
 
 #[test]

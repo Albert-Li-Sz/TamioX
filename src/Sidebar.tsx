@@ -4,6 +4,7 @@ import {
   CopyPlus,
   Folder,
   House,
+  LockKeyhole,
   PanelLeft,
   Plus,
   RotateCw,
@@ -29,6 +30,8 @@ import { UpdateNotice } from "./Updates"
 import type { Shell } from "./Terminal"
 
 interface Props {
+  failed: boolean
+  collapsed: boolean
   catalog: Catalog
   page: string
   go: (to: string) => void
@@ -39,13 +42,15 @@ interface Props {
   canReconnect?: (shell: Shell) => boolean
   toggle: () => void
   selectTool: (owner: Owner, tool: "terminal" | "files" | "monitor") => void
-  close: (ids: string[]) => void
+  close: (ids: string[], selectedRows?: number) => void
   duplicate: (owner: Owner, route?: string) => void
   local: () => void
   updates: () => void
 }
 
 export function Sidebar({
+  failed,
+  collapsed,
   catalog,
   page,
   go,
@@ -97,10 +102,10 @@ export function Sidebar({
     if (offerMany(key)) {
       actions.push(
         {
-          label: t("Close Selected Sessions") + " · " + chosen.length,
+          label: t("Close Selected Sessions") + " · " + picked.length,
           icon: X,
           danger: true,
-          run: () => close(chosen),
+          run: () => close(chosen, picked.length),
         },
         { label: t("Deselect All"), run: deselect },
       )
@@ -176,9 +181,13 @@ export function Sidebar({
     return tool + " " + (terms.findIndex((r) => r.id === id) + 1)
   }
   return (
-    <nav className="appSidebar" aria-label={t("Navigation")}>
+    <nav inert={collapsed} className="appSidebar" aria-label={t("Navigation")}>
       <div className="navTop" data-tauri-drag-region="">
-        <button title={t("Toggle Sidebar")} className="icon" onClick={toggle}>
+        <button
+          title={t("Toggle Sidebar") + (navigator.platform.startsWith("Mac") ? " · ⌃⌘S" : " · Ctrl+Shift+S")}
+          className="icon"
+          onClick={toggle}
+        >
           <PanelLeft />
         </button>
         <button title={t("New Local Terminal")} className="icon newLocal" onClick={local}>
@@ -192,7 +201,7 @@ export function Sidebar({
           if ((e.key === "Delete" || e.key === "Backspace") && chosen.length) {
             e.preventDefault()
             e.stopPropagation()
-            close(chosen)
+            close(chosen, picked.length)
           }
         }}
       >
@@ -227,11 +236,14 @@ export function Sidebar({
             route?.shell && redact === "none" && permitted(route.shell, owner) ? titles[route.id] : undefined
           // A shell controls its OSC title. Long titles belong in a tooltip so
           // one program cannot push every other session out of the sidebar.
-          const name = route
-            ? dynamic && dynamic.length <= 32
-              ? dynamic
-              : sessionTitle(owner, route.id)
-            : title(owner)
+          const name = route ? sessionTitle(owner, route.id) : title(owner)
+          const tools = Array.from(
+            new Set(
+              owner.routes.map(({ tool }) =>
+                t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : "Monitor"),
+              ),
+            ),
+          )
           const selected = picked.length ? picked.includes(key) : isCurrent
           const closed = route
             ? states[route.id] === "ended"
@@ -242,7 +254,8 @@ export function Sidebar({
               ref={isCurrent ? current : undefined}
               className={[
                 "session",
-                selected ? "chosen" : "",
+                isCurrent ? "chosen" : "",
+                selected && picked.length ? "multi" : "",
                 route ? "child" : "",
                 closed ? "ended" : "",
               ].join(" ")}
@@ -251,10 +264,14 @@ export function Sidebar({
                 menu.show(e, key)
               }}
             >
-              <button onClick={(e) => pick(key, e, id)} aria-pressed={selected} title={dynamic || undefined}>
-                {route && <SquareTerminal />}
+              <button
+                onClick={(e) => pick(key, e, id)}
+                aria-pressed={selected}
+                title={route ? dynamic : [name, ...tools].join(" · ")}
+              >
+                {route && <span className="sessionDot" />}
                 <bdi>{name}</bdi>
-                {!route && (
+                {!route && owner.host && (
                   <span className="tools">
                     {owner.routes.some((r) => r.shell) && <SquareTerminal aria-label={t("Terminal")} />}
                     {owner.routes.some((r) => r.tool === "files") && <Folder aria-label={t("Files")} />}
@@ -264,8 +281,8 @@ export function Sidebar({
               </button>
               <button
                 className="icon closeSession"
-                title={t(offerMany(key) ? "Close Selected Sessions" : "Close Session")}
-                onClick={() => close(offerMany(key) ? chosen : ids)}
+                title={t("Close Session") + " · " + name}
+                onClick={() => close(ids)}
               >
                 <X />
               </button>
@@ -274,8 +291,18 @@ export function Sidebar({
         })}
         {menu.render(actions)}
       </div>
+      {failed && (
+        <aside className="sidebarWarning" role="status">
+          <LockKeyhole />
+          {t("Could not open the vault. Check system credential access, then retry or restore a backup.")}
+        </aside>
+      )}
       <UpdateNotice onOpen={updates} />
-      <button className={page === "settings" ? "chosen" : ""} onClick={() => go("settings")}>
+      <button
+        title={t("Settings") + (navigator.platform.startsWith("Mac") ? " · ⌘," : " · Ctrl+,")}
+        className={page === "settings" ? "chosen" : ""}
+        onClick={() => go("settings")}
+      >
         <Settings />
         {t("Settings")}
       </button>

@@ -213,13 +213,26 @@ fn agent_auth(session: &Session, username: &str, socket: &str, key: &str) -> Res
     bail!("SSH agent authentication failed")
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub(super) username: String,
+    pub(super) name: String,
     auth: Auth,
     socket: String,
     key: String,
     secret: Credential,
+}
+
+// Renaming an identity updates progress text. It should not discard a cached
+// connection if the order and credentials of its candidates are unchanged.
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username
+            && self.auth == other.auth
+            && self.socket == other.socket
+            && self.key == other.key
+            && self.secret == other.secret
+    }
 }
 
 impl Candidate {
@@ -245,6 +258,7 @@ impl Candidate {
         };
         Ok(Self {
             username: username.into(),
+            name: identity.name.clone(),
             auth: identity.auth.clone(),
             socket: identity.agent_socket.clone(),
             key: key.clone(),
@@ -264,7 +278,12 @@ impl Candidate {
     }
 }
 
-fn credential(vault: &Vault, id: &str, auth: &Auth, socket: &str) -> Result<Credential> {
+fn available_credential<'a>(
+    vault: &'a Vault,
+    id: &str,
+    auth: &Auth,
+    socket: &str,
+) -> Result<Option<&'a Credential>> {
     match auth {
         Auth::Agent => ensure!(
             agent_permitted(vault, id, socket),
@@ -274,13 +293,39 @@ fn credential(vault: &Vault, id: &str, auth: &Auth, socket: &str) -> Result<Cred
             return vault
                 .credentials
                 .get(id)
-                .cloned()
+                .filter(|credential| !credential.value.is_empty())
+                .map(Some)
                 .context("Enter a password or private key")
         }
         Auth::Pending => bail!("Choose an authentication method before connecting."),
         _ => {}
     }
-    Ok(Credential::default())
+    Ok(None)
+}
+
+fn credential(vault: &Vault, id: &str, auth: &Auth, socket: &str) -> Result<Credential> {
+    Ok(available_credential(vault, id, auth, socket)?
+        .cloned()
+        .unwrap_or_default())
+}
+
+impl Vault {
+    // The editor can supply a server username later. It needs the same ordered
+    // list and device permissions as login, without copying credentials to IPC.
+    pub(crate) fn automatic_identities(&self) -> Vec<&Identity> {
+        let mut selected = self
+            .catalog
+            .identities
+            .iter()
+            .filter(|i| {
+                i.automatic
+                    && matches!(i.auth, Auth::Key | Auth::Password | Auth::Agent)
+                    && available_credential(self, &i.id, &i.auth, &i.agent_socket).is_ok()
+            })
+            .collect::<Vec<_>>();
+        selected.sort_by_key(|i| &i.name);
+        selected
+    }
 }
 
 impl Login {
@@ -366,14 +411,7 @@ impl Login {
                 );
                 // Only reusable identities explicitly included by the user
                 // belong in this list. Host-specific credentials stay private.
-                let mut selected = vault
-                    .catalog
-                    .identities
-                    .iter()
-                    .filter(|i| i.automatic)
-                    .collect::<Vec<_>>();
-                selected.sort_by_key(|i| &i.name);
-                for i in selected {
+                for i in vault.automatic_identities() {
                     if let Ok(candidate) = Candidate::from_identity(vault, i, &host.username) {
                         auto.push(candidate);
                     }
@@ -387,6 +425,9 @@ impl Login {
             _ => credential(vault, id, &host.auth, &host.agent_socket)?,
         };
         let pin = vault.catalog.known.get(&host.endpoint()).cloned();
+        if let Some(fp) = &pin {
+            super::load_host_key_hint(vault, fp);
+        }
         let seconds = vault
             .local
             .get("preferences")
@@ -431,10 +472,41 @@ pub(super) fn authenticate(
             )
             .map_err(|_| anyhow::anyhow!("Key authentication failed"))?,
         Auth::None => {
-            let _ = session.auth_methods(username);
+            // The methods list is server-controlled. Only report known SSH
+            // method names, never arbitrary response text or terminal escapes.
+            if let Ok(methods) = session.auth_methods(username) {
+                let allowed = allowed_methods(methods);
+                if !session.authenticated() && !allowed.is_empty() {
+                    bail!("Authentication failed · {allowed}");
+                }
+            }
         }
         _ => bail!("Choose an authentication method before connecting."),
     }
     ensure!(session.authenticated(), "Authentication failed");
     Ok(())
+}
+
+fn allowed_methods(methods: &str) -> String {
+    methods
+        .split(',')
+        .filter(|method| {
+            matches!(
+                *method,
+                "publickey" | "password" | "keyboard-interactive" | "hostbased" | "gssapi-with-mic"
+            )
+        })
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+#[test]
+fn authentication_feedback_only_contains_known_methods() {
+    assert_eq!(
+        allowed_methods("publickey,\x1b[31m,password,other,keyboard-interactive"),
+        "publickey, password, keyboard-interactive"
+    );
+    assert!(allowed_methods("publickey\nother,unsupported").is_empty());
 }

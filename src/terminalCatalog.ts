@@ -1,5 +1,6 @@
 // Adapted from Tamio's pinned Ghostty Config data. See src/licenses/terminal.
 import themes from "./terminalThemes.json" with { type: "json" }
+import x11 from "./terminalX11.json" with { type: "json" }
 
 export const terminalTitles = {
   text: "Text",
@@ -25,6 +26,7 @@ export interface TerminalSetting {
     | "theme"
     | "palette"
     | "font"
+    | "style"
     | "offset"
     | "axes"
     | "features"
@@ -83,27 +85,33 @@ const styles = {
   italic: "Italic",
   false: "Disable style",
 }
-const variationHelp = "Variable font axes, for example wght=600, wdth=90."
-const fallbackHelp = "Enter installed font names, separated by commas in order of preference."
-const offsetHelp = "Adjust by pixels or a percentage. Negative values decrease the size."
-const positionHelp = "Adjust by pixels or a percentage. Positive values move the line down."
+const variationHelp = "Separate axes with commas or new lines, for example wght=600, wdth=90."
+const fallbackHelp = "List installed fonts in order of preference. Use commas or new lines. Quote names containing commas."
+const offsetHelp = "Adjust by −256 to 256 pixels or −100% to 500%. Negative values decrease the size."
+const positionHelp = "Adjust by −256 to 256 pixels or −100% to 500%. Positive values move the line down."
+function fontStyle(key: string, title: string): TerminalSetting {
+  return {
+    ...field(
+      key,
+      title,
+      "Select a preset or enter a style from the font, such as Book or Condensed.",
+      "style",
+      "default",
+    ),
+    choices: styles,
+  }
+}
 export const terminalGroups: Record<TerminalSection, Group[]> = {
   text: [
     {
       title: "Font",
       fields: [
         field("font-family", "Font family", fallbackHelp, "font"),
-        choice(
-          "font-style",
-          "Regular text style",
-          "Choose a weight or style for regular text.",
-          "default",
-          styles,
-        ),
+        fontStyle("font-style", "Regular text style"),
         slider(
           "font-size",
           "Font size",
-          "The starting size for each terminal. Zoom shortcuts affect one session.",
+          "Enter a size from 4 to 60, including decimals. Zoom shortcuts affect one session.",
           "14",
           4,
           60,
@@ -113,7 +121,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         slider(
           "font-thicken-strength",
           "Thickening amount",
-          "Controls stroke weight when thickening is on.",
+          "Set the stroke strength from 0 to 255. Zero is the lightest stroke. Turn on thickening to apply it.",
           "255",
           0,
           255,
@@ -125,21 +133,15 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
       title: "Bold and Italic",
       fields: [
         field("font-family-bold", "Bold font", fallbackHelp, "font"),
-        choice("font-style-bold", "Bold style", "Choose the style for bold text.", "default", styles),
+        fontStyle("font-style-bold", "Bold style"),
         field("font-family-italic", "Italic font", fallbackHelp, "font"),
-        choice("font-style-italic", "Italic style", "Choose the style for italic text.", "default", styles),
+        fontStyle("font-style-italic", "Italic style"),
         field("font-family-bold-italic", "Bold italic font", fallbackHelp, "font"),
-        choice(
-          "font-style-bold-italic",
-          "Bold italic style",
-          "Choose the style for bold italic text.",
-          "default",
-          styles,
-        ),
+        fontStyle("font-style-bold-italic", "Bold italic style"),
         field(
           "font-synthetic-style",
           "Synthetic styles",
-          "Allow the renderer to synthesize missing font styles.",
+          "Allow missing styles to be synthesized. In text mode use true, false or a list such as bold,no-italic.",
           "synthesis",
         ),
       ],
@@ -150,7 +152,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "font-feature",
           "OpenType features",
-          "Enable or disable features supported by the font, for example +zero, -liga.",
+          "Separate features with commas or new lines, for example +zero, -liga.",
           "features",
         ),
         field("font-variation", "Variation axes", variationHelp, "axes"),
@@ -165,7 +167,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "font-codepoint-map",
           "Font for character ranges",
-          "Use a local font for specific Unicode characters. Enter one mapping per line.",
+          "Use one mapping per line, for example U+E000-U+E0FF=Symbols Nerd Font.",
           "ranges",
         ),
         choice(
@@ -185,7 +187,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "adjust-font-baseline",
           "Font baseline",
-          "Adjust by pixels or a percentage. Positive values move text up.",
+          "Adjust by −256 to 256 pixels or −100% to 500%. Positive values move text up.",
           "offset",
         ),
         field("adjust-underline-position", "Underline position", positionHelp, "offset"),
@@ -250,7 +252,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "palette",
           "ANSI colors",
-          "Select a swatch to edit its color or restore the theme value.",
+          "Edit a swatch or enter one color per line, for example 1=#cc6666 or 15=white. Indices run from 0 to 255.",
           "palette",
         ),
       ],
@@ -266,7 +268,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
           underline: "Underline",
           block_hollow: "Hollow block",
         }),
-        choice("cursor-style-blink", "Blinking", "Programs can request a different blinking style.", "true", {
+        choice("cursor-style-blink", "Blinking", "Choose Program decides to let terminal programs change blinking.", "true", {
           true: "Blink",
           false: "Steady",
           "": "Program decides",
@@ -317,14 +319,14 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "window-padding-x",
           "Horizontal padding",
-          "Space to the left and right of the text in pixels.",
+          "Left and right space in pixels. In text mode use one value for both sides or a pair such as 2,4.",
           "padding",
           "12",
         ),
         field(
           "window-padding-y",
           "Vertical padding",
-          "Space above and below the text in pixels.",
+          "Top and bottom space in pixels. In text mode use one value for both sides or a pair such as 2,4.",
           "padding",
           "10",
         ),
@@ -403,7 +405,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "mouse-scroll-multiplier",
           "Scroll speed",
-          "Set separate multipliers for a trackpad and a mouse wheel.",
+          "Use one multiplier for both devices or a pair such as precision:1,discrete:3. Values range from 0.01 to 10000.",
           "scroll",
           "precision:1,discrete:3",
         ),
@@ -443,7 +445,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "keybind",
           "Terminal shortcuts",
-          "Use a key combination to trigger a terminal action.",
+          "Record a shortcut or enter trigger=action. Use > between steps and KeyA for a physical key.",
           "keybind",
         ),
       ],
@@ -456,14 +458,14 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "scrollback-limit",
           "Scrollback",
-          "Approximate memory for scrolled lines per session. Zero disables scrollback.",
+          "Approximate bytes for history and visible lines per session, up to 4294967295. Zero disables scrollback.",
           "memory",
           "10000000",
         ),
         field(
           "image-storage-limit",
           "Image storage",
-          "Memory for SIXEL and iTerm images per session. Zero disables images.",
+          "The main and alternate screens each have this many bytes for Kitty, SIXEL and iTerm images. Maximum 4294967295. Zero disables images. Kitty accepts direct transfers only.",
           "memory",
           "320000000",
         ),
@@ -476,7 +478,7 @@ export const terminalGroups: Record<TerminalSection, Group[]> = {
         field(
           "enquiry-response",
           "Enquiry response",
-          "Sent to programs that request identification with ENQ. Keep private information out of this field.",
+          "Programs can request this text with ENQ. Use up to 4096 characters and leave out private information.",
           "text",
         ),
         field(
@@ -553,16 +555,20 @@ export function themePair(raw: string) {
   }
 }
 export function normalizeColor(raw: string | undefined) {
-  if (!raw || !/^#?[a-f\d]{6}$/i.test(raw.trim())) return undefined
-  return "#" + raw.trim().replace(/^#/, "").toLowerCase()
+  const value = raw?.trim().toLowerCase()
+  if (!value) return undefined
+  if (/^#?[a-f\d]{6}$/.test(value)) return "#" + value.replace(/^#/, "")
+  const name = value.replace(/ +/g, "")
+  return Object.hasOwn(x11, name) ? x11[name as keyof typeof x11] : undefined
 }
 
 export function paletteOverrides(raw = "") {
   const result = new Map<number, string>()
   for (const item of raw.split(/[,\n]/)) {
-    const [slot, value] = item.trim().split("=")
+    const [slot, value, extra] = item.trim().split(/\s*=\s*/)
+    if (extra !== undefined || !/^(?:\d+|0x[\da-f]+|0b[01]+|0o[0-7]+)$/i.test(slot)) continue
     const color = normalizeColor(value)
-    if (color && /^\d{1,3}$/.test(slot) && Number(slot) < 256) result.set(Number(slot), color)
+    if (color && Number(slot) < 256) result.set(Number(slot), color)
   }
   return result
 }
@@ -581,7 +587,7 @@ export function setPalette(raw: string, index: number, value?: string) {
 function surfaceColors(config: TerminalConfig, dark: boolean, glass: boolean) {
   const pair = themePair(config.theme || "")
   const name = pair ? pair[dark ? "dark" : "light"] : config.theme
-  const lightGlass = glass && !dark
+  const lightGlass = glass && !dark && !name && !normalizeColor(config.background) && !normalizeColor(config.foreground)
   const data = Object.hasOwn(terminalThemes, name)
     ? terminalThemes[name]
     : lightGlass
@@ -615,14 +621,8 @@ export function resolveTheme(config: TerminalConfig, dark: boolean, glass = fals
   }
 }
 
-// On glass, a dark theme over a light window (or the reverse) loses most of
-// its contrast. Use a stronger default there and respect explicit opacity.
-export function terminalOpacity(config: TerminalConfig, dark: boolean, glass = false) {
+export function terminalOpacity(config: TerminalConfig, _dark: boolean, glass = false) {
   const value = config["background-opacity"]
   if (value?.trim() && Number.isFinite(Number(value))) return Math.min(1, Math.max(0, Number(value)))
-  if (!glass) return 1
-  const { background } = surfaceColors(config, dark, glass)
-  const rgb = Number.parseInt(background.slice(1), 16)
-  const luma = ((rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114) / 1000
-  return luma < 128 === dark ? 0.3 : 0.9
+  return glass ? 0.3 : 1
 }

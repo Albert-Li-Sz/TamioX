@@ -5,12 +5,15 @@ export type TransferState = "queued" | "running" | "cancelling" | "done" | "fail
 export type TransferJob = TransferRequest & {
   id: string
   batch: string
+  sharedBatch: boolean
   state: TransferState
   total: number
   sent: number
   currentFile?: string
   targetName?: string
   error?: string
+  warnings?: string[]
+  scanned?: boolean
   started?: number
   updated?: number
   speed: number
@@ -19,18 +22,54 @@ export type TransferJob = TransferRequest & {
 }
 
 type TransferEvent = { type: string; value?: string | number }
-type Finish = (job: TransferJob, batchSucceeded?: boolean) => void
+type Outcome = boolean | "warning"
+type Finish = (job: TransferJob, outcome?: Outcome) => void
 type Runner = (job: TransferJob, onEvent: (event: TransferEvent) => void) => () => void
 
 export function activeTransfer(job: TransferJob) {
   return job.state === "running" || job.state === "queued" || job.state === "cancelling"
 }
 
-function transferStatus(message: string) {
+export function retryable(job: TransferJob) {
+  return !job.invalidated && (job.state === "failed" || job.state === "cancelled")
+}
+
+export function clearable(job: TransferJob) {
+  return !activeTransfer(job) && job.state !== "failed" && !job.warnings?.length
+}
+
+export function transferPhase(job: TransferJob) {
+  if (job.moveItem && job.entry.dir) return "moving"
+  if (job.entry.dir && !job.scanned) return "scanning"
+  return "copying"
+}
+
+// Only send the two reviewed revisions and operation arguments. UI labels,
+// progress, previous errors and retry history stay in the renderer.
+export function transferArguments(job: TransferJob) {
+  const { from, to, entry, collision, moveItem, confirmation, skipLinks } = job
+  return {
+    from,
+    to,
+    name: entry.name,
+    collision,
+    moveItem,
+    confirmation,
+    skipLinks,
+    batch: job.sharedBatch ? job.batch : undefined,
+  }
+}
+
+function transferStatus(message: string, job: TransferJob) {
   const info: Partial<TransferJob> = {}
   try {
     const data = JSON.parse(message)
-    if (Number.isFinite(data.total) && data.total >= 0) info.total = data.total
+    if (Number.isFinite(data.total) && data.total >= 0) {
+      info.total = data.total
+      info.scanned = true
+    }
+    if (typeof data.warning === "string" && data.warning)
+      info.warnings = [...(job.warnings ?? []), data.warning]
     if (typeof data.name === "string") info.currentFile = data.name
     if (typeof data.targetName === "string") info.targetName = data.targetName
     if (data.skipped === true) info.skipped = true
@@ -48,6 +87,13 @@ export function secondsLeft(job: TransferJob) {
 // never starts or interrupts a transfer as a consequence of rendering a tab.
 export class TransferQueue {
   private jobs: TransferJob[] = []
+  // A row can be cleared or retried before the last worker reports its result.
+  private batches = new Map<
+    string,
+    { pending: number; failed: boolean; cancelled: boolean; warned: boolean; done: boolean }
+  >()
+  // Keep only the text a user needs to recover files, never a retired login.
+  private notices = new Map<string, string[]>()
   private listeners = new Set<() => void>()
   private cancellations = new Map<string, () => void>()
   private dispatching = false
@@ -76,59 +122,98 @@ export class TransferQueue {
   hasActive(owner?: string) {
     return this.jobs.some((job) => activeTransfer(job) && (owner === undefined || job.owner === owner))
   }
-  enqueue(requests: TransferRequest[], retry?: string) {
+
+  hasNotices() {
+    return this.notices.size > 0
+  }
+
+  takeNotices(id?: string): string[] {
+    const messages = id ? (this.notices.get(id) ?? []) : [...this.notices.values()].flat()
+    if (messages.length) {
+      if (id) this.notices.delete(id)
+      else this.notices.clear()
+      this.jobs = [...this.jobs]
+      this.publish()
+    }
+    return messages
+  }
+
+  private settle(job: TransferJob): Outcome | undefined {
+    const batch = this.batches.get(job.batch)
+    if (!batch) return
+    batch.cancelled ||= job.state === "cancelled" || !!job.invalidated
+    batch.failed ||= job.state === "failed"
+    batch.done ||= job.state === "done"
+    batch.warned ||= !!job.warnings?.length
+    if (--batch.pending > 0) return
+    this.batches.delete(job.batch)
+    if (batch.failed) return false
+    if (batch.warned) return "warning"
+    if (!batch.cancelled && batch.done) return true
+  }
+
+  enqueue(requests: TransferRequest[], retry?: string | string[]) {
     const batch = crypto.randomUUID()
+    const pending = requests.filter((request) => request.collision !== "skip").length
     const jobs: TransferJob[] = requests.map((request) => ({
       ...request,
       batch,
+      sharedBatch: pending > 1,
       id: crypto.randomUUID(),
       state: request.collision === "skip" ? "skipped" : "queued",
       total: request.entry.dir ? 0 : request.entry.size,
       sent: 0,
       speed: 0,
     }))
-    this.jobs = [...this.jobs.filter((job) => job.id !== retry || activeTransfer(job)), ...jobs]
+    if (pending)
+      this.batches.set(batch, { pending, failed: false, cancelled: false, warned: false, done: false })
+    const replaced = new Set(Array.isArray(retry) ? retry : retry ? [retry] : [])
+    this.jobs = [...this.jobs.filter((job) => !replaced.has(job.id) || !retryable(job)), ...jobs]
     this.publish()
     this.pump()
   }
   clear(id?: string) {
-    this.jobs = this.jobs.filter((job) => activeTransfer(job) || (id !== undefined && id !== job.id))
+    this.jobs = this.jobs.filter((job) =>
+      id === undefined ? !clearable(job) : job.id !== id || activeTransfer(job),
+    )
     this.publish()
   }
   cancel(id?: string, owner?: string) {
-    const stop: string[] = []
-    // Mark waiting jobs first so a synchronous cancellation can't promote one.
-    this.jobs = this.jobs.map((job) => {
-      if ((id !== undefined && job.id !== id) || (owner !== undefined && job.owner !== owner)) return job
-      if (job.state === "queued") return { ...job, state: "cancelled" }
-      if (job.state !== "running") return job
-      stop.push(job.id)
-      return { ...job, state: "cancelling" }
-    })
-    this.publish()
-    stop.forEach((key) => this.cancellations.get(key)?.())
+    this.stop((job) => (id === undefined || job.id === id) && (owner === undefined || job.owner === owner))
   }
-
+  cancelBatch(batch: string) {
+    this.stop((job) => job.batch === batch)
+  }
   invalidate(revoked: (job: TransferJob) => boolean) {
+    this.stop(revoked, true)
+  }
+  private stop(matches: (job: TransferJob) => boolean, invalidate = false) {
     const stop: string[] = []
+    const ended: [TransferJob, Outcome][] = []
     const next: TransferJob[] = []
     let changed = false
+    // Retire queued requests before signalling workers. Cancellation can
+    // synchronously finish a job and promote the next waiting request.
     for (const job of this.jobs) {
-      if (job.invalidated || !revoked(job)) {
+      if (job.invalidated || !matches(job)) {
         next.push(job)
         continue
       }
       changed = true
-      // Remove queued requests and retry history before signalling any worker.
-      // A synchronous cancellation can otherwise start a revoked request.
-      if (job.state === "running") stop.push(job.id)
-      if (job.state === "running" || job.state === "cancelling") {
-        next.push({ ...job, state: "cancelling", invalidated: true })
-      }
+      if (job.state === "queued") {
+        const cancelled: TransferJob = { ...job, state: "cancelled", invalidated: invalidate }
+        const outcome = this.settle(cancelled)
+        if (outcome !== undefined) ended.push([cancelled, outcome])
+        if (!invalidate) next.push(cancelled)
+      } else if (job.state === "running" || job.state === "cancelling") {
+        if (job.state === "running") stop.push(job.id)
+        next.push({ ...job, state: "cancelling", invalidated: invalidate })
+      } else if (!invalidate) next.push(job)
     }
     if (!changed) return
     this.jobs = next
     this.publish()
+    ended.forEach(([job, outcome]) => this.finish(job, outcome))
     stop.forEach((key) => this.cancellations.get(key)?.())
   }
 
@@ -160,12 +245,7 @@ export class TransferQueue {
         const job = this.jobs.find(
           (candidate) =>
             candidate.state === "queued" &&
-            !running.some(
-              (other) =>
-                other.to.host === candidate.to.host &&
-                other.to.path === candidate.to.path &&
-                other.entry.name === candidate.entry.name,
-            ),
+            !running.some((other) => other.reservation === candidate.reservation),
         )
         if (!job) return
         const next: TransferJob = { ...job, state: "running", started: Date.now() }
@@ -190,23 +270,23 @@ export class TransferQueue {
     const job = this.jobs.find((item) => item.id === id)
     if (!job) return
     const { type, value } = event
-    if (job.invalidated) {
-      if (type === "end") {
-        this.cancellations.delete(id)
-        this.jobs = this.jobs.filter((item) => item.id !== id)
-        this.publish()
-        this.pump()
-      }
-      return
-    }
-    if (type === "progress" && typeof value === "number" && Number.isFinite(value) && value >= job.sent) {
+    if (
+      !job.invalidated &&
+      type === "progress" &&
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      value >= job.sent
+    ) {
       const now = Date.now()
       const elapsed = Math.max(1, now - (job.updated ?? job.started ?? now))
       const sample = ((value - job.sent) * 1000) / elapsed
       const speed = job.speed > 0 ? job.speed * 0.7 + sample * 0.3 : sample
       this.replace({ ...job, sent: value, speed, updated: now })
     }
-    if (type === "status" && typeof value === "string") this.replace({ ...job, ...transferStatus(value) })
+    if (type === "status" && typeof value === "string") {
+      const status = transferStatus(value, job)
+      if (!job.invalidated || status.warnings) this.replace({ ...job, ...status })
+    }
     if (type !== "end") return
     this.cancellations.delete(id)
     const error = typeof value === "string" && value ? value : undefined
@@ -214,14 +294,17 @@ export class TransferQueue {
     // failure. Keep the backend's outcome so recovery instructions survive.
     const state = error ? (error === "Cancelled" ? "cancelled" : "failed") : job.skipped ? "skipped" : "done"
     const done: TransferJob = { ...job, state, error: state === "failed" ? error : undefined }
-    this.replace(done)
-    // One user action can enqueue hundreds of items. Refresh each destination
-    // as it completes, but deliver only one background notification.
-    const batch = this.jobs.filter((job) => job.batch === done.batch)
-    const notify =
-      !batch.some((job) => activeTransfer(job) || job.state === "cancelled") &&
-      batch.some((job) => job.state === "done" || job.state === "failed")
-    this.finish(done, notify ? !batch.some((job) => job.state === "failed") : undefined)
+    const messages = [...(job.warnings ?? [])]
+    // Backend recovery reports put the path on a separate line. Keep those
+    // details outside the job history in case its session has been revoked.
+    if (error?.includes("\n")) messages.push(error)
+    if (messages.length) this.notices.set(id, messages)
+    const outcome = this.settle(done)
+    if (job.invalidated) {
+      this.jobs = this.jobs.filter((item) => item.id !== id)
+      this.publish()
+    } else this.replace(done)
+    if (!done.invalidated || outcome !== undefined) this.finish(done, outcome)
     this.pump()
   }
 }

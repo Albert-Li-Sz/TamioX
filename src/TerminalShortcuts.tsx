@@ -7,7 +7,6 @@ import {
   effectiveBindings,
   keyTrigger,
   triggerLabel,
-  parseBinding,
   parseBindings,
   reservedStep,
   shortcutActions,
@@ -15,6 +14,7 @@ import {
   type Binding,
   type BindingPrefix,
 } from "./terminalKeyboard"
+import { recordingConflict, shortcutListIssue, shortcutRow } from "./terminalSettingsModel"
 
 const prefixLabels: Record<BindingPrefix, string> = {
   performable: "Only when the action can run",
@@ -23,7 +23,7 @@ const prefixLabels: Record<BindingPrefix, string> = {
 const hints: Record<string, string> = {
   csi: "Enter the part after ESC [.",
   esc: "Enter the part after ESC.",
-  text: "Send one line of literal text without pressing Enter.",
+  text: "Backslash escapes such as \\x17 send control characters. A line break may run a command.",
   jump_to_prompt: "Requires shell integration. Use a negative number to jump back.",
   scroll_page_fractional: "Use a negative number to scroll up.",
   scroll_page_lines: "Use a negative number to scroll up.",
@@ -49,18 +49,15 @@ function shortcutSizeError(text: string) {
     return t("This shortcut list is too large to save. Remove a few entries or shorten the action values.")
   return ""
 }
-function shortcutConflict(trigger: string, original: string, existing: Map<string, Binding>) {
-  if (!trigger) return ""
-  if (trigger.split(">").some(reservedStep)) return t("This shortcut belongs to the main window.")
-  for (const [step, binding] of existing) {
-    if (step === original || binding.action === "unbind") continue
-    if (step === trigger || step.startsWith(trigger + ">") || trigger.startsWith(step + ">")) {
-      return (
-        t("This conflicts with") + " " + triggerLabel(step) + " · " + t(shortcutActions[binding.action].title)
-      )
-    }
-  }
-  return ""
+function conflictLabel(binding?: Binding) {
+  if (!binding) return ""
+  return (
+    t("This conflicts with") +
+    " " +
+    triggerLabel(binding.trigger) +
+    " · " +
+    t(shortcutActions[binding.action].title)
+  )
 }
 
 function useShortcutDialog() {
@@ -89,12 +86,17 @@ function ShortcutEditor({
   const dialog = useShortcutDialog()
   const capture = useRef<HTMLButtonElement>(null)
   const [draft, setDraft] = useState(binding)
+  const [physical, setPhysical] = useState(/(?:^|[+>])(?:key|digit)_/.test(binding.trigger))
   const [record, setRecord] = useState<"replace" | "append" | undefined>(
     binding.trigger ? undefined : "replace",
   )
   const { trigger, action, argument, prefixes = [] } = draft
   const spec = shortcutActions[action]
-  const conflict = shortcutConflict(trigger, binding.trigger, all)
+  const conflict = trigger.split(">").some(reservedStep)
+    ? t("This shortcut belongs to the main window.")
+    : action === "unbind"
+      ? ""
+      : conflictLabel(recordingConflict(trigger, binding.trigger, all))
   const valid = validArgument(action, argument)
   useEffect(() => {
     if (record) capture.current?.focus()
@@ -111,12 +113,12 @@ function ShortcutEditor({
         if (!record || (event.key === "Tab" && !modified)) return
         event.preventDefault()
         event.stopPropagation()
-        if (event.key === "Escape" && !modified) {
+        if (event.key === "Escape" && !modified && !event.shiftKey && record === "replace") {
           setRecord(undefined)
           return
         }
         if (event.repeat) return
-        const step = keyTrigger(event.nativeEvent)
+        const step = keyTrigger(event.nativeEvent, physical)
         if (!step) return
         setDraft({ ...draft, trigger: record === "append" ? trigger + ">" + step : step })
         setRecord(undefined)
@@ -140,13 +142,17 @@ function ShortcutEditor({
             <Keyboard />
             {record ? t("Press a shortcut…") : triggerLabel(trigger) || t("Record shortcut")}
           </button>
-          {trigger && trigger.split(">").length < 4 && (
+          {trigger && (
             <button className="settingsButton" disabled={!!record} onClick={() => setRecord("append")}>
               <Plus />
               {t("Add key step")}
             </button>
           )}
         </div>
+        <label className="termCheckbox">
+          <input type="checkbox" checked={physical} onChange={(event) => setPhysical(event.target.checked)} />
+          {t("Record physical key positions")}
+        </label>
         {conflict && <small role="alert">{conflict}</small>}
         {error && <small role="alert">{error}</small>}
         <label>
@@ -158,13 +164,11 @@ function ShortcutEditor({
               setDraft({ ...draft, action: name, argument: shortcutActions[name].initial || "" })
             }}
           >
-            {Object.entries(shortcutActions)
-              .filter(([name]) => name !== "unbind" || defaults.has(trigger))
-              .map(([name, option]) => (
-                <option key={name} value={name}>
-                  {t(option.title)}
-                </option>
-              ))}
+            {Object.entries(shortcutActions).map(([name, option]) => (
+              <option key={name} value={name}>
+                {name === "unbind" ? t("Disable shortcut") : t(option.title)}
+              </option>
+            ))}
           </select>
         </label>
         {spec.initial !== undefined && (
@@ -185,7 +189,6 @@ function ShortcutEditor({
               <input
                 value={argument}
                 aria-invalid={!valid && !!argument}
-                maxLength={1024}
                 spellCheck={false}
                 onChange={(event) => setDraft({ ...draft, argument: event.target.value })}
               />
@@ -217,9 +220,7 @@ function ShortcutEditor({
         <button onClick={close}>{t("Cancel")}</button>
         <button
           className="primary"
-          disabled={
-            !!record || !trigger || !!conflict || !valid || (action === "unbind" && !defaults.has(trigger))
-          }
+          disabled={!!record || !trigger || !!conflict || !valid}
           onClick={() => save(action === "unbind" ? { trigger, action, argument } : draft)}
         >
           {t("Save")}
@@ -235,15 +236,11 @@ function ShortcutTextEditor({ value, save, close }: { value: string; save: Chang
   const [sizeError, setSizeError] = useState(() => shortcutSizeError(value))
   const heading = t("Edit shortcuts as text")
   let error = sizeError
-  for (const [index, line] of text.split(/\r?\n/).entries()) {
-    if (error) break
-    if (!line.trim()) continue
-    const binding = parseBinding(line)
-    if (!binding || binding.trigger.split(">").some(reservedStep)) {
-      error = t("Invalid shortcut on line {line}").replace("{line}", String(index + 1))
-      if (binding) error += " · " + t("This shortcut belongs to the main window.")
-      break
-    }
+  const issue = !error && shortcutListIssue(text, defaults)
+  if (issue) {
+    error = t("Invalid shortcut on line {line}").replace("{line}", String(issue.line))
+    if (issue.reserved) error += " · " + t("This shortcut belongs to the main window.")
+    if (issue.conflict) error += " · " + conflictLabel(issue.conflict)
   }
   return (
     <dialog
@@ -359,10 +356,16 @@ export function TerminalShortcuts({ value, change }: { value: string; change: Ch
       {[...bindings.values()].map((binding) => {
         const { trigger, action, argument } = binding
         const label = triggerLabel(trigger)
-        const disabled = action === "unbind"
-        const displayed = (disabled && defaults.get(trigger)) || binding
+        const { disabled, displayed, canDelete, canRestore } = shortcutRow(
+          binding,
+          defaults.get(trigger),
+          overrides.has(trigger),
+        )
         const description = editingAction(displayed.action, displayed.argument)
-        const title = description || t(shortcutActions[displayed.action].title)
+        const title =
+          displayed.action === "unbind"
+            ? t("Disable shortcut")
+            : description || t(shortcutActions[displayed.action].title)
         return (
           <div key={trigger} className="termShortcutRow">
             <div className="settingsCopy">
@@ -385,16 +388,14 @@ export function TerminalShortcuts({ value, change }: { value: string; change: Ch
             </div>
             <div className="settingsActions">
               <button
-                onClick={() =>
-                  setEditing(disabled && defaults.has(trigger) ? defaults.get(trigger) : binding)
-                }
+                onClick={() => setEditing(displayed)}
                 title={t("Edit shortcut") + " · " + label}
                 className="termShortcutKey"
               >
                 <kbd>{label}</kbd>
                 <Pencil />
               </button>
-              {overrides.has(trigger) && defaults.has(trigger) && (
+              {canRestore && (
                 <button
                   className="icon"
                   title={t("Reset shortcut") + " · " + label}
@@ -406,7 +407,7 @@ export function TerminalShortcuts({ value, change }: { value: string; change: Ch
                   <RotateCcw />
                 </button>
               )}
-              {!disabled && (
+              {canDelete && (
                 <button
                   className="icon"
                   title={t("Delete shortcut") + " · " + label}

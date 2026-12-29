@@ -1,12 +1,16 @@
 import "./style.css"
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { flushSync } from "react-dom"
+import { TemporaryVaultNotice, VaultRecovery } from "./Backup"
+import { forwardDescription, forwardLabel } from "./forwardModel"
+import { matchesIdentity, identityName } from "./identityModel"
+import { canPinHost } from "./trayModel"
+import { Welcome, licenseVersion } from "./Welcome"
 import { AgentMode } from "./Agent"
 import { call, desktop, edit, load, t } from "./api"
 import { BatchSnippet } from "./BatchSnippet"
 import { topDialog } from "./EditorFrame"
-import { useForwards, useNativeEvent, useQuestions } from "./desktopHooks"
+import { useForwards, useNativeError, useNativeEvent, useQuestions } from "./desktopHooks"
 import { Editor, Modal, type Draft } from "./Editor"
 import {
   cancelTransfers,
@@ -15,17 +19,16 @@ import {
   reconcileFileTransfers,
   stopTransfersForQuit,
 } from "./Files"
-import { transfers as transferQueue } from "./FileTransfers"
+import { checkTransferRecovery, transfers as transferQueue } from "./FileTransfers"
 import { loginAccounts, loginOptions } from "./fileOperations"
 import { activeTransfer } from "./fileQueue"
 import { Home, Manage, useMetrics } from "./Home"
 import { Import } from "./Import"
-import { useCopy, type ServerActions } from "./ManagementControls"
+import { byName, TerminalPicker, useMenu, useCopy, type ServerActions } from "./ManagementControls"
 import { matchesHost } from "./managementModel"
 import {
   empty,
   endpoint,
-  quick,
   type Catalog,
   type Forward,
   type Host,
@@ -51,6 +54,7 @@ import {
   lastSession,
   monitorRoute,
   ownersFor,
+  recentAfterClose,
   type Owner,
   type RouteKind,
   type SessionState,
@@ -58,7 +62,7 @@ import {
 import { Sidebar } from "./Sidebar"
 import type { SettingsSection } from "./Settings"
 import type { Shell } from "./Terminal"
-import { checkForUpdates, useUpdateChecks } from "./Updates"
+import { checkForUpdates, prepareUpdateOnQuit, UpdateDialog, useUpdateChecks } from "./Updates"
 import { useTray } from "./useTray"
 import { HostActions, WorkspaceToolbar } from "./WorkspaceToolbar"
 
@@ -68,20 +72,31 @@ const mac = navigator.platform.startsWith("Mac")
 const mainPlaces = ["home", ...Object.keys(kindsMap), "settings"]
 
 function App() {
+  const [welcome, setWelcome] = useState(
+    () => desktop && localStorage.getItem("license-accepted") !== licenseVersion,
+  )
   const [catalog, renderCatalog] = useState<Catalog>(empty)
   const current = useRef(catalog)
   const [loaded, setLoaded] = useState(false),
     [failure, setFailure] = useState("")
   const [error, setError] = useState(""),
     [busy, setBusy] = useState("")
+  const nativeError = useNativeError(error, () => setError(""))
   const [page, setPage] = useState("home"),
     [sidebar, setSidebar] = useState(true)
   const [section, setSection] = useState<SettingsSection>("general")
-  const [search, setSearch] = useState(""),
-    [groupsByPage, setGroups] = useState<Record<string, string>>({})
-  const [selected, select] = useState<string[]>([]),
-    [draft, setDraft] = useState<Draft>()
-  const [importing, setImporting] = useState(false),
+  const [searches, setSearches] = useState<Record<string, string>>({})
+  const [groupsByPage, setGroups] = useState<Record<string, string>>(() => ({
+    home: localStorage.getItem("home-group") || "",
+  }))
+  const [selection, setSelection] = useState<Record<string, string[]>>({})
+  const [draft, setDraft] = useState<Draft>()
+  const [newIdentityId, setNewIdentityId] = useState<string>()
+  const [identityVisited, setIdentityVisited] = useState(false)
+  const pendingEdits = useRef<string[]>([])
+  const [picking, setPicking] = useState(false)
+  const hostMenu = useMenu()
+  const [importing, setImporting] = useState<"ssh" | "tamio">(),
     [menu, setMenu] = useState<Host>()
   const [snippet, run] = useState<Snippet>()
   const [shells, setShells] = useState<Shell[]>([]),
@@ -97,7 +112,7 @@ function App() {
   const quitting = useRef(false)
   const prefs = usePreferences()
   const [background, setBackground] = useState(desktop)
-  const readings = useMetrics(catalog, prefs.monitor, background, touch)
+  const readings = useMetrics(catalog, prefs.monitor && !welcome, background, touch)
   const metrics = prefs.monitor && !background ? readings : {}
   const clipboard = useCopy()
   const { ask, confirm, dialog } = useQuestions()
@@ -107,7 +122,7 @@ function App() {
   }
   const forwards = useForwards(report)
   useTray(catalog, readings, shells, !background && shells.some((s) => s.id === page))
-  useUpdateChecks(loaded)
+  useUpdateChecks(loaded && !welcome)
   const owners = ownersFor(catalog, shells, files, monitors)
   const owner = owners.find((o) => o.routes.some((r) => r.id === page))
   const selectedShell = shells.find((s) => s.id === page)
@@ -115,26 +130,57 @@ function App() {
   const manage = Object.hasOwn(kindsMap, page)
   const kind = manage ? (page as Kind) : "host"
   const items: Item[] = catalog[kindsMap[kind]]
+  const search = searches[page] || ""
   const groups = main
-    ? [...new Set(items.map((item) => ("group" in item ? item.group : "")).filter(Boolean))].sort((a, b) =>
-        a.localeCompare(b),
-      )
+    ? [...new Set(items.map((item) => ("group" in item ? item.group : "")).filter(Boolean))]
     : []
+  if (kind === "snippet") groups.sort()
+  else groups.sort(byName)
   const group = groups.includes(groupsByPage[page]) ? groupsByPage[page] : ""
+  const identityList = useMemo(() => {
+    const selectedGroup = groupsByPage.identity
+    const restrictGroup = selectedGroup && catalog.identities.some((item) => item.group === selectedGroup)
+    return catalog.identities.filter(
+      (item) =>
+        (!restrictGroup || item.group === selectedGroup) && matchesIdentity(item, searches.identity || ""),
+    )
+  }, [catalog.identities, groupsByPage.identity, searches.identity])
+  useEffect(() => {
+    if (!loaded || !groupsByPage.home) return
+    if (catalog.hosts.some((h) => h.group === groupsByPage.home)) return
+    localStorage.removeItem("home-group")
+    setGroups((old) => ({ ...old, home: "" }))
+  }, [catalog.hosts, loaded, groupsByPage.home])
   const filtered = items.filter((item) => {
     if (group && "group" in item && item.group !== group) return false
-    if (!search.trim()) return true
+    const term = search.trim().toLocaleLowerCase()
+    if (!term) return true
     if ("address" in item) return matchesHost(item, search)
-    const linked = "host" in item ? catalog.hosts.find((h) => h.id === item.host) : undefined
-    const haystack = [...Object.values(item), linked?.name, linked?.address, forwards.boundPorts[item.id]]
-      .join(" ")
-      .toLowerCase()
-    return search
-      .toLowerCase()
-      .trim()
-      .split(/\s+/)
-      .every((word) => haystack.includes(word))
+    if ("auth" in item) return matchesIdentity(item, search)
+    if ("code" in item)
+      return [item.name, item.code, item.group, item.comment].some((field) =>
+        field?.toLocaleLowerCase().includes(term),
+      )
+    const linked = catalog.hosts.find((h) => h.id === item.host)
+    return [
+      forwardLabel(item),
+      linked?.name,
+      linked?.address,
+      item.destination,
+      item.listen,
+      item.port,
+      forwards.boundPorts[item.id],
+    ].some((field) => field != null && String(field).toLocaleLowerCase().includes(term))
   })
+  const visible = new Set(filtered.map(({ id }) => id))
+  const selected = (selection[page] ?? []).filter((id) => visible.has(id))
+  function select(ids: string[]) {
+    setSelection((old) => ({ ...old, [page]: ids }))
+  }
+  // Do not resurrect a selection that was hidden by a filter or removed by sync.
+  useEffect(() => {
+    if (selection[page]?.length > selected.length) select(selected)
+  }, [page, search, group, catalog, selection])
 
   function setCatalog(data: Catalog) {
     if ((data.generation ?? 0) < (current.current.generation ?? 0)) return
@@ -218,35 +264,40 @@ function App() {
   function go(next: string) {
     if (mainPlaces.includes(next)) lastPlace.current = next
     else setRecent((old) => [next, ...old.filter((id) => id !== next)])
+    if (next === "identity") setIdentityVisited(true)
     setPage(next)
-    setSearch("")
-    select([])
   }
 
   function changeSearch(value: string) {
-    select([])
-    setSearch(value)
+    setSearches((prev) => ({ ...prev, [page]: value }))
   }
   function groupBy(value: string) {
-    select([])
+    if (page === "home") localStorage.setItem("home-group", value)
     setGroups((prev) => ({ ...prev, [page]: value }))
   }
   function toggleSidebar() {
     setSidebar((open) => !open)
   }
   function about() {
+    window.dispatchEvent(new CustomEvent("settings-section", { detail: "about" }))
     setSection("about")
     go("settings")
   }
   function create() {
-    const initial = kind === "host" ? { group, ...(search ? quick(search) : undefined) } : undefined
+    const initial = kind === "host" ? { group } : undefined
     setDraft({ kind, initial })
+  }
+  function closeDraft() {
+    while (pendingEdits.current.length) {
+      const id = pendingEdits.current.shift()
+      const item = current.current.hosts.find((host) => host.id === id && host.auth === "pending")
+      if (item) return setDraft({ kind: "host", item })
+    }
+    setDraft(undefined)
   }
   function done(next: Catalog, open?: Host) {
     setCatalog(next)
-    setDraft(undefined)
-    groupBy("")
-    changeSearch("")
+    closeDraft()
     if (open) enable(open, () => shell(open))
   }
   async function editBackground(kind: string, data: unknown) {
@@ -255,6 +306,7 @@ function App() {
     setCatalog(next.generation != null || before === current.current ? next : await load())
   }
   function setPin(host: Host, pinned = !host.pinned) {
+    if (pinned && !canPinHost(catalog, host)) return report("Set up login")
     void editBackground("pin", { id: host.id, pinned }).catch(report)
   }
 
@@ -375,7 +427,7 @@ function App() {
     if (id) go(id)
     else if (o.host) {
       const h = o.host
-      if (tool === "terminal") enable(h, () => shell(h, { force: true }))
+      if (tool === "terminal") enable(h, () => shell(h))
       if (tool === "files") showFiles(h)
       if (tool === "monitor") monitor(h)
     }
@@ -388,15 +440,8 @@ function App() {
       return
     }
     const route = o.routes.find((r) => r.id === (id ?? lastSession(o, recent, "terminal")))
-    if (route?.shell && !canReconnect(route.shell)) return report("Server changed.")
-    enable(host, () =>
-      shell(host, {
-        force: true,
-        directory: route?.shell?.directory,
-        container: route?.shell?.container,
-        account: route?.shell?.binding?.account,
-      }),
-    )
+    if (!route?.shell || !canReconnect(route.shell)) return report("Server changed.")
+    enable(host, () => shell(host, { force: true, account: route.shell?.binding?.account }))
   }
   function canReconnect(s: Shell) {
     if (!s.host) return true
@@ -443,10 +488,22 @@ function App() {
         : { ...old, [h]: { path, account, serial: (old[h]?.serial ?? 0) + 1 } },
     )
   }
-  function duplicate(item: Item) {
+  async function duplicate(item: Item) {
     const type: Kind =
       "address" in item ? "host" : "code" in item ? "snippet" : "destination" in item ? "forward" : "identity"
-    const name = copyName(catalog[kindsMap[type]], item.name, t("copy"))
+    if (
+      "address" in item &&
+      !(await confirm(() => ({
+        title: t("Duplicate Server?"),
+        body: displayName(item),
+        label: t("Duplicate"),
+      })))
+    )
+      return
+    const name =
+      type === "forward"
+        ? item.name
+        : copyName(catalog[kindsMap[type]], item.name, type === "host" ? "copy" : t("copy"))
     void edit("copy" + type, { id: item.id, newId: crypto.randomUUID(), name })
       .then(done)
       .catch(report)
@@ -466,14 +523,48 @@ function App() {
       void removeServers(items).catch(report)
       return
     }
+    const item = items[0]
+    if ("auth" in item && !("address" in item)) {
+      const users = catalog.hosts.filter((h) => h.auth === "identity" && h.identity === item.id)
+      ask(() => ({
+        title: t("Delete") + " · " + identityName(item, t),
+        label: t("Delete"),
+        danger: true,
+        body: users.length
+          ? [t("These servers will need a new sign-in method."), ...users.map((h) => displayName(h))].join(
+              "\n",
+            )
+          : identityName(item, t),
+        act: () =>
+          void edit("removeidentity", {
+            id: item.id,
+            name: item.name,
+            hosts: users.map((h) => ({
+              id: h.id,
+              name: h.name,
+              username: h.username,
+              endpoint: endpoint(h),
+            })),
+          })
+            .then(done)
+            .catch(report),
+      }))
+      return
+    }
     ask(() => ({
       title: t("Delete") + (items.length > 1 ? " · " + items.length : ""),
       label: t("Delete"),
       danger: true,
-      body: items.map((item) => ("address" in item ? displayName(item) : item.name)).join("\n"),
+      body: items
+        .map((item) =>
+          "destination" in item
+            ? forwardDescription(item, forwards.boundPorts[item.id], prefs.redact !== "none", t)
+            : item.name,
+        )
+        .join("\n"),
       act: () =>
         void (async () => {
-          for (const item of items) if (forwards.active[item.id]) await forwards.stop(item.id)
+          for (const item of items) if ("destination" in item) await forwards.stop(item.id)
           done(await edit("delete", items[0].id))
         })().catch(report),
     }))
@@ -493,7 +584,7 @@ function App() {
       )
     const ok = await confirm(() => ({
       title: t("Delete") + (selected.length > 1 ? " · " + selected.length : ""),
-      label: rules.length ? t("Delete Servers and Forwards") : t("Delete"),
+      label: t("Delete"),
       danger: true,
       body: [
         selected.map((h) => displayName(h)).join("\n"),
@@ -506,11 +597,9 @@ function App() {
         affected ? t("Active file transfers involving these servers will be cancelled.") : "",
         rules.length
           ? [
-              t(
-                "These port forwards will also be deleted. To keep a rule, assign it to another server first.",
-              ),
+              t("These port forwards will stop. Choose another server to use them again."),
               ...rules.map((f) =>
-                [f.name, t(f.remote ? "Remote" : "Local"), String(f.listen)].filter(Boolean).join(" · "),
+                forwardDescription(f, forwards.boundPorts[f.id], prefs.redact !== "none", t),
               ),
             ].join("\n")
           : "",
@@ -549,6 +638,7 @@ function App() {
       if (active && !another) return go(active)
       if (
         active &&
+        prefs.confirmClose &&
         !(await confirm(() => ({
           title: t("Open another terminal?"),
           body: t("{server} already has a terminal open.").replace("{server}", displayName(h)),
@@ -556,7 +646,7 @@ function App() {
         })))
       )
         return
-      if (await ensureVerified(h)) shell(h)
+      if (await ensureVerified(h)) shell(h, { force: another })
     } finally {
       opening.current.delete(h.id)
     }
@@ -581,7 +671,10 @@ function App() {
     open: (h) => void openTerminal(h),
     files: showFiles,
     monitor,
-    more: setMenu,
+    more: (h, event) => {
+      setMenu(h)
+      hostMenu.show(event, h.id)
+    },
     enable,
     container: (h, container, source) =>
       enable(h, () => {
@@ -597,39 +690,47 @@ function App() {
         shell(h, { container, force: true, account: source.account })
       }),
     openMany: async (hosts) => {
-      for (const h of hosts) if (h.auth !== "pending") await openTerminal(h, true)
-      const pending = hosts.find((h) => h.auth === "pending")
-      if (pending) setDraft({ kind: "host", item: pending })
+      for (const h of hosts) if (h.auth !== "pending") await openTerminal(h)
+      pendingEdits.current = hosts.filter((h) => h.auth === "pending").map((h) => h.id)
+      if (pendingEdits.current.length) closeDraft()
     },
     removeMany: remove,
   }
 
-  async function closeSessions(ids: string[]) {
+  async function closeSessions(ids: string[], selectedRows?: number) {
     const closing = new Set(ids)
-    const transfers = files.filter((id) => closing.has(fileRoute(id)) && hasActiveTransfers(id))
+    const transfers = files.some((id) => closing.has(fileRoute(id))) && hasActiveTransfers()
     const live = shells.some((s) => closing.has(s.id) && states[s.id] !== "ended")
-    if (transfers.length || (prefs.confirmClose && live)) {
+    const destinations = owners
+      .filter((o) => o.routes.some((route) => closing.has(route.id)))
+      .map((o) => (o.host ? displayName(o.host) : t("Local Terminal")))
+    const count = selectedRows ?? closing.size
+    if (transfers || (prefs.confirmClose && (closing.size > 1 || live))) {
       const ok = await confirm(() => ({
-        title: t(ids.length > 1 ? "Close selected sessions?" : "Close this session?"),
-        body: transfers.length
-          ? t("Closing will cancel the active transfers in these file views.")
-          : t("The terminal connection will close. Running programs may stop."),
+        title: count > 1 ? t("Close selected sessions?") + " · " + count : t("Close this session?"),
+        body: [
+          destinations.join(", "),
+          live && t("The terminal connection will close. Running programs may stop."),
+          transfers &&
+            t("File transfers will continue in the background. Open any file view to check progress."),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
         label: t("Close"),
         danger: true,
       }))
       if (!ok) return
     }
-    for (const id of transfers) cancelTransfers(id)
     finishClose(closing)
   }
   function finishClose(closing: Set<string>) {
-    const next = fallbackPage(page, closing, owners, recent, lastPlace.current)
+    const next = fallbackPage(page, closing, lastPlace.current)
     setShells((old) => old.filter((s) => !closing.has(s.id)))
     setFiles((old) => old.filter((id) => !closing.has(fileRoute(id))))
     setMonitors((old) => old.filter((id) => !closing.has(monitorRoute(id))))
     setStates((old) => without(old, closing))
     setTitles((old) => without(old, closing))
-    setRecent((old) => old.filter((id) => !closing.has(id)))
+    setRecent((old) => recentAfterClose(owners, old, closing))
     if (next !== page) go(next)
   }
   async function requestQuit() {
@@ -637,8 +738,7 @@ function App() {
     quitting.current = true
     try {
       const transfers = hasActiveTransfers()
-      const live =
-        shells.some((s) => states[s.id] !== "ended") || Object.keys(forwards.active).length > 0 || !!snippet
+      const live = shells.length > 0 || Object.keys(forwards.active).length > 0 || !!snippet
       if (
         (transfers || (prefs.confirmClose && live)) &&
         !(await confirm(() => ({
@@ -657,6 +757,8 @@ function App() {
         await stopTransfersForQuit()
         setBusy("")
       }
+      checkTransferRecovery()
+      await prepareUpdateOnQuit()
       await call("quit_app")
     } catch (e) {
       report(e)
@@ -666,18 +768,26 @@ function App() {
   }
 
   function navigate(action: string) {
+    if (action.startsWith("pin:") || action.startsWith("unpin:")) {
+      const h = current.current.hosts.find((h) => h.id === action.split(":")[1])
+      if (h) setPin(h, action.startsWith("pin:"))
+      return
+    }
     const modal = topDialog()
     if (modal) {
       if (action === "close" || action === "close-window")
         modal.dispatchEvent(new Event("cancel", { cancelable: true }))
       return
     }
+    if (action === "settings") {
+      setSection("general")
+      window.dispatchEvent(new CustomEvent("settings-section", { detail: "general" }))
+    }
     if (mainPlaces.includes(action)) return go(action)
     switch (action) {
       case "about":
         return about()
       case "updates":
-        flushSync(about)
         void checkForUpdates()
         return
       case "terminal":
@@ -685,8 +795,7 @@ function App() {
       case "new-server":
         return setDraft({ kind: "host" })
       case "open-terminals":
-        flushSync(() => go("host"))
-        window.dispatchEvent(new Event("open-terminals"))
+        setPicking(true)
         return
       case "toggle-sidebar":
         return toggleSidebar()
@@ -708,9 +817,8 @@ function App() {
     if (name === "session" && shells.some((s) => s.id === id)) return go(id)
     const h = current.current.hosts.find((h) => h.id === id)
     if (!h) return
-    if (name === "host") act.open(h)
+    if (name === "host") void openTerminal(h, true)
     if (name === "monitor") monitor(h)
-    if (name === "pin" || name === "unpin") setPin(h, name === "pin")
   }
 
   useEffect(() => {
@@ -718,9 +826,11 @@ function App() {
       if (e.defaultPrevented || e.isComposing || document.querySelector("dialog[open]")) return
       const target = e.target as Element
       if (e.key === "Escape" && main && page !== "settings") {
-        changeSearch("")
+        if (target?.closest(".search")) changeSearch("")
+        else if (!target?.closest("input,textarea,select,[contenteditable=true]")) select([])
         return
       }
+      if (mac && e.ctrlKey && !e.metaKey) return
       const cmd = e.metaKey || e.ctrlKey
       if (
         (page === "home" || page === "host") &&
@@ -749,24 +859,25 @@ function App() {
   const hosts = catalog.hosts
   return (
     <main className={"layout" + (sidebar ? "" : " collapsed")}>
-      {sidebar && (
-        <Sidebar
-          page={page}
-          catalog={catalog}
-          groups={owners}
-          go={go}
-          recent={recent}
-          titles={titles}
-          states={states}
-          canReconnect={canReconnect}
-          toggle={toggleSidebar}
-          selectTool={selectTool}
-          close={closeSessions}
-          duplicate={duplicateShell}
-          local={() => shell()}
-          updates={about}
-        />
-      )}
+      <UpdateDialog />
+      <Sidebar
+        collapsed={!sidebar}
+        failed={!!failure && !loaded}
+        page={page}
+        catalog={catalog}
+        groups={owners}
+        go={go}
+        recent={recent}
+        titles={titles}
+        states={states}
+        canReconnect={canReconnect}
+        toggle={toggleSidebar}
+        selectTool={selectTool}
+        close={closeSessions}
+        duplicate={duplicateShell}
+        local={() => shell()}
+        updates={checkForUpdates}
+      />
       <div className="main">
         {page !== "settings" && (
           <WorkspaceToolbar
@@ -790,23 +901,22 @@ function App() {
             openMany={act.openMany}
             search={search}
             changeSearch={changeSearch}
-            showImport={() => setImporting(true)}
+            showImport={() => setImporting("ssh")}
             create={create}
-            enter={() => {
-              if (kind === "host" && search) {
-                if (filtered.length === 1) act.open(filtered[0] as Host)
-                else if (quick(search)) create()
-              }
-            }}
           />
         )}
         {failure && (
           <div className="error">
             {failure} <button onClick={reload}>{t("Retry")}</button>
+            {!loaded && <VaultRecovery reload={reload} />}
           </div>
         )}
+        {loaded && <TemporaryVaultNotice catalog={catalog} />}
         {loaded && page === "home" && (
           <Home
+            search={search}
+            group={group}
+            edit={(item) => setDraft({ kind: "host", item })}
             hosts={filtered as Host[]}
             act={act}
             selected={selected}
@@ -817,7 +927,30 @@ function App() {
             create={create}
           />
         )}
-        {loaded && manage && (
+        {loaded && identityVisited && (
+          <div hidden={page !== "identity"} className="identityPage">
+            <Manage
+              kind="identity"
+              newIdentityId={newIdentityId}
+              list={identityList}
+              catalog={catalog}
+              act={act}
+              metrics={metrics}
+              newItem={() => setDraft({ kind: "identity" })}
+              filtered={catalog.identities.length > 0}
+              change={(item) => setDraft({ kind: "identity", item })}
+              remove={(item) => remove([item])}
+              duplicate={duplicate}
+              selected={[]}
+              select={select}
+              done={setCatalog}
+              run={run}
+              toggle={toggle}
+              active={forwards.active}
+            />
+          </div>
+        )}
+        {loaded && manage && kind !== "identity" && (
           <Manage
             kind={kind}
             list={filtered}
@@ -844,7 +977,7 @@ function App() {
             <SettingsPage
               catalog={catalog}
               update={setCatalog}
-              onImport={() => setImporting(true)}
+              onImport={() => setImporting("tamio")}
               ask={ask}
               report={report}
               section={section}
@@ -902,7 +1035,8 @@ function App() {
                   key={[endpoint(host), host.username, pin].join("/")}
                   host={host}
                   onContainer={act.container}
-                  onReady={() => touch(host)}
+                  active={!background && page === monitorRoute(id)}
+                  onReady={(banner) => touch(host, banner)}
                 />
               ) : (
                 <div className="empty">
@@ -921,24 +1055,34 @@ function App() {
       {draft && (
         <Editor
           draft={draft}
+          onIdentityCreated={setNewIdentityId}
           catalog={catalog}
           done={done}
-          close={() => setDraft(undefined)}
+          close={closeDraft}
           onCatalogChange={setCatalog}
           startForward={startForward}
           boundPort={draft.item ? forwards.boundPorts[draft.item.id] : undefined}
         />
       )}
-      {importing && <Import catalog={catalog} done={done} close={() => setImporting(false)} />}
+      {picking && <TerminalPicker hosts={hosts} openMany={act.openMany} close={() => setPicking(false)} />}
+      {importing && (
+        <Import
+          initialSource={importing === "ssh" ? "ssh" : undefined}
+          catalog={catalog}
+          done={done}
+          close={() => setImporting(undefined)}
+        />
+      )}
       {menu && (
         <HostActions
+          menu={hostMenu}
           host={menu}
           act={act}
           close={() => setMenu(undefined)}
           forget={catalog.known[endpoint(menu)] ? () => forget(menu) : undefined}
           existing={preferred(menu)}
           go={go}
-          newTerminal={() => enable(menu, () => shell(menu, { force: true }))}
+          newTerminal={() => void openTerminal(menu, true)}
           copy={clipboard.copy}
           copySSH={clipboard.copySSH}
           pin={setPin}
@@ -955,6 +1099,7 @@ function App() {
           close={() => run(undefined)}
         />
       )}
+      {welcome && !background && <Welcome accept={() => setWelcome(false)} />}
       {clipboard.notice}
       {dialog}
       {busy && (
@@ -962,7 +1107,7 @@ function App() {
           {busy}
         </div>
       )}
-      {error && (
+      {error && !nativeError && (
         <Modal title="TamioX" close={() => setError("")}>
           <p className="message">{error}</p>
           <footer>

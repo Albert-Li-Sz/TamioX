@@ -89,6 +89,8 @@ struct Grant {
     client: String,
     source: String,
     fingerprint: String,
+    #[serde(default)]
+    superseded: bool,
     #[serde(skip)]
     expires: Option<(Instant, u64)>,
 }
@@ -99,6 +101,7 @@ impl Grant {
     }
     fn matches(&self, request: &Request, source: &Origin) -> bool {
         request.remember
+            && !self.superseded
             && self.client == request.client
             && self.source == source.source
             && Some(&self.fingerprint) == source.fingerprint.as_ref()
@@ -186,6 +189,7 @@ impl Settings {
             client: request.client.clone(),
             source: pending.origin.source.clone(),
             fingerprint,
+            superseded: false,
             expires,
         });
         Ok(Permit::Grant(id))
@@ -277,6 +281,24 @@ impl Live {
         call.input_closed.store(true, Ordering::Release);
         self.remove(&call.id)
     }
+    // Only a verified process at the same path can retire an old version.
+    // Rolling a client back later must not silently reinstate its grant.
+    fn observe_origin(&mut self, db: &Store, origin: &Origin) -> Result<bool> {
+        let (Some(settings), Some(image)) = (&mut self.settings, &origin.fingerprint) else {
+            return Ok(false);
+        };
+        let mut updated = false;
+        for grant in &mut settings.grants {
+            if !grant.superseded && grant.source == origin.source && grant.fingerprint != *image {
+                grant.superseded = true;
+                updated = true;
+            }
+        }
+        if updated {
+            settings.save(db)?;
+        }
+        Ok(updated)
+    }
     fn status(&self) -> Value {
         let grants: Vec<_> = self
             .settings
@@ -286,13 +308,18 @@ impl Live {
             .map(|grant| {
                 json!({
                     "id":grant.id,"client":grant.client,"source":grant.source,
+                    "superseded":grant.superseded,
                     "expiresAt":grant.expires.map(|(_, epoch)| epoch)
                 })
             })
             .collect();
+        let mut pending = self.pending.iter().filter(|p| !p.expired());
+        let first = pending.next();
         json!({
             "enabled":self.enabled(), "running":self.running, "error":self.error,
-            "request":self.pending.iter().find(|p| !p.expired()).map(|p| &p.request),
+            "request":first.map(|p| &p.request),
+            "remainingMs":first.map(|p| p.deadline.saturating_duration_since(Instant::now()).as_millis() as u64),
+            "queued":pending.count(),
             "grants":grants, "executable":transport::executable()
         })
     }
@@ -453,19 +480,58 @@ impl Permit {
                     .settings
                     .iter()
                     .flat_map(|s| &s.grants)
-                    .any(|g| g.id == *id && g.active()),
+                    .any(|g| g.id == *id && !g.superseded && g.active()),
             }
     }
 }
 
-fn approve(app: &AppHandle, call: &Arc<Call>, origin: &Origin, request: Request) -> Option<Permit> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Declined,
+    TimedOut,
+    Cancelled,
+    Revoked,
+}
+impl Refusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Declined => "Declined",
+            Self::TimedOut => "Timed out",
+            Self::Cancelled => "Cancelled",
+            Self::Revoked => "Authorization revoked",
+        }
+    }
+}
+
+fn wait_for_decision(
+    receive: mpsc::Receiver<Option<Permit>>,
+    deadline: Instant,
+    call: &Call,
+) -> Result<Permit, Refusal> {
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Some(permit)) => Ok(permit),
+        Ok(None) => Err(Refusal::Declined),
+        Err(_) if call.cancelled() || call.input_closed.load(Ordering::Acquire) => {
+            Err(Refusal::Cancelled)
+        }
+        Err(_) if Instant::now() >= deadline => Err(Refusal::TimedOut),
+        Err(_) => Err(Refusal::Cancelled),
+    }
+}
+
+fn approve(
+    app: &AppHandle,
+    call: &Arc<Call>,
+    origin: &Origin,
+    request: Request,
+) -> Result<Permit, Refusal> {
     let state = app.state::<Agent>();
     let (answer, receive) = mpsc::channel();
     let deadline = Instant::now() + Duration::from_secs(120);
     let first = {
         let mut live = state.lock();
         if !live.accepts(call) {
-            return None;
+            return Err(Refusal::Cancelled);
         }
         if let Some(grant) = live
             .settings
@@ -473,10 +539,10 @@ fn approve(app: &AppHandle, call: &Arc<Call>, origin: &Origin, request: Request)
             .flat_map(|s| &s.grants)
             .find(|g| g.matches(&request, origin))
         {
-            return Some(Permit::Grant(grant.id.clone()));
+            return Ok(Permit::Grant(grant.id.clone()));
         }
         if call.input_closed.load(Ordering::Acquire) {
-            return None;
+            return Err(Refusal::Cancelled);
         }
         let first = live.pending.is_empty();
         live.pending.push_back(Pending {
@@ -498,9 +564,7 @@ fn approve(app: &AppHandle, call: &Arc<Call>, origin: &Origin, request: Request)
     {
         crate::desktop::show(app);
     }
-    let permit = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or(None);
+    let permit = wait_for_decision(receive, deadline, call);
     if state.lock().remove(&call.id) {
         changed(app);
     }
@@ -532,7 +596,11 @@ fn execute(
         readable(&plan.detail) && label(&plan.summary) && plan.targets.iter().all(|s| label(s)),
         "Invalid request"
     );
-    let client_name = secrets.log(client);
+    let client_name = secrets.log(if client.is_empty() {
+        "Unnamed MCP client"
+    } else {
+        client
+    });
     let source = secrets.clean(origin.source.clone());
     let request = Request {
         id: call.id.clone(),
@@ -562,24 +630,42 @@ fn execute(
     let log = Log::start(db, &request, &plan, &secrets).context("Could not record activity")?;
     catalog_changed(app);
     let permit = approve(app, &call, origin, request);
-    let active = || {
-        permit
-            .as_ref()
-            .is_some_and(|p| p.valid(&state.lock(), &call))
-    };
+    let active = || permit.as_ref().is_ok_and(|p| p.valid(&state.lock(), &call));
     let approved = active();
     let result = if approved {
-        plan.execute(app, &vault, &call.id, &active)
-            .map(|mut result| {
-                secrets.filter(&mut result);
-                result
+        let outcome = plan.execute(app, &vault, &call.id, args, &active);
+        // The user may have saved additional credentials during approval
+        // or execution. Mask both old and new values before logging replies.
+        db.snapshot()
+            .map_err(|_| anyhow::anyhow!("Vault unavailable"))
+            .and_then(|current| {
+                let latest = Secrets::new(&current, args);
+                outcome
+                    .map(|mut result| {
+                        secrets.filter(&mut result);
+                        latest.filter(&mut result);
+                        result
+                    })
+                    .map_err(|e| latest.error(secrets.error(e)))
             })
-            .map_err(|e| secrets.error(e))
     } else {
-        Err(anyhow::anyhow!("Declined or expired"))
+        let refusal = permit.as_ref().err().copied().unwrap_or_else(|| {
+            if call.cancelled() {
+                Refusal::Cancelled
+            } else {
+                Refusal::Revoked
+            }
+        });
+        Err(anyhow::anyhow!(refusal.message()))
     };
-    log.finish(db, &result, approved, &secrets, args)
-        .context("Could not update activity")?;
+    log.finish(
+        db,
+        &result,
+        matches!(permit, Err(Refusal::Declined)),
+        &secrets,
+        args,
+    )
+    .context("Could not update activity")?;
     catalog_changed(app);
     result
 }
@@ -658,6 +744,124 @@ mod tests {
         assert!(!live.status().to_string().contains("test-image"));
         live.revoke(&db, &grant.id)?;
         assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn updated_program_retires_only_grants_for_its_old_image() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, rx) = pending("v1");
+        let mut origin = entry.origin.clone();
+        live.pending.push_back(entry);
+        live.decide(&db, "v1", Decision::Always)?;
+        let permit = rx.recv()?.context("Missing permit")?;
+        assert!(!live.observe_origin(&db, &Origin::default())?);
+        assert!(!live.observe_origin(&db, &origin)?);
+        assert!(permit.valid(&live, &Call::new(0)));
+        origin.fingerprint = Some("new-image".into());
+        assert!(live.observe_origin(&db, &origin)?);
+        assert!(!permit.valid(&live, &Call::new(0)));
+        assert_eq!(live.status()["grants"][0]["superseded"], true);
+        assert!(Settings::read(&db.snapshot()?)?.grants[0].superseded);
+        let (mut next, next_rx) = pending("v2");
+        next.origin = origin;
+        live.pending.push_back(next);
+        live.decide(&db, "v2", Decision::Always)?;
+        assert!(matches!(next_rx.recv()?, Some(Permit::Grant(_))));
+        assert_eq!(live.status()["grants"][0]["superseded"], false);
+        assert_eq!(Settings::read(&db.snapshot()?)?.grants.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn approval_outcomes_distinguish_timeout_withdrawal_and_user_denial() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, rx) = pending("deny");
+        let call = entry.call.clone();
+        let deadline = entry.deadline;
+        live.pending.push_back(entry);
+        let (other, other_rx) = pending("withdraw");
+        let other_call = other.call.clone();
+        live.pending.push_back(other);
+        let status = live.status();
+        assert_eq!(status["queued"], 1);
+        assert_eq!(status["request"]["id"], "deny");
+        assert!((1..=120_000).contains(&status["remainingMs"].as_u64().unwrap()));
+        live.decide(&db, "deny", Decision::Deny)?;
+        assert_eq!(
+            wait_for_decision(rx, deadline, &call).err(),
+            Some(Refusal::Declined)
+        );
+        assert_eq!(live.status()["queued"], 0);
+        assert!(live.close_input(&other_call));
+        assert_eq!(
+            wait_for_decision(other_rx, deadline, &other_call).err(),
+            Some(Refusal::Cancelled)
+        );
+        let (timed, timed_rx) = pending("timeout");
+        assert_eq!(
+            wait_for_decision(timed_rx, Instant::now(), &timed.call).err(),
+            Some(Refusal::TimedOut)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_records_the_actual_reason_an_approval_did_not_run() -> Result<()> {
+        let db = Store::memory_store()?;
+        let vault = db.snapshot()?;
+        let args = json!({});
+        let plan = agent_tools::prepare(&vault, "list_hosts", &args)?;
+        let secrets = Secrets::new(&vault, &args);
+        for reason in [
+            Refusal::Declined,
+            Refusal::TimedOut,
+            Refusal::Cancelled,
+            Refusal::Revoked,
+        ] {
+            let (entry, _) = pending(reason.message());
+            let log = Log::start(&db, &entry.request, &plan, &secrets)?;
+            log.finish(
+                &db,
+                &Err(anyhow::anyhow!(reason.message())),
+                reason == Refusal::Declined,
+                &secrets,
+                &args,
+            )?;
+            let saved = db.snapshot()?;
+            let step = saved
+                .catalog
+                .activity
+                .iter()
+                .find(|s| s.id == entry.request.id)
+                .unwrap();
+            assert_eq!(step.outcome, reason.message());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_mcp_drops_hourly_grants_but_keeps_permanent_grants_revocable() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        for (id, decision) in [("hour", Decision::Hour), ("always", Decision::Always)] {
+            let (mut entry, rx) = pending(id);
+            entry.request.client = id.into();
+            live.pending.push_back(entry);
+            live.decide(&db, id, decision)?;
+            assert!(matches!(rx.recv()?, Some(Permit::Grant(_))));
+        }
+        assert_eq!(live.status()["grants"].as_array().unwrap().len(), 2);
+        live.set_enabled(&db, false)?;
+        live.set_enabled(&db, true)?;
+        let status = live.status();
+        let grants = status["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0]["client"], "always");
+        live.revoke(&db, grants[0]["id"].as_str().unwrap())?;
+        assert_eq!(live.status()["grants"], json!([]));
         Ok(())
     }
 

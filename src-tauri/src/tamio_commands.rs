@@ -140,6 +140,15 @@ pub(crate) fn tamio_local_available() -> bool {
 }
 
 #[tauri::command]
+pub(crate) async fn openssh_sources(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Reply<Vec<openssh::SavedSource>> {
+    desktop_only(&window)?;
+    blocking(move || Ok(openssh::saved_sources(&store(&app)?.snapshot()?))).await
+}
+
+#[tauri::command]
 pub(crate) async fn openssh_scan(
     window: WebviewWindow,
     app: AppHandle,
@@ -147,6 +156,7 @@ pub(crate) async fn openssh_scan(
     text: String,
     approved: Vec<PathBuf>,
     system: bool,
+    options: Option<openssh::ScanOptions>,
 ) -> Reply<openssh::Scan> {
     desktop_only(&window)?;
     blocking(move || {
@@ -155,7 +165,14 @@ pub(crate) async fn openssh_scan(
         if let Some((_, scan)) = review.take() {
             scan.cancel();
         }
-        let scan = openssh::scan(path, text, approved, system, &store(&app)?.snapshot()?)?;
+        let scan = openssh::scan_with_options(
+            path,
+            text,
+            approved,
+            system,
+            options.unwrap_or_default(),
+            &store(&app)?.snapshot()?,
+        )?;
         if !scan.token.is_empty() {
             *review = Some((Instant::now(), scan.clone()));
         }
@@ -254,8 +271,8 @@ pub(crate) async fn tamio_preview(
         app.state::<Imports>().preview(|| {
             let options = options.unwrap_or_default();
             let data = match source.as_str() {
-                "local" => tamio_source::load_local(options.allow_legacy)?,
-                "sync" => tamio_sync::load_file(&path, &password)?,
+                "local" => tamio_source::load_local(&options)?,
+                "sync" => tamio_sync::load_selected(&path, &password, &options)?,
                 _ => anyhow::bail!("Invalid Tamio data."),
             };
             drop(password);

@@ -6,316 +6,38 @@ use crate::{
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
 use ssh2::Session;
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{mpsc::RecvTimeoutError, Arc, Condvar, Mutex, Weak},
+    collections::HashSet,
+    sync::{Arc, Condvar, Mutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{ipc::Channel, AppHandle, Manager};
 
-// Take both readings on the server so SSH round trips do not inflate the interval.
-// Every optional tool has its own record type. Never evaluate os-release as code.
-const SAMPLE: &str = r#"
-export LC_ALL=C
-printf 'hostname=%s\n' "$(uname -n)"
-case "$(uname -s)" in
-Linux)
-  printf 'os=Linux\n'
-  if [ -r /etc/os-release ]; then
-    awk '/^PRETTY_NAME=/{sub(/^PRETTY_NAME="/,"");sub(/^PRETTY_NAME=/,"");sub(/"$/,"");print "os=" $0;exit}' /etc/os-release
-  fi
-  counters() {
-    awk '{print "sample=" $1}' /proc/uptime
-    awk '/^cpu[0-9]* / {print "ticks=" $1,$2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat
-    awk 'NR>2 {sub(/:/," "); print "net=" $1,$2,$10}' /proc/net/dev
-  }
-  counters
-  sleep 1
-  counters
-  awk '{print "load=" $1 "\nload5=" $2 "\nload15=" $3}' /proc/loadavg
-  awk '/^MemTotal:/ {print "ram=" $2}
-       /^MemFree:/ {print "ramFree=" $2}
-       /^(Buffers|Cached|SReclaimable):/ {c+=$2}
-       /^Shmem:/ {c-=$2}
-       /^SwapTotal:/ {print "swap=" $2}
-       /^SwapFree:/ {print "swapFree=" $2}
-       END {printf "ramCache=%.0f\n",(c>0?c:0)}' /proc/meminfo
-  if [ -r /proc/net/snmp ]; then
-    awk '/^Tcp:/ && $2=="RtoAlgorithm" {for(i=2;i<=NF;i++) k[$i]=i; next}
-         /^Tcp:/ {for (s in k) if (s~/^(ActiveOpens|PassiveOpens|AttemptFails|OutSegs|RetransSegs)$/) print s "=" $(k[s])}' /proc/net/snmp
-  fi
-  ;;
-Darwin)
-  printf 'os=macOS %s\ncores=%s\n' "$(sw_vers -productVersion)" "$(sysctl -n hw.ncpu)"
-  counters() {
-    printf 'sample=%s\n' "$(date +%s)"
-    netstat -ibn | awk 'NR==1 {for(i=1;i<=NF;i++) col[$i]=i-NF}
-      $3~/^<Link/ && ("Ibytes" in col) && ("Obytes" in col) {print "net=" $1,$(NF+col["Ibytes"]),$(NF+col["Obytes"])}'
-  }
-  counters
-  top -l 2 -s 1 -n 0 | awk '/CPU usage/ {gsub(/%/,""); u=$3; s=$5; i=$7}
-     END {if(i!="") print "cpuUser=" u "\ncpuSystem=" s "\ncpuIdle=" i "\ncpu=" 100-i}'
-  counters
-  sysctl -n vm.loadavg | awk '{print "load=" $2 "\nload5=" $3 "\nload15=" $4}'
-  sysctl -n kern.boottime | awk -v now="$(date +%s)" '{print "uptime=" now-$4}'
-  vm_stat | awk -v total="$(sysctl -n hw.memsize)" '
-    NR==1 {p=$8}
-    /^Pages free/ {f=$NF}
-    /^Pages (inactive|speculative)/ {c+=$NF}
-    END {if(p>0)printf "ram=%.0f\nramFree=%.0f\nramCache=%.0f\n", total/1024,f*p/1024,c*p/1024}'
-  sysctl -n vm.swapusage | awk '
-    function kb(x) {return x*(x~/G$/?1048576:x~/M$/?1024:1)}
-    /total/ {printf "swap=%.0f\nswapUsed=%.0f\n",kb($3),kb($6)}'
-  ;;
-*) echo "Unsupported server OS"; exit 1 ;;
-esac
-df -Pk 2>/dev/null | awk 'NR>1 && $1!~/^(tmpfs|devtmpfs|devfs|shm|map|\/dev\/loop[0-9]+)$/ {print "disk=" $0}'
-if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,fan.speed --format=csv,noheader,nounits 2>/dev/null | awk '{print "gpu=" $0}'
-fi
-"#;
+mod operations;
+mod sampling;
+mod transport;
+#[cfg(test)]
+pub(crate) use operations::check_slow_stats;
+use operations::{valid_container, valid_start};
+#[cfg(test)]
+use sampling::parse_metrics;
+#[cfg(test)]
+pub(crate) use sampling::SAMPLE;
+pub(crate) use sampling::{metrics, physical};
+use sampling::{number, Sampler};
+pub(crate) use transport::MonitorConnection;
 
-fn number(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|x| x.is_finite() && *x >= 0.0 && *x <= u64::MAX as f64)
-}
-
-fn cpu_usage(before: &[u64; 8], after: &[u64; 8]) -> Option<[f64; 8]> {
-    let mut delta = [0.; 8];
-    for (i, n) in delta.iter_mut().enumerate() {
-        *n = after[i].saturating_sub(before[i]) as f64;
-    }
-    let total: f64 = delta.iter().sum();
-    (total > 0.).then(|| delta.map(|n| n * 100. / total))
-}
-
-fn physical(name: &str) -> bool {
-    // Counting both ends of a bridge or tunnel would duplicate host traffic.
-    ![
-        "lo", "docker", "veth", "br-", "virbr", "vmnet", "tun", "tap", "wg", "utun", "gif", "stf",
-        "anpi", "awdl", "llw", "bridge", "cni", "flannel", "cali", "kube",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
-}
-
-fn human_size(kib: u64) -> String {
-    let mut n = kib as f64;
-    for unit in ["KiB", "MiB", "GiB", "TiB", "PiB"] {
-        if n < 1024. || unit == "PiB" {
-            return format!("{n:.1} {unit}");
-        }
-        n /= 1024.;
-    }
-    unreachable!()
-}
-
-fn disk(line: &str) -> Option<Value> {
-    // Both filesystem labels and mount points can contain spaces.
-    let (left, mount) = line.split_once('%')?;
-    let mount = mount.trim_start();
-    if !mount.starts_with('/') || mount.starts_with("/System/Volumes/") {
-        return None;
-    }
-    let mut columns = left.split_ascii_whitespace().rev();
-    let percent = columns.next()?.parse::<u32>().ok()?;
-    let _available = columns.next()?.parse::<i64>().ok()?;
-    let used = columns.next()?.parse::<u64>().ok()?;
-    let size = columns.next()?.parse::<u64>().ok()?;
-    (size > 0).then(|| {
-        json!({
-            "mount":mount,"usedPercent":percent,"usedKiB":used,"sizeKiB":size,
-            "used":human_size(used),"size":human_size(size)
-        })
-    })
-}
-
-fn gpu(line: &str) -> Option<Value> {
-    let mut cols = line.rsplitn(6, ',');
-    let fan = number(cols.next()?);
-    let temperature = number(cols.next()?);
-    let total = number(cols.next()?);
-    let used = number(cols.next()?);
-    let utilization = number(cols.next()?);
-    let name = cols.next()?.trim().trim_matches('"');
-    (!name.is_empty() && (total.is_some() || utilization.is_some())).then(|| {
-        json!({
-            "name":name, "utilization":utilization, "memoryUsed":used, "memoryTotal":total,
-            "temperature":temperature, "fan":fan
-        })
-    })
-}
-
-fn parse_metrics(output: &str) -> Result<Value> {
-    let mut data = json!({});
-    let (mut disks, mut gpus, mut cores, mut interfaces) = (vec![], vec![], vec![], vec![]);
-    let mut ticks = HashMap::new();
-    let mut counters = HashMap::new();
-    let (mut first, mut second) = (None, None);
-    let (mut rx, mut tx, mut down, mut up) = (0u64, 0u64, 0., 0.);
-    let mut has_rates = false;
-    for (key, text) in output.lines().filter_map(|line| line.split_once('=')) {
-        match key {
-            "hostname" | "os" if !text.is_empty() => data[key] = json!(text),
-            "cpuUser" | "cpuSystem" | "cpuIdle" | "cpu" | "cores" | "uptime" | "load" | "load5"
-            | "load15" | "ram" | "ramFree" | "ramCache" | "swap" | "swapFree" | "swapUsed"
-            | "ActiveOpens" | "PassiveOpens" | "AttemptFails" | "OutSegs" | "RetransSegs" => {
-                if let Some(n) = number(text) {
-                    data[key] = json!(n);
-                }
-            }
-            "sample" if first.is_none() => first = number(text),
-            "sample" => second = number(text),
-            "ticks" => {
-                let mut cols = text.split_ascii_whitespace();
-                let Some(name) = cols.next() else { continue };
-                let mut now = [0u64; 8];
-                let mut valid = true;
-                for n in &mut now {
-                    if let Some(value) = cols.next().and_then(|v| v.parse().ok()) {
-                        *n = value;
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    continue;
-                }
-                if second.is_none() {
-                    ticks.insert(name, now);
-                    continue;
-                }
-                let Some(parts) = ticks.get(name).and_then(|prev| cpu_usage(prev, &now)) else {
-                    continue;
-                };
-                let used = (100. - parts[3] - parts[4]).clamp(0., 100.);
-                if name == "cpu" {
-                    data["cpu"] = json!(used);
-                    for (k, value) in [
-                        "cpuUser",
-                        "cpuNice",
-                        "cpuSystem",
-                        "cpuIdle",
-                        "cpuWait",
-                        "cpuIrq",
-                        "cpuSoftIrq",
-                        "cpuSteal",
-                    ]
-                    .into_iter()
-                    .zip(parts)
-                    {
-                        data[k] = json!(value);
-                    }
-                } else if let Some(id) =
-                    name.strip_prefix("cpu").and_then(|n| n.parse::<u32>().ok())
-                {
-                    cores.push(json!({"id":id, "usage":used}));
-                }
-            }
-            "net" => {
-                let mut cols = text.split_ascii_whitespace();
-                let (Some(name), Some(received), Some(sent)) = (
-                    cols.next(),
-                    cols.next().and_then(|s| s.parse::<u64>().ok()),
-                    cols.next().and_then(|s| s.parse::<u64>().ok()),
-                ) else {
-                    continue;
-                };
-                let (Some(start), Some(end)) = (first, second) else {
-                    counters.insert(name, (received, sent));
-                    continue;
-                };
-                let rates = counters
-                    .get(name)
-                    .filter(|_| end > start)
-                    .map(|(old_rx, old_tx)| {
-                        (
-                            received.saturating_sub(*old_rx) as f64 / (end - start),
-                            sent.saturating_sub(*old_tx) as f64 / (end - start),
-                        )
-                    });
-                if physical(name) {
-                    rx = rx.saturating_add(received);
-                    tx = tx.saturating_add(sent);
-                    if let Some((r, t)) = rates {
-                        has_rates = true;
-                        down += r;
-                        up += t;
-                    }
-                }
-                interfaces.push(json!({
-                    "name":name,"rx":received,"tx":sent,
-                    "down":rates.map(|v|v.0),"up":rates.map(|v|v.1)
-                }));
-            }
-            "disk" => {
-                if let Some(row) = disk(text) {
-                    if row["mount"] == "/" {
-                        data["capacity"] = row["sizeKiB"].clone();
-                        data["disk"] = row["usedPercent"].clone();
-                    }
-                    disks.push(row);
-                }
-            }
-            "gpu" => gpus.extend(gpu(text)),
-            _ => {}
-        }
-    }
-    if !ticks.is_empty() {
-        data["uptime"] = json!(second);
-        data["cores"] = json!(ticks.keys().filter(|k| **k != "cpu").count());
-    }
-    if let (Some(total), Some(free), Some(cache)) = (
-        data["ram"].as_f64(),
-        data["ramFree"].as_f64(),
-        data["ramCache"].as_f64(),
-    ) {
-        if total > 0. {
-            let used = (total - free - cache).max(0.);
-            data["ramUsed"] = json!(used);
-            data["memory"] = json!(100. * used / total);
-            data["cache"] = json!(100. * cache / total);
-        }
-    }
-    if let (Some(total), Some(free)) = (data["swap"].as_f64(), data["swapFree"].as_f64()) {
-        data["swapUsed"] = json!((total - free).max(0.));
-    }
-    if let (Some(sent), Some(resent)) = (data["OutSegs"].as_f64(), data["RetransSegs"].as_f64()) {
-        if sent > 0. {
-            data["tcpRetrans"] = json!(100. * resent / sent);
-        }
-    }
-    if !interfaces.is_empty() {
-        data["rx"] = json!(rx);
-        data["tx"] = json!(tx);
-    }
-    if has_rates {
-        data["networkDownBytesPerSecond"] = json!(down);
-        data["networkUpBytesPerSecond"] = json!(up);
-    }
-    ensure!(
-        data["cpu"].is_number() || data["memory"].is_number() || !disks.is_empty(),
-        "No monitoring data returned"
-    );
-    data["disks"] = Value::Array(disks);
-    data["interfaces"] = Value::Array(interfaces);
-    data["gpus"] = Value::Array(gpus);
-    data["coreUsage"] = Value::Array(cores);
-    Ok(data)
-}
-
-pub fn metrics(session: &Session) -> Result<Value> {
-    parse_metrics(&ssh::exec(session, SAMPLE)?)
+#[cfg(test)]
+pub(crate) fn basic_metrics(session: &Session) -> Result<String> {
+    Ok(sampling::summary(&Sampler::default().read(session, false)?))
 }
 
 // Each entry belongs to one verified transport. The registry holds only weak
 // references, so a closed stream can never supply a future agent request.
 #[derive(Default)]
-pub(crate) struct LiveMetrics(Mutex<Vec<Weak<LiveSlot>>>);
+pub(crate) struct LiveMetrics(Mutex<Vec<Weak<LiveSlot>>>, transport::Pool);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
@@ -332,12 +54,13 @@ struct LiveSlot {
     host_id: String,
     identity: [u8; 32],
     role: Role,
-    period: Duration,
     state: Mutex<LiveState>,
     changed: Condvar,
 }
 
 struct LiveState {
+    period: Duration,
+    overview: Weak<LiveSlot>,
     active: bool,
     readers: usize,
     expires: Instant,
@@ -345,6 +68,10 @@ struct LiveState {
 }
 
 impl LiveSlot {
+    fn period(&self) -> Duration {
+        self.state.lock().unwrap().period
+    }
+
     fn valid(&self, state: &LiveState, now: Instant) -> bool {
         state.active && (self.role != Role::Lease || now < state.expires)
     }
@@ -379,7 +106,7 @@ impl LiveSlot {
     fn recent<'a>(&self, state: &'a LiveState, now: Instant) -> Option<(&'a Value, u64)> {
         let (at, updated, sample) = state.sample.as_ref()?;
         // Allow an in-flight one-second CPU sample plus normal SSH latency.
-        (now.saturating_duration_since(*at) <= self.period + Duration::from_secs(2))
+        (now.saturating_duration_since(*at) <= state.period + Duration::from_secs(2))
             .then_some((sample, *updated))
     }
 
@@ -427,6 +154,12 @@ impl LiveSlot {
 // requests share one pending reading, including during the initial handshake.
 pub(crate) struct LiveOwner(Arc<LiveSlot>);
 
+enum WatchUpdate {
+    Sample(String),
+    Collect,
+    Stop,
+}
+
 impl Drop for LiveOwner {
     fn drop(&mut self) {
         self.0.close();
@@ -434,13 +167,114 @@ impl Drop for LiveOwner {
 }
 
 impl LiveOwner {
-    pub(crate) fn wait_for_watch(
+    // The inspector and standalone monitor already have the full sample.
+    // A background watch can follow their timestamps without issuing a
+    // second command. Fall back to its own sampler if the stream goes away.
+    fn follow(
         &self,
-        session: &Session,
         rx: &std::sync::mpsc::Receiver<session::Input>,
-        delay: Duration,
+        previous: &mut Option<Instant>,
+    ) -> WatchUpdate {
+        let Some(overview) = self.0.state.lock().unwrap().overview.upgrade() else {
+            return WatchUpdate::Collect;
+        };
+        let started = Instant::now();
+        let mut state = overview.state.lock().unwrap();
+        while state.active {
+            if session::stopped(rx) || !self.0.state.lock().unwrap().active {
+                return WatchUpdate::Stop;
+            }
+            if let Some((at, _, reading)) = &state.sample {
+                if previous.is_none_or(|last| last < *at)
+                    && overview.recent(&state, Instant::now()).is_some()
+                {
+                    *previous = Some(*at);
+                    return WatchUpdate::Sample(sampling::summary(reading));
+                }
+            }
+            let timeout = if previous.is_some() {
+                state.period + FIRST_SAMPLE
+            } else {
+                FIRST_SAMPLE
+            };
+            if started.elapsed() >= timeout {
+                break;
+            }
+            state = overview
+                .changed
+                .wait_timeout(state, Duration::from_millis(250))
+                .unwrap()
+                .0;
+        }
+        drop(state);
+        let mut watch = self.0.state.lock().unwrap();
+        if watch.overview.ptr_eq(&Arc::downgrade(&overview)) {
+            watch.overview = Weak::new();
+        }
+        WatchUpdate::Collect
+    }
+
+    pub(crate) fn stream(
+        &self,
+        session: &MonitorConnection,
+        source: Option<&Value>,
+        rx: &std::sync::mpsc::Receiver<session::Input>,
+        events: &Channel<Event>,
+    ) -> Result<()> {
+        let mut sampler = Sampler::default();
+        let mut previous = None;
+        let failed = |_: &anyhow::Error| {
+            let _ = events.send(Event::Status("sample-error".into()));
+        };
+        while !session::stopped(rx) {
+            if source.is_none() {
+                match self.follow(rx, &mut previous) {
+                    WatchUpdate::Sample(status) => {
+                        events.send(Event::Status(status))?;
+                        sampler = Sampler::default();
+                        continue;
+                    }
+                    WatchUpdate::Stop => break,
+                    WatchUpdate::Collect => previous = None,
+                }
+            }
+            if !self.0.state.lock().unwrap().active {
+                break;
+            }
+            let reading = session
+                .run(|ssh| sampler.read(ssh, source.is_some()))
+                .inspect_err(failed)?;
+            if session::stopped(rx) {
+                return Ok(());
+            }
+            if !self.0.state.lock().unwrap().active {
+                break;
+            }
+            let status = if let Some(source) = source {
+                self.0.publish(&reading);
+                json!({"source":source, "reading":reading}).to_string()
+            } else {
+                sampling::summary(&reading)
+            };
+            events.send(Event::Status(status))?;
+            if !self.wait_for_watch(session, rx).inspect_err(failed)? {
+                break;
+            }
+        }
+        // Credential-only edits cannot be observed from the public catalog.
+        // Ask any still subscribed view to reconnect with the current login.
+        if !self.0.state.lock().unwrap().active {
+            let _ = events.send(Event::Status("sample-error".into()));
+        }
+        Ok(())
+    }
+
+    fn wait_for_watch(
+        &self,
+        session: &MonitorConnection,
+        rx: &std::sync::mpsc::Receiver<session::Input>,
     ) -> Result<bool> {
-        let until = Instant::now() + delay;
+        let finished = Instant::now();
         loop {
             if session::stopped(rx) {
                 return Ok(false);
@@ -449,16 +283,19 @@ impl LiveOwner {
             if !state.active {
                 return Ok(false);
             }
-            if self.0.requested(&state) {
+            if state.overview.strong_count() != 0 {
+                return Ok(true);
+            }
+            if self.0.role == Role::Watch && self.0.requested(&state) {
                 drop(state);
-                let reading = metrics(session)?;
+                let reading = session.run(metrics)?;
                 if session::stopped(rx) {
                     return Ok(false);
                 }
                 self.0.publish(&reading);
                 continue;
             }
-            let Some(wait) = until.checked_duration_since(Instant::now()) else {
+            let Some(wait) = state.period.checked_sub(finished.elapsed()) else {
                 return Ok(true);
             };
             // The stop channel and metric requests have different producers.
@@ -513,6 +350,14 @@ impl LiveOwner {
 }
 
 impl LiveMetrics {
+    pub(crate) fn connection(
+        &self,
+        login: &ssh::Login,
+        account: Option<&str>,
+    ) -> Result<MonitorConnection> {
+        self.1.connection(login, account)
+    }
+
     fn add(
         slots: &mut Vec<Weak<LiveSlot>>,
         login: &ssh::Login,
@@ -537,8 +382,9 @@ impl LiveMetrics {
             host_id: login.host.id.clone(),
             identity: login.session_identity(),
             role,
-            period,
             state: Mutex::new(LiveState {
+                period,
+                overview: Weak::new(),
                 active: true,
                 readers: 0,
                 expires: Instant::now() + LEASE,
@@ -547,6 +393,20 @@ impl LiveMetrics {
             changed: Condvar::new(),
         });
         slots.push(Arc::downgrade(&slot));
+        let same = || {
+            slots
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|item| item.host_id == slot.host_id && item.identity == slot.identity)
+        };
+        if let Some(watch) = same().find(|item| item.role == Role::Watch) {
+            let overview = same()
+                .filter(|item| matches!(item.role, Role::Inspector | Role::Monitor))
+                .min_by_key(|item| item.role);
+            watch.state.lock().unwrap().overview =
+                overview.as_ref().map(Arc::downgrade).unwrap_or_default();
+            watch.changed.notify_all();
+        }
         Ok(LiveOwner(slot))
     }
 
@@ -569,7 +429,7 @@ impl LiveMetrics {
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|s| {
-                (s.role != Role::Lease || s.period == period) && s.matches(login, background)
+                (s.role != Role::Lease || s.period() == period) && s.matches(login, background)
             })
             .min_by_key(|s| s.role)
         {
@@ -597,6 +457,49 @@ impl LiveMetrics {
 
     pub(crate) fn close(&self) {
         self.retain(|_| false)
+    }
+
+    pub(crate) fn set_interval(&self, seconds: u64) {
+        if !(3..=3600).contains(&seconds) {
+            return;
+        }
+        let period = Duration::from_secs(seconds);
+        self.retain(|slot| {
+            let mut state = slot.state.lock().unwrap();
+            if state.period != period {
+                state.period = period;
+                slot.changed.notify_all();
+            }
+            true
+        });
+    }
+
+    pub(crate) fn reconcile(&self, app: &AppHandle) {
+        if self.0.lock().unwrap().is_empty() {
+            return;
+        }
+        match snapshot(app) {
+            Ok(vault) => self.reconcile_logins(&vault),
+            Err(_) => self.close(),
+        }
+    }
+
+    fn reconcile_logins(&self, vault: &crate::store::Vault) {
+        // Imports can change the current interval while live views remain open.
+        if let Some(seconds) = vault
+            .local
+            .get("preferences")
+            .and_then(|p| p["interval"].as_u64())
+        {
+            self.set_interval(seconds);
+        }
+        // Keep the private login comparison in Rust, including passwords
+        // inherited from shared and automatic identities.
+        self.retain(|slot| {
+            vault
+                .login(&slot.host_id)
+                .is_ok_and(|login| slot.matches(&login, true))
+        });
     }
 
     pub(crate) fn disable_background(&self, catalog: &crate::store::Catalog) {
@@ -641,8 +544,8 @@ pub(crate) fn live_metrics(
         .local
         .get("preferences")
         .and_then(|p| p["interval"].as_u64())
-        .filter(|v| matches!(v, 3 | 5 | 10 | 15 | 30 | 60))
-        .unwrap_or(5);
+        .filter(|v| matches!(v, 3..=3600))
+        .unwrap_or(3);
     drop(vault);
     let registry = app.state::<LiveMetrics>();
     let (slot, new) = registry.select(login, background, Duration::from_secs(seconds))?;
@@ -666,101 +569,6 @@ pub(crate) fn live_metrics(
     Some(reading)
 }
 
-// Process arguments can contain credentials. Only request executable names.
-const PROCESSES: &str = r#"
-export LC_ALL=C
-case "$(uname -s)" in
-Darwin) ps -Ao pid=,pcpu=,rss=,lstart=,comm= -r ;;
-Linux) ps -Ao pid=,pcpu=,rss=,lstart=,comm= --sort=-pcpu ;;
-*) exit 1 ;;
-esac | head -100
-"#;
-
-const CONTAINERS: &str = r#"
-export LC_ALL=C
-if ! command -v docker >/dev/null 2>&1; then
-  echo 'Docker is not installed on this server.'
-  exit 1
-fi
-docker ps -a --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}'
-"#;
-
-const STATS: &str = r#"docker stats --no-stream --no-trunc --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.BlockIO}}\t{{.NetIO}}'"#;
-
-fn valid_start(start: &str) -> bool {
-    // LC_ALL=C lstart after trimming the extra space before single-digit dates.
-    let fields: Vec<_> = start.split(' ').collect();
-    fields.len() == 5
-        && fields[0].len() == 3
-        && fields[1].len() == 3
-        && fields[0..2]
-            .iter()
-            .all(|s| s.bytes().all(|c| c.is_ascii_alphabetic()))
-        && matches!(fields[2].len(), 1 | 2)
-        && fields[2].bytes().all(|c| c.is_ascii_digit())
-        && fields[3].len() == 8
-        && fields[3].bytes().enumerate().all(|(i, c)| {
-            if i == 2 || i == 5 {
-                c == b':'
-            } else {
-                c.is_ascii_digit()
-            }
-        })
-        && fields[4].len() == 4
-        && fields[4].bytes().all(|c| c.is_ascii_digit())
-}
-
-fn process(line: &str) -> Option<Value> {
-    let mut cols = line.split_ascii_whitespace();
-    let pid = cols.next()?.parse::<u32>().ok()?;
-    let cpu = number(cols.next()?)?;
-    let rss = cols.next()?.parse::<u64>().ok()?;
-    let started = cols.by_ref().take(5).collect::<Vec<_>>().join(" ");
-    let name = cols.collect::<Vec<_>>().join(" ");
-    (pid > 0 && valid_start(&started) && !name.is_empty()).then(|| {
-        json!({
-            "pid":pid,"cpu":cpu,"rss":rss,"started":started,"name":name
-        })
-    })
-}
-
-fn valid_container(id: &str) -> bool {
-    // Always target a full ID, never a display name or ambiguous short prefix.
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
-fn containers(list: &str) -> Vec<Value> {
-    list.lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\t');
-            let id = cols.next()?;
-            if !valid_container(id) {
-                return None;
-            }
-            Some(json!({"id":id, "name":cols.next()?, "image":cols.next()?,
-            "state":cols.next()?, "status":cols.next()?}))
-        })
-        .collect()
-}
-
-fn add_stats(containers: &mut [Value], stats: &str) {
-    for line in stats.lines() {
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 5 || !valid_container(fields[0]) {
-            continue;
-        }
-        if let Some(c) = containers.iter_mut().find(|c| c["id"] == fields[0]) {
-            c["cpu"] = json!(fields[1]);
-            c["memory"] = json!(fields[2]);
-            c["block"] = json!(fields[3]);
-            c["network"] = json!(fields[4]);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum View {
@@ -769,45 +577,10 @@ pub enum View {
     Containers,
 }
 
-fn sample(session: &Session, view: View) -> Result<Value> {
-    match view {
-        View::Overview => metrics(session),
-        View::Processes => {
-            let out = ssh::exec(session, PROCESSES)?;
-            let rows: Vec<_> = out.lines().filter_map(process).collect();
-            ensure!(!rows.is_empty(), "This server could not list processes.");
-            Ok(Value::Array(rows))
-        }
-        View::Containers => {
-            let listing = ssh::exec(session, CONTAINERS).map_err(|e| {
-                if e.to_string()
-                    .to_ascii_lowercase()
-                    .contains("permission denied")
-                {
-                    anyhow::anyhow!("The current user cannot access Docker.")
-                } else {
-                    e
-                }
-            })?;
-            let mut rows = containers(&listing);
-            ensure!(
-                listing.trim().is_empty() || !rows.is_empty(),
-                "This server could not list containers."
-            );
-            if rows.iter().any(|c| c["state"] == "running") {
-                if let Ok(stats) = ssh::exec(session, STATS) {
-                    add_stats(&mut rows, &stats);
-                }
-            }
-            Ok(Value::Array(rows))
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn verify_read_only(session: &Session) -> Result<()> {
-    let rows = sample(session, View::Processes)
-        .map_err(|_| anyhow::anyhow!("Process list unavailable"))?;
+    let rows =
+        operations::processes(session).map_err(|_| anyhow::anyhow!("Process list unavailable"))?;
     ensure!(
         rows[0]["pid"].is_u64() && rows[0]["name"].is_string(),
         "Invalid process list"
@@ -830,7 +603,7 @@ pub fn monitor_stream(
         .clone()
         .start(id, events, move |rx, events| {
             ensure!(
-                matches!(interval, 3 | 5 | 10 | 15 | 30 | 60),
+                matches!(interval, 3..=3600),
                 "Invalid monitoring interval"
             );
             let login = snapshot(&app)?.login(&host)?;
@@ -856,28 +629,32 @@ pub fn monitor_stream(
                     let _ = events.send(Event::Status("network-error".into()));
                 }
             };
-            let (session,account) = login.connect_as(None).inspect_err(report_disconnect)?;
-            let source = json!({"host":host, "address":login.host.address,
+            let session = app.state::<LiveMetrics>().connection(&login, None).inspect_err(report_disconnect)?;
+            let account = &session.account;
+            events.send(Event::Banner(session.run(|ssh| Ok(ssh::banner(ssh)))?))?;
+            let source = json!({"host":host, "transport":session.id(), "address":login.host.address,
                 "port":login.host.port, "username":login.host.username, "pin":login.pin, "account":account});
+            let Some(live) = live else {
+                let identity = login.session_identity();
+                drop(login);
+                let store = crate::store(&app)?;
+                let mut revision = None;
+                return operations::watch(&session, view, source, rx, events, || {
+                    // Avoid decrypting the entire vault on every poll. A new
+                    // revision still requires a fresh private login check.
+                    let next = store.revision()?;
+                    if next.is_none() || next != revision {
+                        ensure!(
+                            store.snapshot()?.login(&host)?.session_identity() == identity,
+                            "The server has changed. Refresh the list."
+                        );
+                        revision = next;
+                    }
+                    Ok(())
+                });
+            };
             drop(login);
-            while !session::stopped(rx) {
-                let start = Instant::now();
-                let reading = sample(&session, view).inspect_err(report_disconnect)?;
-                if session::stopped(rx) {
-                    break;
-                }
-                if let Some(live) = &live {
-                    live.0.publish(&reading);
-                }
-                events.send(Event::Status(
-                    json!({"source":source,"reading":reading}).to_string(),
-                ))?;
-                let delay = Duration::from_secs(interval).saturating_sub(start.elapsed());
-                if !matches!(rx.recv_timeout(delay), Err(RecvTimeoutError::Timeout)) {
-                    break;
-                }
-            }
-            Ok(())
+            live.stream(&session, Some(&source), rx, events)
         })
         .map_err(message)
 }
@@ -886,6 +663,7 @@ pub fn monitor_stream(
 #[serde(deny_unknown_fields)]
 pub struct Source {
     host: String,
+    transport: String,
     address: String,
     port: u16,
     username: String,
@@ -951,11 +729,24 @@ pub async fn monitor_action(
                 && login.pin.as_deref() == Some(&source.pin),
             "The server has changed. Refresh the list."
         );
-        let (session, _) = login.connect_as(Some(&source.account))?;
-        // Docker's graceful shutdown can take longer than a normal read.
-        session.set_timeout(60_000);
-        ssh::exec(&session, &command)?;
-        Ok(())
+        let session = app
+            .state::<LiveMetrics>()
+            .connection(&login, Some(&source.account))?;
+        ensure!(
+            session.id() == source.transport,
+            "The server has changed. Refresh the list."
+        );
+        session.run(|ssh| {
+            // A long sample can delay an action. Recheck the reviewed target
+            // after waiting for the channel and before sending any command.
+            ensure!(
+                snapshot(&app)?.login(&source.host)? == login,
+                "The server has changed. Refresh the list."
+            );
+            ssh.set_timeout(60_000);
+            ssh::exec(ssh, &command)?;
+            Ok(())
+        })
     })
     .await
 }
@@ -977,6 +768,17 @@ fn container_command(id: &str, mode: Mode) -> Result<String> {
     })
 }
 
+fn container_startup(mut startup: String, command: &str) -> String {
+    // Run the fixed Docker command in the host PTY. Exiting the container
+    // or interrupting log follow then returns to the original login shell.
+    if !startup.is_empty() && !startup.ends_with(['\r', '\n']) {
+        startup.push('\r');
+    }
+    startup.push(' ');
+    startup.push_str(command);
+    startup
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn monitor_shell(
@@ -995,8 +797,24 @@ pub fn monitor_shell(
         .inner()
         .clone()
         .start(id, events, move |rx, events| {
-            let login = expected.bind(snapshot(&app)?.login(&host)?)?;
-            session::remote_exec(login, command, cols, rows, rx, events)
+            let vault = snapshot(&app)?;
+            let login = expected.bind(vault.login(&host)?)?;
+            let startup = vault
+                .catalog
+                .snippets
+                .iter()
+                .find(|s| s.id == login.host.startup)
+                .map(|s| s.code.clone())
+                .unwrap_or_default();
+            drop(vault);
+            session::remote(
+                login,
+                container_startup(startup, &command),
+                cols,
+                rows,
+                rx,
+                events,
+            )
         })
         .map_err(message)
 }
@@ -1004,8 +822,9 @@ pub fn monitor_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use operations::{add_stats, containers, process};
 
-    fn login() -> ssh::Login {
+    pub(super) fn login() -> ssh::Login {
         let host = crate::store::Host {
             id: "monitor".into(),
             address: "monitor.invalid".into(),
@@ -1060,6 +879,75 @@ mod tests {
         drop(monitor);
         assert!(prior.read(&|| true).is_none());
         assert!(fetch(&login).is_none());
+    }
+
+    #[test]
+    fn changed_shared_password_invalidates_only_the_affected_watches() {
+        use crate::store::{Auth, Credential, Identity, Vault};
+        let mut vault = Vault::default();
+        let mut host = login().host;
+        host.auth = Auth::Identity;
+        host.identity = "shared".into();
+        let mut other = login().host;
+        other.id = "unaffected".into();
+        vault
+            .catalog
+            .known
+            .insert(host.endpoint(), "test-pin".into());
+        vault.catalog.hosts.extend([host, other]);
+        vault.catalog.identities.push(Identity {
+            id: "shared".into(),
+            auth: Auth::Password,
+            ..Default::default()
+        });
+        let fixture = || Credential {
+            value: uuid::Uuid::new_v4().to_string(),
+            passphrase: String::new(),
+        };
+        vault.credentials.insert("shared".into(), fixture());
+        let cache = LiveMetrics::default();
+        let period = Duration::from_secs(3);
+        let watch = cache
+            .watch(&vault.login("monitor").unwrap(), period)
+            .unwrap();
+        let other = cache
+            .watch(&vault.login("unaffected").unwrap(), period)
+            .unwrap();
+        vault.catalog.hosts[0].last_used = 42;
+        cache.reconcile_logins(&vault);
+        assert!(watch.0.state.lock().unwrap().active);
+        vault.credentials.insert("shared".into(), fixture());
+        cache.reconcile_logins(&vault);
+        assert!(!watch.0.state.lock().unwrap().active);
+        assert!(other.0.state.lock().unwrap().active);
+    }
+
+    #[test]
+    fn watches_follow_open_overviews_and_change_period_without_losing_samples() {
+        let cache = LiveMetrics::default();
+        let login = login();
+        let period = Duration::from_secs(3);
+        let watch = cache.watch(&login, period).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut last = None;
+        assert!(matches!(watch.follow(&rx, &mut last), WatchUpdate::Collect));
+        let inspector = cache.register(&login, Role::Inspector, period).unwrap();
+        inspector.0.publish(&json!({"cpu":42, "diskUsed":16}));
+        cache.set_interval(7);
+        for slot in [&watch.0, &inspector.0] {
+            assert_eq!(slot.period(), Duration::from_secs(7));
+        }
+        assert!(matches!(watch.follow(&rx, &mut last),
+            WatchUpdate::Sample(data) if data.contains("cpu=42\n") && data.contains("diskUsed=16\n")));
+        tx.send(session::Input::Stop).unwrap();
+        assert!(matches!(watch.follow(&rx, &mut last), WatchUpdate::Stop));
+        drop(inspector);
+        assert!(matches!(watch.follow(&rx, &mut last), WatchUpdate::Collect));
+        let monitor = cache.register(&login, Role::Monitor, period).unwrap();
+        monitor.0.publish(&json!({"cpu":56}));
+        let replacement = cache.watch(&login, period).unwrap();
+        assert!(matches!(replacement.follow(&rx, &mut None),
+            WatchUpdate::Sample(data) if data.contains("cpu=56\n")));
     }
 
     #[test]
@@ -1251,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn detailed_metrics_ignore_resets_and_do_not_double_count_bridges() {
+    fn detailed_metrics_include_bridges_in_rates_only_and_ignore_counter_resets() {
         let m = parse_metrics(
             "os=Linux\nhostname=test\nsample=100\n\
              ticks=cpu 100 10 20 100 0 0 0 0\nticks=cpu2 0 0 0 0 0 0 0 0\n\
@@ -1264,7 +1152,7 @@ mod tests {
              disk=/dev/device 0 0 0 0% /system\ngpu=GPU, Model X, 9, 256, 8192, 60, [N/A]",
         )
         .unwrap();
-        assert_eq!(m["cpu"], 25.);
+        assert_eq!(m["cpu"], 24.);
         assert_eq!(m["cpuWait"], 5.);
         assert_eq!(m["cpuNice"], 1.);
         assert_eq!(m["cpuSteal"], 3.);
@@ -1272,8 +1160,8 @@ mod tests {
         assert_eq!(m["coreUsage"][0]["usage"], 15.);
         assert_eq!(m["interfaces"][2]["name"], "veth0");
         assert_eq!(m["interfaces"][0]["up"], 0.);
-        assert_eq!(m["networkDownBytesPerSecond"], 2000.);
-        assert_eq!(m["networkUpBytesPerSecond"], 1000.);
+        assert_eq!(m["networkDownBytesPerSecond"], 11990.);
+        assert_eq!(m["networkUpBytesPerSecond"], 15980.);
         assert_eq!(m["rx"], 4220);
         assert_eq!(m["tx"], 2050);
         assert_eq!(m["memory"], 62.5);
@@ -1348,6 +1236,48 @@ mod tests {
     }
 
     #[test]
+    fn container_is_a_foreground_command_after_the_host_setup() {
+        let id = "1234567890abcdef".repeat(4);
+        for mode in [Mode::Shell, Mode::Logs] {
+            let command = container_command(&id, mode).unwrap();
+            for end in ["", "\r", "\n", "\r\n"] {
+                let setup = format!("export DOCKER_CONTEXT=test{end}");
+                let input = container_startup(setup.clone(), &command);
+                assert_eq!(
+                    input,
+                    format!(
+                        "{}{} {command}",
+                        setup,
+                        if end.is_empty() { "\r" } else { "" }
+                    )
+                );
+            }
+            assert_eq!(
+                container_startup(String::new(), &command),
+                format!(" {command}")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finishing_docker_returns_to_the_configured_host_shell() {
+        let id = "0123456789abcdef".repeat(4);
+        for mode in [Mode::Shell, Mode::Logs] {
+            let command = container_command(&id, mode).unwrap();
+            let input = container_startup("export DOCKER_CONTEXT=fixture\n".into(), &command);
+            let stub = r#"docker() { printf '%s\n' "$DOCKER_CONTEXT"; return 130; }"#;
+            let script = format!("{stub}\n{input}\nprintf 'host:%s' \"$?\"");
+            let output = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"fixture\nhost:130");
+        }
+    }
+
+    #[test]
     fn docker_only_accepts_full_ids_and_fixed_actions() {
         let id = "1234567890abcdef".repeat(4);
         let mut rows = containers(&format!(
@@ -1395,9 +1325,9 @@ df() { printf 'Filesystem size used available capacity mount\n/dev/root 100 20 8
 nvidia_smi() { echo 'Model, 21, 321, 456, 65, 34'; }
 top() { second=1; echo 'CPU usage: 14% user, 12% sys, 74% idle'; }
 date() { echo 101; }
-netstat() { printf 'Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#1> 0000 2 0 200 5 0 500 0\n'; }
+netstat() { printf 'Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#1> 0000 2 0 200 5 0 500 0\nen1 1500 <Link#2> 4 0 400 6 0 600 0\n'; }
 sw_vers() { echo '14'; }
-vm_stat() { printf 'Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 1024.\nPages inactive: 2048.\n'; }
+vm_stat() { printf 'Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 1024.\nPages inactive: 2048.\nPages speculative: 128.\nFile-backed pages: 4096.\n'; }
 sysctl() {
  case "$2" in
  hw.ncpu) echo 8 ;;
@@ -1410,10 +1340,10 @@ sysctl() {
 awk() {
  case "$2" in
  fixture/uptime) echo $((100+second)) | command awk "$1" ;;
- fixture/stat) echo "cpu $((second*25)) 0 0 $((second*75)) 0 0 0 0" | command awk "$1" ;;
+ fixture/stat) printf 'cpu %s 0 0 %s 0 0 0 0\ncpu0 %s 0 0 %s 0 0 0 0\n' "$((second*25))" "$((second*75))" "$((second*25))" "$((second*75))" | command awk "$1" ;;
  fixture/net/dev) printf 'headers\nheaders\neth0: 100 0 0 0 0 0 0 0 200 0\n' | command awk "$1" ;;
  fixture/loadavg) echo '0.2 0.3 0.4' | command awk "$1" ;;
- fixture/meminfo) printf 'MemTotal: 8192\nMemFree: 2048\nCached: 2048\n' | command awk "$1" ;;
+ fixture/meminfo) printf 'MemTotal: 8192\nMemFree: 2048\nCached: 1024\nBuffers: 1024\nSReclaimable: 512\nShmem: 64\n' | command awk "$1" ;;
  /dev/null) printf 'Tcp: RtoAlgorithm OutSegs RetransSegs ActiveOpens\nTcp: 0 10 1 30\n' | command awk "$1" ;;
  *) command awk "$@" ;;
  esac
@@ -1424,8 +1354,12 @@ awk() {
             .replace("/proc/net/snmp", "/dev/null")
             .replace("/proc/", "fixture/")
             .replace("/etc/os-release", "/dev/null");
-        for os in ["Linux", "Darwin"] {
+        let run = |os: &str, compact: u8, warmup: u8| {
             let output = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("compact", compact.to_string())
+                .env("warmup", warmup.to_string())
                 .args(["-c", &format!("os={os}; second=0\n{fixture}\n{stubbed}")])
                 .output()
                 .unwrap();
@@ -1434,19 +1368,38 @@ awk() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let m = parse_metrics(&String::from_utf8(output.stdout).unwrap()).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for os in ["Linux", "Darwin"] {
+            let stdout = run(os, 0, 1);
+            assert!(stdout.contains("gpuAvailable=1"));
+            let m = parse_metrics(&stdout).unwrap();
+            let compact = run(os, 1, 1);
+            assert!(!compact.contains("gpuAvailable="));
+            assert!(!compact.contains("ticks=cpu0 "));
+            let card = parse_metrics(&compact).unwrap();
+            assert_eq!(sampling::summary(&m), sampling::summary(&card));
+            let refresh = run(os, 1, 0);
+            assert_eq!(refresh.matches("sample=").count(), 1);
             assert_eq!(m["disk"], 20);
-            assert_eq!(m["gpus"][0]["temperature"], 65.);
+            assert!(m["gpus"].as_array().unwrap().is_empty());
             if os == "Linux" {
+                assert_eq!(m["cores"], 1.);
+                assert_eq!(m["coreUsage"][0]["usage"], 25.);
                 assert_eq!(m["memory"], 50.);
+                assert_eq!(m["ramUsed"], 4096.);
                 assert_eq!(m["cpu"], 25.);
                 assert_eq!(m["tcpRetrans"], 10.);
                 assert_eq!(m["tx"], 200);
             } else {
                 assert_eq!(m["cpu"], 26.);
-                assert_eq!(m["ramFree"], 4096.);
+                assert_eq!(m["ramFree"], 4608.);
+                assert_eq!(m["ramCache"], 15872.);
                 assert_eq!(m["swapUsed"], 1048576.);
-                assert_eq!(m["tx"], 500);
+                assert_eq!(m["tx"], 1100);
+                assert_eq!(m["rx"], 600);
+                assert_eq!(m["interfaces"][1]["rx"], 400);
+                assert_eq!(m["interfaces"][1]["tx"], 600);
                 assert_eq!(m["uptime"], 81.);
             }
         }

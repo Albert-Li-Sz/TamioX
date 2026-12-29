@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { newHost, empty, countryFlag, metric } from "../src/model.ts"
-import { trayEntries, trayRate, trayReading } from "../src/trayModel.ts"
+import { canPinHost, trayEntries, trayRate, trayReading, trayShortcuts } from "../src/trayModel.ts"
 
 const t = (s) => s
 const host = {
@@ -26,6 +26,84 @@ const shells = [
 test("the tray reuses the monitor's 1, 5 and 15 minute load sample", () => {
   const sample = metric("load=1.4\nload5=0.12\nload15=0.6\ncpu=12", undefined, 50)
   assert.equal(trayReading(server, sample, true, t).detail, "Load 1.40 · 0.12 · 0.60")
+})
+
+test("Cmd+0 reaches the terminal for both default zoom and custom bindings", () => {
+  for (const zoom of [true, false]) {
+    assert.deepEqual(trayShortcuts(true, { find: false, zoom }), { find: false, zoom: true })
+    assert.deepEqual(trayShortcuts(true, { find: true, zoom }), { find: true, zoom: true })
+    assert.deepEqual(trayShortcuts(false, { find: true, zoom }), { find: false, zoom: false })
+  }
+})
+
+test("the Mac tray uses the bound account and endpoint without exposing them when redacted", () => {
+  const binding = {
+    host: host.id,
+    endpoint: "[2001:db8::1]:2222",
+    username: "configured",
+    account: "authenticated",
+    pin: "private fingerprint",
+  }
+  const sessions = [
+    { ...shells[0], name: "private title", binding },
+    { ...shells[1], binding: { ...binding, endpoint: "[example.test]:22", account: undefined } },
+    shells[2],
+  ]
+  const entries = (mode) => trayEntries(catalog, sessions, mode, "en", t, countryFlag, true).sessions
+  assert.deepEqual(entries("none"), [
+    { id: "t1", name: "US Web-10 authenticated@[2001:db8::1] -p 2222" },
+    { id: "t2", name: "US Web-10 configured@example.test" },
+    { id: "local", name: "This Mac" },
+  ])
+  for (const mode of ["sensitive", "all"]) {
+    assert.doesNotMatch(
+      JSON.stringify(entries(mode)),
+      /2001:db8|2222|example.test|authenticated|configured|private/,
+    )
+  }
+})
+
+test("menu and main window use the same eligibility check for manual pinning", () => {
+  const auto = { ...host, auth: "auto", username: "" }
+  const identity = { id: "id", auth: "agent", automatic: true, username: "user" }
+  const withIdentity = { ...catalog, identities: [identity] }
+  assert.equal(canPinHost(catalog, { ...host, auth: "pending" }), false)
+  assert.equal(canPinHost(catalog, { ...host, auth: "identity", identity: "missing" }), false)
+  assert.equal(canPinHost(catalog, auto), false)
+  assert.equal(canPinHost(withIdentity, auto), true)
+  assert.equal(canPinHost({ ...withIdentity, automaticIdentities: [] }, auto), false)
+  assert.equal(canPinHost({ ...catalog, identities: [{ ...identity, username: "" }] }, auto), false)
+  assert.equal(canPinHost(withIdentity, { ...auto, auth: "identity", identity: "id" }), true)
+})
+
+test("offline reasons use fixed diagnostic labels and preserve history only for a trusted stream", () => {
+  for (const [error, reason] of [
+    ["Host key changed. Connection refused.", "Host key changed. Check the fingerprint in Settings."],
+    ["Password authentication failed", "Authentication failed"],
+    ["Connection refused (os error 61)", "Connection refused"],
+    ["SSH connection timed out.", "SSH connection timed out."],
+    ["Network is unreachable", "Network unreachable"],
+    ["Connection reset by peer", "Session closed"],
+  ]) {
+    const failed = { time: 50, up: 600, down: 300, error: error + "\nprivate@private.example" }
+    const reading = trayReading(server, failed, true, t)
+    assert.equal(reading.status, "Offline · " + reason)
+    assert.equal(reading.retainHistory, true)
+    assert.equal(reading.time, undefined)
+    assert.deepEqual(reading.traffic, [undefined, undefined])
+    assert.doesNotMatch(JSON.stringify(reading), /private/)
+    assert.equal(trayReading(server, failed, false, t).retainHistory, false)
+    assert.equal(trayReading({ ...server, eligible: false }, failed, true, t).retainHistory, false)
+  }
+  assert.equal(trayReading(server, undefined, true, t).retainHistory, false)
+})
+
+test("AppKit receives English load summary and duration separately for system formatting", () => {
+  const zh = (s) => ({ Load: "负载", Cores: "核心", Uptime: "运行时长" }[s] || s)
+  const reading = trayReading(server, { time: 1, load: 2, load5: 0.2, load15: 0, cores: 8, uptime: 0 }, true, zh)
+  assert.equal(reading.loadSummary, "Load 2.00 · 0.20 · 0.00   ·   8 cores")
+  assert.equal(reading.uptime, 0)
+  assert.match(reading.detail, /负载.*核心 8.*运行时长 —/)
 })
 
 test("switching languages updates existing local terminal labels", () => {

@@ -5,7 +5,9 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem as Native, Submenu, WINDOW_SUBMENU_ID},
+    menu::{
+        AboutMetadata, Menu, MenuItem, PredefinedMenuItem as Native, Submenu, WINDOW_SUBMENU_ID,
+    },
     App, AppHandle, Manager,
 };
 
@@ -24,6 +26,7 @@ impl Shortcuts {
 
 extern "C" {
     fn tx_tray_prefers_chinese() -> bool;
+    fn tx_close_auxiliary_window() -> bool;
 }
 
 pub fn setup(app: &App) -> tauri::Result<()> {
@@ -34,6 +37,9 @@ pub fn setup(app: &App) -> tauri::Result<()> {
     app.manage(MenuState(AtomicU8::new(u8::from(chinese))));
     app.on_menu_event(|app, event| {
         if let Some(action) = event.id().as_ref().strip_prefix("application:") {
+            if action == "close-window" && unsafe { tx_close_auxiliary_window() } {
+                return;
+            }
             crate::tray::activate(app, action);
         }
     });
@@ -70,7 +76,18 @@ fn install(app: &AppHandle, chinese: bool, shortcuts: Shortcuts) -> tauri::Resul
         "TamioX",
         true,
         &[
-            &command("about", "About TamioX", None)?,
+            &Native::about(
+                app,
+                Some(t("About TamioX")),
+                Some(AboutMetadata {
+                    name: Some("TamioX".into()),
+                    copyright: Some(
+                        "© 2026 Albert_Li\n\nTamio / Rayon\n© 2022 Lakr Aream\n© 2026 mizorewww and catussh contributors"
+                            .into(),
+                    ),
+                    ..Default::default()
+                }),
+            )?,
             &command("updates", "Check for Updates…", None)?,
             &separator()?,
             &command("settings", "Settings…", Some("Cmd+Comma"))?,

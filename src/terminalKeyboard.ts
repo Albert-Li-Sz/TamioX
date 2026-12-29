@@ -7,7 +7,11 @@ interface Action {
 }
 
 export const shortcutActions: Record<string, Action> = {
-  copy_to_clipboard: { title: "Copy selection" },
+  copy_to_clipboard: {
+    title: "Copy selection",
+    initial: "plain",
+    options: { "": "Default", plain: "Plain text", vt: "VT sequences", html: "HTML", mixed: "Text and HTML" },
+  },
   paste_from_clipboard: { title: "Paste from clipboard" },
   paste_from_selection: { title: "Paste last selection" },
   copy_url_to_clipboard: { title: "Copy hovered URL" },
@@ -29,7 +33,7 @@ export const shortcutActions: Record<string, Action> = {
       end_of_line: "End of line",
     },
   },
-  clear_screen: { title: "Clear scrollback" },
+  clear_screen: { title: "Clear screen and scrollback" },
   reset: { title: "Reset terminal state" },
   scroll_to_top: { title: "Scroll to top" },
   scroll_to_bottom: { title: "Scroll to bottom" },
@@ -56,11 +60,17 @@ export const shortcutActions: Record<string, Action> = {
   toggle_snippets: { title: "Toggle snippets" },
   toggle_readonly: { title: "Toggle read-only mode" },
   toggle_mouse_reporting: { title: "Toggle mouse reporting" },
-  text: { title: "Send literal text", initial: "" },
+  text: { title: "Send text with escapes", initial: "" },
   cursor_key: {
     title: "Send cursor key",
     initial: "up",
-    options: { left: "Left", right: "Right", up: "Move up", down: "Move down" },
+    options: {
+      "": "Use the pressed arrow key",
+      left: "Left",
+      right: "Right",
+      up: "Move up",
+      down: "Move down",
+    },
   },
   csi: { title: "Send CSI sequence", initial: "A" },
   esc: { title: "Send Escape sequence", initial: "b" },
@@ -76,25 +86,71 @@ export interface Binding {
 }
 export type BindingPrefix = "performable" | "unconsumed"
 
+// Ghostty interprets hexadecimal escapes as bytes, so a UTF-8 character
+// can span several of them. The PTY bridge accepts only valid UTF-8.
+export function shortcutText(value: string) {
+  if (!value.includes("\\")) return value
+  const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t", "\\": "\\", '"': '"', "'": "'" }
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+  let result = ""
+  try {
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] !== "\\") {
+        result += value[i]
+        continue
+      }
+      const c = value[++i]
+      if (Object.hasOwn(escapes, c)) result += escapes[c]
+      else if (c === "x") {
+        const bytes = []
+        for (;;) {
+          const pair = value.slice(i + 1, i + 3)
+          if (!/^[\da-f]{2}$/i.test(pair)) return
+          bytes.push(parseInt(pair, 16))
+          i += 2
+          if (!value.startsWith("\\x", i + 1)) break
+          i += 2
+        }
+        result += decoder.decode(Uint8Array.from(bytes))
+      } else if (c === "u" && value[i + 1] === "{") {
+        const hex = /^\{([\da-f]{1,6})\}/i.exec(value.slice(i + 1))
+        if (!hex) return
+        const point = parseInt(hex[1], 16)
+        if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return
+        result += String.fromCodePoint(point)
+        i += hex[0].length
+      } else {
+        // Old shortcuts may contain a path with an unescaped backslash.
+        result += "\\" + (c || "")
+      }
+    }
+  } catch {
+    return
+  }
+  return result
+}
+
 export function validArgument(action: string, value: string) {
   if (
     !Object.hasOwn(shortcutActions, action) ||
-    value.length > 1024 ||
+    value.length > 131072 ||
     /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value)
   )
     return false
   const spec = shortcutActions[action]
   if (spec.options) return Object.hasOwn(spec.options, value)
   if (spec.initial === undefined) return value === ""
-  if (action === "text" || action === "search") return value !== ""
+  if (action === "text") return value !== "" && shortcutText(value) !== undefined
+  if (action === "search") return true
   if (action === "csi") return /^[0-?]*[ -/]*[@-~]$/.test(value)
-  if (action === "esc") return /^[ -~]{1,64}$/.test(value)
+  if (action === "esc") return value !== ""
   const n = Number(value)
-  if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(value) || !Number.isFinite(n)) return false
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) || !Number.isFinite(n)) return false
   if (action === "set_font_size") return n >= 4 && n <= 60
-  if (action === "increase_font_size" || action === "decrease_font_size") return n > 0 && n <= 60
-  if (action === "scroll_to_row") return Number.isSafeInteger(n) && n >= 0 && n < 2147483648
-  return n !== 0 && Math.abs(n) <= 1000000 && (action === "scroll_page_fractional" || Number.isInteger(n))
+  if (action === "increase_font_size" || action === "decrease_font_size") return n > 0
+  if (action === "scroll_to_row") return Number.isSafeInteger(n) && n >= 0
+  if (action === "scroll_page_fractional") return Math.abs(n) <= Number.MAX_SAFE_INTEGER
+  return Number.isSafeInteger(n)
 }
 
 const modifiers = ["ctrl", "alt", "shift", "super"]
@@ -111,30 +167,54 @@ const namedKeys = new Set(
     "numpad_add numpad_backspace numpad_clear numpad_clear_entry numpad_comma numpad_decimal numpad_divide numpad_enter numpad_equal",
     "numpad_memory_add numpad_memory_clear numpad_memory_recall numpad_memory_store numpad_memory_subtract numpad_multiply",
     "numpad_paren_left numpad_paren_right numpad_subtract numpad_separator numpad_hash numpad_star",
+    "numpad_up numpad_down numpad_right numpad_left numpad_begin numpad_home numpad_end numpad_insert numpad_delete numpad_page_up numpad_page_down",
   ]
     .join(" ")
     .split(" "),
 )
 function validKey(key: string) {
-  return /^(?:[a-z0-9]|f(?:[1-9]|1\d|2[0-5])|numpad\d|lang[1-5])$/.test(key) || namedKeys.has(key)
+  return (
+    /^(?:[^\p{C}\s>=+]|key_[a-z]|digit_\d|f(?:[1-9]|1\d|2[0-5])|numpad\d|lang[1-5])$/u.test(key) ||
+    namedKeys.has(key)
+  )
 }
 function keyName(code: string) {
   return code
-    .replace(/^Key([A-Z])$/, "$1")
-    .replace(/^Digit([0-9])$/, "$1")
+    .replace(/^Key([A-Z])$/, "key_$1")
+    .replace(/^Digit([0-9])$/, "digit_$1")
     .replace(/([a-z])([A-Z])/g, "$1_$2")
     .toLowerCase()
-    .replace(/^(key|digit)_([a-z0-9])$/, "$2")
     .replace(/^(numpad|launch_app|lang)_(\d)$/, "$1$2")
 }
-export function keyTrigger(e: KeyboardEvent) {
+const keypad: Record<string, string> = {
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  Clear: "begin",
+  Begin: "begin",
+  Home: "home",
+  End: "end",
+  Insert: "insert",
+  Delete: "delete",
+  PageUp: "page_up",
+  PageDown: "page_down",
+}
+export function keyTrigger(e: KeyboardEvent, physical = false) {
   if (
     e.isComposing ||
     e.getModifierState?.("AltGraph") ||
     /^(Control|Alt|Shift|Meta|CapsLock|Process|Dead|Unidentified)$/.test(e.key)
   )
     return ""
-  const key = keyName(e.code || e.key)
+  let key = keyName(e.code || e.key)
+  if (!physical) {
+    if (e.code?.startsWith("Numpad") || e.location === 3) {
+      if (Object.hasOwn(keypad, e.key)) key = "numpad_" + keypad[e.key]
+    } else if (e.key === " ") key = "space"
+    else if (validKey(e.key.toLowerCase()) && [...e.key].length === 1) key = e.key.toLowerCase()
+    else if (/^Digit\d$/.test(e.key)) key = e.key.slice(-1)
+  }
   if (!validKey(key)) return ""
   return [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "super", key]
     .filter(Boolean)
@@ -143,7 +223,13 @@ export function keyTrigger(e: KeyboardEvent) {
 function canonicalStep(raw: string) {
   const plus = raw === "+" || raw.endsWith("++")
   const parts = (plus ? raw.slice(0, -1) + "equal" : raw).split("+")
-  const key = keyName((parts.pop() || "").replace(/^physical:/i, ""))
+  const rawKey = parts.pop() || ""
+  let key = keyName(rawKey.replace(/^physical:/i, ""))
+  if (/^physical:/i.test(rawKey)) {
+    if (/^[a-z]$/.test(key)) key = "key_" + key
+    else if (/^\d$/.test(key)) key = "digit_" + key
+    else if ([...key].length === 1) return ""
+  }
   if (!validKey(key) || parts.length > 4) return ""
   const mods = new Set(
     parts.map((p) =>
@@ -170,16 +256,15 @@ export function parseBinding(raw: string): Binding | undefined {
     if (!prefixes.includes(prefix)) prefixes.push(prefix)
     left = left.slice(prefix.length + 1)
   }
-  // Prefixes affect dispatch, never shortcut identity. The most recent
-  // binding for the same physical sequence replaces any earlier binding.
+  // Keep physical KeyA / key_a distinct from the character a.
   const steps = left.split(">").map(canonicalStep)
-  if (steps.length > 4 || steps.some((s) => !s)) return
+  if (steps.some((s) => !s)) return
   const trigger = steps.join(">")
   const value = line.slice(split + 1).trimStart()
   const colon = value.indexOf(":")
   const action = (colon === -1 ? value : value.slice(0, colon)).trim()
   const argument = colon === -1 ? "" : value.slice(colon + 1)
-  if (!validArgument(action, argument)) return
+  if ((action === "search" && colon < 0) || !validArgument(action, argument)) return
   return { trigger, action, argument, ...(prefixes.length ? { prefixes } : {}) }
 }
 
@@ -196,7 +281,10 @@ export function serializeBindings(items: Iterable<Binding>) {
   return [...items]
     .map(
       ({ trigger, action, argument, prefixes = [] }) =>
-        [...prefixes, trigger].join(":") + "=" + action + (argument ? ":" + argument : ""),
+        [...prefixes, trigger].join(":") +
+        "=" +
+        action +
+        (argument || action === "search" ? ":" + argument : ""),
     )
     .join("\n")
 }
@@ -313,11 +401,20 @@ export function reservedNativeBindings(terminal: Record<string, string>): { find
     }
     return false
   }
-  return { find: replaced("super+f", "start_search"), zoom: replaced("super+0", "reset_font_size") }
+  return {
+    find: replaced("super+f", "start_search") || replaced("super+key_f", "start_search"),
+    zoom: replaced("super+0", "reset_font_size") || replaced("super+digit_0", "reset_font_size"),
+  }
 }
 
 // Window commands must still reach the application while xterm has focus.
 export function reservedStep(trigger: string) {
+  return reservedStepForPlatform(trigger, macKeyboard)
+}
+
+export function reservedStepForPlatform(trigger: string, mac: boolean) {
+  trigger = trigger.replace(/\+(?:key|digit)_([a-z0-9])$/, "+$1").replace(/\+,$/, "+comma")
+  if (mac && (trigger.startsWith("ctrl+shift+") || trigger === "ctrl+alt+shift+t")) return false
   return (
     trigger === "ctrl+alt+shift+t" ||
     /^(?:super|ctrl\+shift)\+(?:n|t|w|comma|[1-5])$/.test(trigger) ||
@@ -325,19 +422,25 @@ export function reservedStep(trigger: string) {
   )
 }
 
-const promptMarkers = new WeakMap<Terminal, IMarker[]>()
+const promptMarkers = new WeakMap<Terminal, Set<IMarker>>()
 export function trackTerminalPrompts(term: Terminal) {
-  const markers: IMarker[] = []
+  const markers = new Set<IMarker>()
+  let highest: IMarker | undefined
   promptMarkers.set(term, markers)
   function record(data: string) {
     if (term.buffer.active.type === "normal" && /^A(;|$)/.test(data)) {
       const line = term.buffer.active.baseY + term.buffer.active.cursorY
-      if (line !== markers.at(-1)?.line) {
-        const marker = term.registerMarker()
-        if (marker) {
-          markers.push(marker)
-          if (markers.length > 1024) markers.shift()?.dispose()
-        }
+      // OSC 133 and OSC 633 can both describe the same prompt. Retain
+      // one marker per line until xterm trims the line from scrollback.
+      if (highest?.line === line) return false
+      if (highest && (highest.isDisposed || line <= highest.line)) {
+        for (const m of markers) if (m.line === line) return false
+      }
+      const marker = term.registerMarker()
+      if (marker) {
+        markers.add(marker)
+        marker.onDispose?.(() => markers.delete(marker))
+        if (!highest || highest.isDisposed || line > highest.line) highest = marker
       }
     }
     return false
@@ -352,21 +455,58 @@ export function trackTerminalPrompts(term: Terminal) {
   }
 }
 function promptLine(term: Terminal, count: number) {
-  if (term.buffer.active.type !== "normal") return
+  if (!count || term.buffer.active.type !== "normal") return
   const top = term.buffer.active.viewportY
-  const entries = (promptMarkers.get(term) || []).filter(
-    (m) => !m.isDisposed && (count > 0 ? m.line > top : m.line < top),
-  )
+  const entries = [...(promptMarkers.get(term) || [])]
+    .filter((m) => !m.isDisposed && (count > 0 ? m.line > top : m.line < top))
+    .sort((a, b) => a.line - b.line)
   return entries.at(count > 0 ? count - 1 : count)?.line
 }
+interface SelectionAnchor {
+  buffer: Terminal["buffer"]["active"]
+  cols: number
+  fixed: number
+  moving: number
+}
+const anchors = new WeakMap<Terminal, SelectionAnchor>()
+
+function currentAnchor(term: Terminal) {
+  const saved = anchors.get(term)
+  if (saved?.buffer !== term.buffer?.active || saved?.cols !== term.cols) return
+  return saved
+}
+function hasAnchor(term: Terminal) {
+  if (term.hasSelection()) return true
+  const anchor = currentAnchor(term)
+  return !!anchor && anchor.fixed === anchor.moving
+}
 function adjustSelection(term: Terminal, direction: string) {
+  const buffer = term.buffer.active
+  let anchor = currentAnchor(term)
   const selection = term.getSelectionPosition()
-  if (!selection) return
-  const { start, end } = selection
+  if (selection) {
+    const start = selection.start.y * term.cols + selection.start.x
+    const end = selection.end.y * term.cols + selection.end.x
+    if (
+      !anchor ||
+      Math.min(anchor.fixed, anchor.moving) !== start ||
+      Math.max(anchor.fixed, anchor.moving) !== end
+    ) {
+      // The public xterm selection range is sorted. Only the initial mouse
+      // selection needs the original drag direction from xterm's model.
+      const core = (
+        term as unknown as {
+          _core?: { _selectionService?: { _model?: { areSelectionValuesReversed?(): boolean } } }
+        }
+      )._core
+      const reverse = core?._selectionService?._model?.areSelectionValuesReversed?.()
+      anchor = { buffer, cols: term.cols, fixed: reverse ? end : start, moving: reverse ? start : end }
+    }
+  }
+  if (!anchor) return
+  const { fixed: from, moving: to } = anchor
   const total = term.buffer.active.length * term.cols
-  const line = end.y * term.cols
-  const from = start.y * term.cols + start.x
-  const to = line + end.x
+  const line = Math.floor((to > from ? to - 1 : to) / term.cols) * term.cols
   const targets: Record<string, number> = {
     left: to - 1,
     right: to + 1,
@@ -379,18 +519,31 @@ function adjustSelection(term: Terminal, direction: string) {
     beginning_of_line: line,
     end_of_line: line + term.cols,
   }
-  const target = Math.min(total, Math.max(0, targets[direction]))
+  let target = Math.min(total, Math.max(0, targets[direction]))
+  // A double-width character has one trailing cell with zero width.
+  if (
+    target % term.cols &&
+    buffer
+      .getLine(Math.floor(target / term.cols))
+      ?.getCell(target % term.cols)
+      ?.getWidth() === 0
+  ) {
+    target += target < to ? -1 : 1
+  }
   if (target === from) term.clearSelection()
   else {
     const pos = Math.min(from, target)
     term.select(pos % term.cols, Math.floor(pos / term.cols), Math.abs(target - from))
   }
+  anchor.moving = target
+  anchors.set(term, anchor)
 }
 
 interface Callbacks {
   action?: (name: string) => boolean
   paste: () => Promise<void>
-  copy: () => Promise<void>
+  copy: (format?: string) => Promise<void>
+  pasteText?: (text: string) => Promise<void>
   pasteSelection?: () => void
   copyTitle?: () => void
   copyLink?: () => void
@@ -400,11 +553,12 @@ interface Callbacks {
   toggleMouse?: () => void
   toggleReadonly?: () => void
 }
-function canPerform(term: Terminal, { action, argument }: Binding, hooks: Callbacks) {
+function canPerform(term: Terminal, { trigger, action, argument }: Binding, hooks: Callbacks) {
   switch (action) {
     case "copy_to_clipboard":
       return !!hooks.copy && term.hasSelection()
     case "adjust_selection":
+      return hasAnchor(term)
     case "scroll_to_selection":
     case "search_selection":
       return term.hasSelection()
@@ -448,15 +602,15 @@ function canPerform(term: Terminal, { action, argument }: Binding, hooks: Callba
     case "toggle_mouse_reporting":
       return !!hooks.toggleMouse
     case "end_key_sequence":
-      return false
+      return trigger.includes(">") || !!state.get(term)?.pending
     default:
       return true
   }
 }
-function runBinding(term: Terminal, { action, argument }: Binding, hooks: Callbacks) {
+function runBinding(term: Terminal, { action, argument }: Binding, hooks: Callbacks, key: string) {
   switch (action) {
     case "copy_to_clipboard":
-      void hooks.copy()
+      void hooks.copy(argument)
       break
     case "paste_from_clipboard":
       void hooks.paste()
@@ -483,7 +637,11 @@ function runBinding(term: Terminal, { action, argument }: Binding, hooks: Callba
       adjustSelection(term, argument)
       break
     case "clear_screen":
-      term.clear()
+      if (term.buffer.active.type !== "normal") return false
+      // xterm.clear() leaves the current row intact, including on row zero.
+      // Erase display and scrollback locally without submitting shell input.
+      term.clearSelection()
+      term.write("\x1b[H\x1b[2J\x1b[3J")
       break
     case "reset":
       term.reset()
@@ -519,18 +677,13 @@ function runBinding(term: Terminal, { action, argument }: Binding, hooks: Callba
       if (line !== undefined) term.scrollToLine(line)
       break
     }
-    // Only the three line-editing escapes in the bundled macOS bindings are
-    // decoded. Literal shortcut text must never expand into a submitted line.
     case "text": {
-      const key =
-        argument === "\\x01"
-          ? "\x01"
-          : argument === "\\x05"
-            ? "\x05"
-            : argument === "\\x15"
-              ? "\x15"
-              : argument
-      term.input(key, true)
+      const text = shortcutText(argument)
+      if (!text) return false
+      // Existing literal shortcuts can contain paths with \\n or \\r. Use
+      // the paste confirmation path before a decoded line can run.
+      if (/[\r\n\u2028\u2029]/.test(text) && hooks.pasteText) void hooks.pasteText(text)
+      else term.input(text, true)
       break
     }
     case "csi":
@@ -541,47 +694,149 @@ function runBinding(term: Terminal, { action, argument }: Binding, hooks: Callba
       break
     case "cursor_key": {
       const arrow: Record<string, string> = { up: "A", down: "B", right: "C", left: "D" }
-      term.input((term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + arrow[argument], true)
+      const direction = argument || key.replace(/^Arrow/, "").toLowerCase()
+      if (!Object.hasOwn(arrow, direction)) return false
+      term.input((term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + arrow[direction], true)
       break
     }
     case "ignore":
     case "end_key_sequence":
       break
     default:
-      return hooks.action?.(action + (argument ? ":" + argument : "")) ?? false
+      return hooks.action?.(action + (argument || action === "search" ? ":" + argument : "")) ?? false
   }
   return true
 }
 
+interface KeyNode {
+  next: Map<string, KeyNode>
+  binding?: Binding
+  continuations: Binding[]
+}
 interface ShortcutState {
   raw: string
-  bindings: Map<string, Binding>
-  prefixes: Map<string, Binding[]>
-  pending: string
-  started: number
+  root: KeyNode
+  pending?: KeyNode
+  held: string[]
+  timer?: ReturnType<typeof setTimeout>
+  finish?: () => void
 }
 const state = new WeakMap<Terminal, ShortcutState>()
+
+function clearPending(session: ShortcutState) {
+  clearTimeout(session.timer)
+  session.timer = undefined
+  session.finish = undefined
+  session.pending = undefined
+  session.held = []
+}
+
+// Do not replay an incomplete sequence into a different session or after
+// the user has left the terminal to focus another control.
+export function cancelTerminalKeys(term: Terminal) {
+  const session = state.get(term)
+  if (session) clearPending(session)
+  anchors.delete(term)
+}
+function keyNode(): KeyNode {
+  return { next: new Map(), continuations: [] }
+}
 function shortcutState(term: Terminal, raw: string) {
   const cached = state.get(term)
   if (cached && cached.raw === raw) return cached
-  const bindings = effectiveBindings(raw)
-  const prefixes = new Map<string, Binding[]>()
-  for (const item of bindings.values()) {
-    if (item.action === "unbind") continue
-    const parts = item.trigger.split(">")
-    if (parts.some(reservedStep)) continue
-    while (parts.length > 1) {
-      parts.pop()
-      const key = parts.join(">")
-      const matches = prefixes.get(key) ?? []
-      matches.push(item)
-      prefixes.set(key, matches)
+  if (cached) clearPending(cached)
+  // Shared trie nodes avoid building every prefix string of long sequences.
+  const root = keyNode()
+  for (const binding of effectiveBindings(raw).values()) {
+    const steps = binding.trigger.split(">")
+    if (steps.some(reservedStep)) continue
+    let node = root
+    for (const step of steps) {
+      if (binding.action !== "unbind") node.continuations.push(binding)
+      let child = node.next.get(step)
+      if (!child) node.next.set(step, (child = keyNode()))
+      node = child
     }
+    node.binding = binding
   }
-  const current = { raw, bindings, prefixes, pending: "", started: 0 }
+  const current: ShortcutState = { raw, root, held: [] }
   state.set(term, current)
   return current
 }
+
+function lookup(node: KeyNode, step: string, physical: string, event: KeyboardEvent) {
+  // A hardware-specific override must be able to replace a character
+  // default. Keypad navigation names take priority over Num Lock digits.
+  if (physical !== step && !step.includes("numpad_") && node.next.has(physical))
+    return node.next.get(physical)
+  const direct = node.next.get(step) || node.next.get(physical)
+  if (direct) return direct
+  // Shift changes the printed symbol on digit keys. Option can also change
+  // the printed letter of a default shortcut on macOS.
+  if ((event.shiftKey && !/^\p{L}$/u.test(event.key)) || (macKeyboard && event.altKey))
+    return node.next.get(physical.replace(/\+(?:digit|key)_([a-z0-9])$/, "+$1"))
+}
+
+// Record the PTY representation when the prefix is pressed. Application
+// cursor mode may change before the next key, and a replayed DOM event could
+// accidentally invoke an unrelated window command.
+function prefixInput(term: Terminal, event: KeyboardEvent) {
+  if (term.options?.disableStdin || event.metaKey) return ""
+  const { key, altKey, ctrlKey, shiftKey } = event
+  const alt = altKey ? "\x1b" : ""
+  const mods = 1 + Number(!!shiftKey) + 2 * Number(!!altKey) + 4 * Number(!!ctrlKey)
+  const modifier = mods > 1 ? ";" + mods : ""
+  const cursor: Record<string, string> = {
+    ArrowUp: "A",
+    ArrowDown: "B",
+    ArrowLeft: "D",
+    ArrowRight: "C",
+    Home: "H",
+    End: "F",
+    F1: "P",
+    F2: "Q",
+    F3: "R",
+    F4: "S",
+  }
+  if (Object.hasOwn(cursor, key)) {
+    const mode = modifier
+      ? "[1" + modifier
+      : key.startsWith("F") || term.modes?.applicationCursorKeysMode
+        ? "O"
+        : "["
+    return "\x1b" + mode + cursor[key]
+  }
+  const named: Record<string, number> = {
+    Insert: 2,
+    Delete: 3,
+    PageUp: 5,
+    PageDown: 6,
+    F5: 15,
+    F6: 17,
+    F7: 18,
+    F8: 19,
+    F9: 20,
+    F10: 21,
+    F11: 23,
+    F12: 24,
+  }
+  if (Object.hasOwn(named, key)) return "\x1b[" + named[key] + modifier + "~"
+  if (key === "Tab") return shiftKey ? "\x1b[Z" : "\t"
+  if (key === "Escape") return alt + "\x1b"
+  if (key === "Enter") return alt + "\r"
+  if (key === "Backspace") return alt + (ctrlKey ? "\b" : "\x7f")
+  if (ctrlKey) {
+    if (/^Key[A-Z]$/.test(event.code)) return alt + String.fromCharCode(event.code.charCodeAt(3) - 64)
+    if (key === " " || key === "@") return alt + "\x00"
+    if (/^[3-7]$/.test(key)) return alt + String.fromCharCode(24 + Number(key))
+    if (key === "8") return alt + "\x7f"
+    if (/^[\x5b-\x5f]$/.test(key)) return alt + String.fromCharCode(key.charCodeAt(0) - 64)
+    return ""
+  }
+  if ([...key].length !== 1) return ""
+  return macKeyboard && !term.options?.macOptionIsMeta ? key : alt + key
+}
+
 export function handleTerminalKey(
   term: Terminal,
   event: KeyboardEvent,
@@ -591,45 +846,88 @@ export function handleTerminalKey(
   if (event.type !== "keydown" || event.defaultPrevented) return !event.defaultPrevented
   const step = keyTrigger(event)
   if (!step) return true
+  const physical = keyTrigger(event, true)
   const session = shortcutState(term, prefs.keybind || "")
-  if (reservedStep(step)) {
-    session.pending = ""
+  const consume = () => {
+    event.preventDefault()
+    event.stopPropagation()
     return false
   }
-  const now = Date.now()
-  const previous = now - session.started < 1800 ? session.pending : ""
-  session.pending = ""
-  let trigger = previous ? previous + ">" + step : step
-  if (!session.bindings.has(trigger) && !session.prefixes.has(trigger)) trigger = step
-  const binding = session.bindings.get(trigger)
-  const pending = session.prefixes.get(trigger)
-  const cancelled =
-    previous && (step === "escape" || session.bindings.get(step)?.action === "end_key_sequence")
-  if (cancelled) {
-    if (
-      session.bindings.get(step)?.action === "end_key_sequence" &&
-      session.bindings.get(step)?.prefixes?.includes("unconsumed")
-    )
-      return true
-  } else if (pending) {
-    // A shared prefix belongs to all available continuations. It can pass
-    // through only if none of them needs the terminal to consume the key.
-    const candidates = pending.filter(
-      (item) => !item.prefixes?.includes("performable") || canPerform(term, item, hooks),
-    )
-    if (!candidates.length) return true
-    session.pending = trigger
-    session.started = now
-    if (candidates.every((item) => item.prefixes?.includes("unconsumed"))) return true
-  } else {
-    if (!binding || binding.action === "unbind") return true
-    if (binding.action === "adjust_selection" && !term.hasSelection()) return true
-    const conditional = binding.prefixes?.includes("performable")
-    if (conditional && !canPerform(term, binding, hooks)) return true
-    const performed = runBinding(term, binding, hooks)
-    if ((conditional && !performed) || binding.prefixes?.includes("unconsumed")) return true
+  const flush = () => {
+    const held = session.held.join("")
+    session.held = []
+    if (held && !term.options?.disableStdin) term.input(held, true)
   }
-  event.preventDefault()
-  event.stopPropagation()
-  return false
+  const replay = () => {
+    flush()
+    clearPending(session)
+  }
+  if (reservedStep(step) || reservedStep(physical)) {
+    replay()
+    anchors.delete(term)
+    return false
+  }
+  const root = lookup(session.root, step, physical, event)
+  let node = session.pending && lookup(session.pending, step, physical, event)
+  if (session.pending && !node) {
+    // An explicitly bound Escape *inside* the sequence has priority.
+    if (step === "escape" || root?.binding?.action === "end_key_sequence") {
+      replay()
+      return root?.binding?.action === "end_key_sequence" && root.binding.prefixes?.includes("unconsumed")
+        ? true
+        : consume()
+    }
+    if (session.finish) session.finish()
+    else replay()
+  }
+  node ??= root
+  if (!node) {
+    anchors.delete(term)
+    return true
+  }
+  const canRun = (item: Binding) =>
+    item.action !== "unbind" &&
+    (item.action !== "adjust_selection" || hasAnchor(term)) &&
+    (!item.prefixes?.includes("performable") || canPerform(term, item, hooks))
+  const binding = node.binding
+  const candidates = node.continuations.filter(canRun)
+  const ready = binding && canRun(binding)
+  if (candidates.length) {
+    clearTimeout(session.timer)
+    session.finish = undefined
+    session.pending = node
+    if (ready) candidates.push(binding)
+    const through = candidates.every((item) => item.prefixes?.includes("unconsumed"))
+    if (through) flush()
+    else session.held.push(prefixInput(term, event))
+    if (ready) {
+      // Old hand-written settings may contain both a complete shortcut and
+      // a longer sequence. Only an ambiguous shortcut needs a timeout.
+      session.finish = () => {
+        if (binding.action === "end_key_sequence" || !canRun(binding)) return replay()
+        const passthrough = binding.prefixes?.includes("unconsumed")
+        if (passthrough) replay()
+        else clearPending(session)
+        runBinding(term, binding, hooks, event.key)
+      }
+      session.timer = setTimeout(session.finish, 1000)
+    }
+    return through || consume()
+  }
+  if (!ready) {
+    replay()
+    anchors.delete(term)
+    return true
+  }
+  if (binding.action !== "adjust_selection") anchors.delete(term)
+  const through = binding.prefixes?.includes("unconsumed")
+  if (binding.action === "end_key_sequence" || through) replay()
+  else clearPending(session)
+  const performed = runBinding(term, binding, hooks, event.key)
+  if (
+    through ||
+    (!performed && (binding.prefixes?.includes("performable") || binding.action === "cursor_key"))
+  )
+    return true
+  return consume()
 }

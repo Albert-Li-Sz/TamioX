@@ -53,6 +53,9 @@ export const openLocal = (path: string) => native<void>("local_file_action", { p
 export const revealLocal = (path: string) => native<void>("local_file_action", { path, action: "reveal" })
 export const createExportFolder = () => native<string>("create_export_folder")
 export const notifyTransfer = (
-  success: boolean,
+  outcome: boolean | "warning",
   direction: "upload" | "download" | "transfer" = "transfer",
-) => native<void>("notify_transfer", { status: success ? direction : "failed", chinese: language === "zh" })
+) => {
+  const status = outcome === "warning" ? "warning" : outcome ? direction : "failed"
+  return native<void>("notify_transfer", { status, chinese: language === "zh" })
+}

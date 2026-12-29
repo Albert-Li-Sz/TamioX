@@ -4,9 +4,11 @@ import { call, t } from "./api"
 import { Modal } from "./Editor"
 import {
   defaultSSHPath,
-  initialChoice,
+  scanChoices,
   PickFile,
   ready,
+  resolvedChoices,
+  scanError,
   selections,
   SSHInput,
   SSHReview,
@@ -19,6 +21,22 @@ import "./Import.css"
 
 const sources = { local: "Tamio on this Mac", sync: "Tamio sync file", ssh: "SSH Config" }
 type Source = keyof typeof sources
+type ImportRecord = {
+  id: string
+  kind: string
+  name: string
+  status: string
+  selected: boolean
+  deletion: boolean
+}
+type StartupReview = {
+  host: string
+  label: string
+  endpoint: string
+  code: string
+  revision: string
+  enabled: boolean
+}
 type Counts = {
   hosts: number
   updated: number
@@ -34,23 +52,162 @@ type Counts = {
   disabledStartup: number
   disabledAutomatic: number
   pinned: number
+  skippedPins?: number
   autoAuth: number
   proxies: number
   customAgents: number
   legacy: boolean
   needsReview: boolean
   knownHosts: Record<string, string>
+  conflictingKeys?: Record<string, [string, string]>
   activity: number
+  activityLimited?: boolean
+  refreshed?: number
+  removed?: number
+  records?: ImportRecord[]
+  startup?: StartupReview[]
   preferences: Record<string, unknown>
 }
 type Preview = Counts & { token: string }
-type ImportProps = { catalog: Catalog; done: (c: Catalog) => void; close: () => void }
-const optional = {
-  preferences: "Appearance, terminal display and connection settings still at defaults",
-  activity: "Activity summaries and outcomes without command details or output",
+type ImportProps = { catalog: Catalog; done: (c: Catalog) => void; close: () => void; initialSource?: "ssh" }
+const categories = {
+  hosts: "Servers",
+  identities: "Identities",
+  snippets: "Snippets",
+  forwards: "Port forwards",
+  preferences: "Appearance, terminal, connection and close confirmation settings",
+  activity: "Activity summaries and outcomes",
   knownHosts: "Verified host fingerprints for matching servers",
 }
-const initialOptions = { allowLegacy: false, knownHosts: false, preferences: false, activity: false }
+const initialOptions = {
+  listRecords: true,
+  hosts: true,
+  identities: true,
+  snippets: true,
+  forwards: true,
+  allowLegacy: false,
+  knownHosts: false,
+  unpairedKeys: false,
+  preferences: false,
+  replacePreferences: false,
+  activity: false,
+  activityDetails: false,
+  refreshExisting: false,
+  reviewStartup: false,
+}
+const categoryKeys = Object.keys(categories) as (keyof typeof categories)[]
+
+function RecordPicker({
+  rows,
+  selected,
+  busy,
+  change,
+}: {
+  rows: ImportRecord[]
+  selected: Set<string>
+  busy: boolean
+  change: (next: Set<string>) => void
+}) {
+  const [query, setQuery] = useState("")
+  const [start, setStart] = useState(0)
+  useEffect(() => {
+    setStart(0)
+    setQuery("")
+  }, [rows])
+  const term = query.trim().toLowerCase()
+  const matches = term
+    ? rows.filter((row) =>
+        [row.name, row.id, t(row.kind), t(row.status)].some((value) => value.toLowerCase().includes(term)),
+      )
+    : rows
+  const page = matches.slice(start, start + 50)
+  function toggle(items: ImportRecord[], checked: boolean) {
+    const next = new Set(selected)
+    for (const row of items) {
+      if (checked) next.add(row.id)
+      else next.delete(row.id)
+    }
+    change(next)
+  }
+  return (
+    <section className="importList">
+      <strong>
+        {t("Choose records")} · {selected.size} / {rows.length}
+      </strong>
+      {rows.some((row) => row.deletion) && (
+        <p className="error">
+          {t(
+            "Select a deletion individually to remove its local copy. Check each name and ID before importing.",
+          )}
+        </p>
+      )}
+      <input
+        type="search"
+        aria-label={t("Filter by group, type, name, ID or status")}
+        placeholder={t("Filter by group, type, name, ID or status")}
+        value={query}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.preventDefault()
+        }}
+        onChange={(e) => {
+          setQuery(e.target.value)
+          setStart(0)
+        }}
+      />
+      <div className="inline importSelect">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            toggle(
+              matches.filter((row) => !row.deletion),
+              true,
+            )
+          }
+        >
+          {t("Select matches except deletions")}
+        </button>
+        <button type="button" disabled={busy} onClick={() => toggle(matches, false)}>
+          {t("Deselect matches")}
+        </button>
+      </div>
+      {page.map((row) => (
+        <label className="importCheck" key={row.id}>
+          <input
+            type="checkbox"
+            checked={selected.has(row.id)}
+            disabled={busy}
+            onChange={(e) => toggle([row], e.target.checked)}
+          />
+          <span>
+            {t(row.kind)} · <bdi>{row.name || row.id}</bdi>
+            <small className={row.deletion ? "error" : ""}>
+              {selected.has(row.id) === row.selected ? t(row.status) : t("Preview again")}
+              {row.name && (
+                <>
+                  {" "}
+                  · <code>{row.id}</code>
+                </>
+              )}
+            </small>
+          </span>
+        </label>
+      ))}
+      {!matches.length && <small>{t("No matching records")}</small>}
+      {matches.length > 50 && (
+        <div className="inline importSelect">
+          <button type="button" disabled={!start} onClick={() => setStart(start - 50)}>
+            {t("Previous")}
+          </button>
+          {start + 1}–{start + page.length} / {matches.length}
+          <button type="button" disabled={start + 50 >= matches.length} onClick={() => setStart(start + 50)}>
+            {t("Next")}
+          </button>
+        </div>
+      )}
+    </section>
+  )
+}
 
 function cancel(token: string) {
   if (token) void call("tamio_cancel", { token }).catch(() => {})
@@ -63,6 +220,8 @@ function records(counts: Counts) {
     counts.snippets +
     counts.forwards +
     (counts.updated || 0) +
+    (counts.refreshed || 0) +
+    (counts.removed || 0) +
     Object.keys(counts.knownHosts ?? {}).length +
     Object.keys(counts.preferences ?? {}).length +
     (counts.activity || 0)
@@ -71,6 +230,7 @@ function records(counts: Counts) {
 
 function Summary({ counts, complete, source }: { counts: Counts; complete: boolean; source: Source }) {
   const pins = Object.entries(counts.knownHosts ?? {})
+  const conflicts = Object.entries(counts.conflictingKeys ?? {})
   const preferences = Object.entries(counts.preferences ?? {})
   const rows = [
     ["Servers", counts.hosts],
@@ -78,6 +238,8 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
     ["Snippets", counts.snippets],
     ["Port forwards", counts.forwards],
     [complete ? "Servers replaced" : "Servers to replace", counts.updated],
+    [complete ? "Records updated" : "Records to update", counts.refreshed ?? 0],
+    [complete ? "Records deleted" : "Records to delete", counts.removed ?? 0],
     ["Known Hosts", pins.length],
     ["Settings", preferences.length],
     ["Activity", counts.activity],
@@ -90,11 +252,13 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
     ["Legacy servers skipped because the address is already trusted", counts.skippedLegacyTrust],
     ["Servers that need authentication setup", counts.pendingAuth],
     ["Servers with startup snippets disabled", counts.disabledStartup],
+    ["Servers with approved startup snippets", counts.startup?.filter((item) => item.enabled).length ?? 0],
     ["Servers with proxy commands", counts.proxies],
     ["Custom agent sockets", counts.customAgents],
     ["Servers with automatic login", counts.autoAuth],
     ["Identities excluded from automatic login", counts.disabledAutomatic],
     ["Pinned servers", counts.pinned],
+    ["Pins skipped until login is configured", counts.skippedPins ?? 0],
   ] as const
   return (
     <>
@@ -130,8 +294,12 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
       )}
       {counts.legacy && (
         <p className="error">
-          {t("These legacy records lack an integrity check. Import only data you trust.")}
+          {t("These legacy records lack an integrity check. Import only data you trust.")}{" "}
+          {t("Settings, activity, host keys and updates are excluded from legacy imports.")}
         </p>
+      )}
+      {counts.activityLimited && (
+        <p className="error">{t("Activity reached the import limit. Some older steps were skipped.")}</p>
       )}
       {!!(counts.proxies || counts.customAgents || counts.autoAuth || counts.disabledAutomatic) && (
         <p>
@@ -139,6 +307,24 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
             "Edit imported servers and identities to approve proxy commands, custom agent sockets and automatic login on this device.",
           )}
         </p>
+      )}
+      {!!conflicts.length && (
+        <section className="importList">
+          <strong className="error">
+            {t(
+              "Conflicting fingerprints were skipped. Check each server before changing your local trust settings.",
+            )}
+          </strong>
+          {conflicts.map(([endpoint, [saved, imported]]) => (
+            <code key={endpoint}>
+              {endpoint}
+              <br />
+              {t("On this device")} · {saved}
+              <br />
+              {t("In Tamio")} · {imported}
+            </code>
+          ))}
+        </section>
       )}
       {!!pins.length && !complete && (
         <section className="importList">
@@ -155,6 +341,12 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
       {!!preferences.length && !complete && (
         <section className="importList">
           <strong>{t("Settings to apply")}</strong>
+          {counts.preferences.confirmClose === false && (
+            <p className="error">{t("Importing these settings will turn off session close confirmation.")}</p>
+          )}
+          {counts.preferences.monitor === true && (
+            <p className="error">{t("Live status will be enabled and can reconnect to trusted servers.")}</p>
+          )}
           {preferences.map(([name, value]) => (
             <code key={name}>
               {name} = {String(value)}
@@ -165,21 +357,26 @@ function Summary({ counts, complete, source }: { counts: Counts; complete: boole
       <p>
         {t(
           source === "ssh"
-            ? "Only selected servers and credentials are saved. Host keys and startup commands are excluded."
-            : "Existing records, local permissions and startup commands stay unchanged.",
+            ? "Only selected servers and credentials are saved. SSH configuration files cannot add trusted host keys or startup commands."
+            : "Login credentials of existing servers and local permissions stay unchanged. Imported commands are never enabled automatically.",
         )}
       </p>
+      {!complete && source !== "ssh" && records(counts) > 0 && (
+        <small>{t("This preview expires after five minutes or when your local data changes.")}</small>
+      )}
     </>
   )
 }
 
-export function Import({ catalog, close, done }: ImportProps) {
+export function Import({ catalog, close, done, initialSource }: ImportProps) {
   const [local, setLocal] = useState<boolean>()
-  const [choice, setChoice] = useState<Source>()
+  const [choice, setChoice] = useState<Source | undefined>(initialSource)
   const source = choice ?? (local ? "local" : "sync")
   const [path, setPath] = useState("")
   const [options, setOptions] = useState(initialOptions)
-  const [input, setInput] = useState<SSHSource>({ path: defaultSSHPath, text: "", system: false })
+  const [selected, setSelected] = useState(new Set<string>())
+  const [startup, setStartup] = useState(new Set<string>())
+  const [input, setInput] = useState<SSHSource>({ path: defaultSSHPath, text: "", system: true, options: {} })
   const [scan, setScan] = useState<Scan>()
   const [approved, setApproved] = useState<string[]>([])
   const [choices, setChoices] = useState<Choice[]>([])
@@ -215,14 +412,17 @@ export function Import({ catalog, close, done }: ImportProps) {
 
   const total = counts ? records(counts) : choices.filter((v) => v.selected).length
   const includes = !!scan?.includes.length
-  const finished = complete || (counts && !total)
+  const changed =
+    counts?.records?.some((row) => row.selected !== selected.has(row.id)) ||
+    counts?.startup?.some((item) => item.enabled !== startup.has(item.host))
+  const finished = complete || (counts && !total && !changed)
   const disabled =
     !!busy ||
     local === undefined ||
     (counts
-      ? counts.needsReview && !confirmed
+      ? !changed && counts.needsReview && !confirmed
       : source !== "ssh"
-        ? false
+        ? !categoryKeys.some((key) => options[key])
         : !scan
           ? !(input.path ?? input.text).trim()
           : !reviewed || (!includes && (!total || !scan.hosts.every((item, i) => ready(item, choices[i])))))
@@ -249,10 +449,12 @@ export function Import({ catalog, close, done }: ImportProps) {
     setError("")
   }
 
-  async function scanConfig(config: SSHSource) {
-    const paths = [...approved, ...(scan?.includes ?? [])]
+  async function scanConfig(config: SSHSource, restart = false) {
+    const paths = restart ? [] : [...approved, ...(scan?.includes ?? [])]
     const result = await call<Scan>("openssh_scan", {
-      ...config,
+      path: config.path,
+      system: !!config.path && config.system,
+      options: config.path ? config.options : {},
       text: config.path ? "" : config.text,
       approved: paths,
     })
@@ -260,7 +462,7 @@ export function Import({ catalog, close, done }: ImportProps) {
     review.current = result.token
     setApproved(paths)
     setScan(result)
-    setChoices(result.hosts.map(initialChoice))
+    setChoices(scanChoices(result, config.checkSaved))
     setReviewed(false)
   }
 
@@ -274,7 +476,7 @@ export function Import({ catalog, close, done }: ImportProps) {
       if (!mounted.current) return cancel(result.token)
       review.current = result.token
       setScan(result)
-      setChoices(result.hosts.map(initialChoice))
+      setChoices(resolvedChoices(scan, result, choices, input.checkSaved))
     } catch (reason) {
       resetScan()
       setError(t(String(reason)))
@@ -302,6 +504,7 @@ export function Import({ catalog, close, done }: ImportProps) {
           i === index
             ? {
                 ...choice,
+                acknowledged: false,
                 agentKey: result.fingerprint,
                 matchedIdentities: result.identities,
                 useAllAgentKeys: false,
@@ -316,15 +519,17 @@ export function Import({ catalog, close, done }: ImportProps) {
     }
   }
 
-  async function useDefault() {
-    const config = { ...input, path: defaultSSHPath }
+  async function useDefault(path = defaultSSHPath, checkSaved = false) {
+    if (busy || !mounted.current) return
+    const config = { ...input, path, checkSaved }
+    if (scan) resetScan()
     setInput(config)
     setBusy("preview")
     setError("")
     try {
-      await scanConfig(config)
+      await scanConfig(config, true)
     } catch (reason) {
-      setError(t(String(reason)))
+      setError(scanError(reason))
     } finally {
       setBusy(undefined)
     }
@@ -344,7 +549,19 @@ export function Import({ catalog, close, done }: ImportProps) {
         source,
         path: source === "sync" ? path : "",
         password: passphrase.current?.value ?? "",
-        options,
+        options: {
+          ...options,
+          startup: Object.fromEntries(
+            (counts?.startup ?? [])
+              .filter((item) => selected.has(item.host) && startup.has(item.host))
+              .map((item) => [item.host, item.revision]),
+          ),
+          selected: counts?.records
+            ?.filter((row) => !row.deletion && selected.has(row.id))
+            .map((row) => row.id),
+          remove:
+            counts?.records?.filter((row) => row.deletion && selected.has(row.id)).map((row) => row.id) ?? [],
+        },
       })
       if (passphrase.current) passphrase.current.value = ""
     }
@@ -353,6 +570,8 @@ export function Import({ catalog, close, done }: ImportProps) {
     if (!mounted.current) return cancel(token)
     pending.current = token
     setConfirmed(false)
+    setSelected(new Set(summary.records?.filter((row) => row.selected).map((row) => row.id)))
+    setStartup(new Set(summary.startup?.filter((item) => item.enabled).map((item) => item.host)))
     setCounts(summary)
   }
 
@@ -361,7 +580,7 @@ export function Import({ catalog, close, done }: ImportProps) {
     if (disabled || finished) return
     setError("")
     try {
-      if (!counts) {
+      if (!counts || changed) {
         await preview(e.currentTarget)
       } else {
         setBusy("commit")
@@ -372,9 +591,9 @@ export function Import({ catalog, close, done }: ImportProps) {
         setComplete(true)
       }
     } catch (e) {
-      if (counts) back()
+      if (counts && !changed) back()
       if (String(e).includes("expired") || String(e).includes("changed.")) resetScan()
-      setError(t(String(e)))
+      setError(source === "ssh" ? scanError(e) : t(String(e)))
     } finally {
       setBusy(undefined)
     }
@@ -388,8 +607,60 @@ export function Import({ catalog, close, done }: ImportProps) {
             <p role="status">{t("Loading…")}</p>
           ) : counts ? (
             <>
-              <Summary counts={counts} complete={complete} source={source} />
-              {!finished && counts.needsReview && (
+              {changed ? (
+                <strong role="status">{t("Selection changed. Preview again before importing.")}</strong>
+              ) : (
+                <Summary counts={counts} complete={complete} source={source} />
+              )}
+              {!complete && !!counts.records?.length && (
+                <RecordPicker
+                  rows={counts.records}
+                  selected={selected}
+                  busy={!!busy}
+                  change={(next) => {
+                    setSelected(next)
+                    setStartup((previous) => new Set([...previous].filter((id) => next.has(id))))
+                    setConfirmed(false)
+                  }}
+                />
+              )}
+              {!complete &&
+                counts.startup?.map(
+                  (item) =>
+                    selected.has(item.host) && (
+                      <section className="importList" key={item.host}>
+                        <strong>
+                          {t("Startup snippet")} · <bdi>{item.label || item.host}</bdi>
+                        </strong>
+                        <code>{item.endpoint} · {item.host}</code>
+                        <code dir="ltr" className="importStartup">
+                          {item.code}
+                        </code>
+                        <label className="importCheck">
+                          <input
+                            type="checkbox"
+                            disabled={!!busy}
+                            checked={startup.has(item.host)}
+                            onChange={(e) => {
+                              const next = new Set(startup)
+                              if (e.target.checked) next.add(item.host)
+                              else next.delete(item.host)
+                              setStartup(next)
+                              setConfirmed(false)
+                            }}
+                          />
+                          {t("Run this command automatically when opening a terminal on this server")}
+                        </label>
+                      </section>
+                    ),
+                )}
+              {changed && source === "sync" && (
+                <label>
+                  {t("Re-enter the sync passphrase to preview your selection")}
+                  <input required ref={passphrase} type="password" autoComplete="off" />
+                </label>
+              )}
+              {!finished && !changed && counts.needsReview && (
                 <label className="importCheck">
                   <input
                     type="checkbox"
@@ -431,9 +702,10 @@ export function Import({ catalog, close, done }: ImportProps) {
               </>
             ) : (
               <SSHReview
-                key={scan.token}
                 scan={scan}
+                rescan={input.path ? () => useDefault(input.path ?? defaultSSHPath, true) : undefined}
                 resolveNative={resolveNative}
+                preferNative={input.preferNative}
                 readPublic={readPublic}
                 busy={!!busy}
                 catalog={catalog}
@@ -533,23 +805,6 @@ export function Import({ catalog, close, done }: ImportProps) {
                       <input required ref={passphrase} type="password" autoComplete="off" />
                     </label>
                   </fieldset>
-                  <details className="importOptions">
-                    <summary>
-                      <ChevronRight />
-                      {t("Optional records in this sync file")}
-                    </summary>
-                    {(Object.keys(optional) as (keyof typeof optional)[]).map((key) => (
-                      <label key={key} className="importCheck">
-                        <input
-                          type="checkbox"
-                          disabled={!!busy}
-                          checked={options[key]}
-                          onChange={(e) => setOptions({ ...options, [key]: e.target.checked })}
-                        />
-                        {t(optional[key])}
-                      </label>
-                    ))}
-                  </details>
                 </>
               ) : (
                 <SSHInput
@@ -559,6 +814,97 @@ export function Import({ catalog, close, done }: ImportProps) {
                   busy={!!busy}
                   error={setError}
                 />
+              )}
+              {source !== "ssh" && (
+                <section className="importList">
+                  <strong>{t("Categories to import")}</strong>
+                  <small>
+                    {t(
+                      "Deselect damaged categories to import the rest. Include servers to match port forwards and activity, and identities to keep login details.",
+                    )}
+                  </small>
+                  {categoryKeys.map((key) => (
+                    <label key={key} className="importCheck">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={options[key]}
+                        onChange={(e) => setOptions({ ...options, [key]: e.target.checked })}
+                      />
+                      {t(categories[key])}
+                    </label>
+                  ))}
+                  {options.knownHosts && (
+                    <label className="importCheck">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={options.unpairedKeys}
+                        onChange={(e) => setOptions({ ...options, unpairedKeys: e.target.checked })}
+                      />
+                      {t(
+                        "Also review fingerprints without a matching server. Existing fingerprints are never replaced.",
+                      )}
+                    </label>
+                  )}
+                  {options.preferences && (
+                    <>
+                      <label className="importCheck">
+                        <input
+                          type="checkbox"
+                          disabled={!!busy}
+                          checked={options.replacePreferences}
+                          onChange={(e) => setOptions({ ...options, replacePreferences: e.target.checked })}
+                        />
+                        {t("Replace customized settings after review")}
+                      </label>
+                      <small>
+                        {t(
+                          "Check live monitoring and close confirmation in the preview. Shortcuts, clipboard permissions and terminal replies stay local.",
+                        )}
+                      </small>
+                    </>
+                  )}
+                  {options.activity && (
+                    <label className="importCheck">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={options.activityDetails}
+                        onChange={(e) => setOptions({ ...options, activityDetails: e.target.checked })}
+                      />
+                      {t(
+                        "Include commands and the last 600 characters of each result. Even after filtering, history may contain sensitive data visible to approved agents.",
+                      )}
+                    </label>
+                  )}
+                  {options.hosts && options.snippets && (
+                    <label className="importCheck">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={options.reviewStartup}
+                        onChange={(e) => setOptions({ ...options, reviewStartup: e.target.checked })}
+                      />
+                      {t(
+                        "Review startup commands for new servers. Each command needs separate approval. Long, sensitive or mismatched commands stay disabled.",
+                      )}
+                    </label>
+                  )}
+                  {(options.hosts || options.snippets || options.forwards) && (
+                    <label className="importCheck">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={options.refreshExisting}
+                        onChange={(e) => setOptions({ ...options, refreshExisting: e.target.checked })}
+                      />
+                      {t(
+                        "Update matching server descriptions, snippets and port forwards. Changed startup snippets will be disabled.",
+                      )}
+                    </label>
+                  )}
+                </section>
               )}
             </>
           )}
@@ -587,15 +933,17 @@ export function Import({ catalog, close, done }: ImportProps) {
           ) : (
             <button className="primary" disabled={disabled}>
               {busy && <LoaderCircle className="spin" />}
-              {counts
-                ? `${t("Import")} (${total})`
-                : includes
-                  ? t("Read included files")
-                  : source === "ssh" && !scan
-                    ? t("Scan configuration")
-                    : scan
-                      ? `${t("Preview")} (${total})`
-                      : t("Preview")}
+              {changed
+                ? t("Preview again")
+                : counts
+                  ? `${t("Import")} (${total})`
+                  : includes
+                    ? t("Read included files")
+                    : source === "ssh" && !scan
+                      ? t("Scan configuration")
+                      : scan
+                        ? `${t("Preview")} (${total})`
+                        : t("Preview")}
             </button>
           )}
         </footer>

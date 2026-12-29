@@ -16,4 +16,11 @@ their original attribution. See Themes-LICENSE.txt for the MIT license.
 
 TamioX keeps the theme names and colors, stores the colors in compact arrays,
 and uses its own cross-platform controls, keyboard handling, and xterm.js
-renderer integration. No Ghostty icons, font binaries or Swift code are bundled.
+renderer integration. No Ghostty icons or Swift code are bundled.
+
+JetBrains Mono and JetBrains Mono Italic are bundled as unmodified variable
+fonts. Copyright 2020 The JetBrains Mono Project Authors
+(https://github.com/JetBrains/JetBrainsMono). See JetBrainsMono-OFL.txt.
+
+The named color lookup table is adapted from the X.Org rgb.txt database.
+Names are lowercased and spaces removed. See X11-LICENSE.txt.

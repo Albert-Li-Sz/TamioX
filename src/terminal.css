@@ -1,5 +1,6 @@
 section.terminalPane {
   position: relative;
+  margin: 12px 24px 0;
   container: terminal / inline-size;
   min-width: 0;
   flex-direction: row;
@@ -20,7 +21,7 @@ section.terminalPane {
   container: terminal-column / inline-size;
 }
 .terminalPane .termSurface {
-  border-radius: 14px;
+  border-radius: 10px;
   overflow: hidden;
 }
 .terminalPane .termViewport {
@@ -37,7 +38,8 @@ section.terminalPane {
   resize: none;
 }
 .terminalPane .termStatus {
-  padding: 3px 2px 0;
+  min-height: 24px;
+  padding: 0 2px;
   gap: 10px;
   font-variant-numeric: tabular-nums;
   background: transparent;
@@ -48,42 +50,60 @@ section.terminalPane {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 48px;
+  min-width: 8px;
   flex: 1;
 }
 .terminalPane .termIdentity bdi,
 .terminalPane .termSnippetRun strong,
 .terminalPane .termSnippetRun .grow > span {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .terminalPane .termMetrics {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  justify-content: flex-end;
   column-gap: 11px;
 }
 .terminalPane .termMetrics span {
   white-space: nowrap;
 }
-.terminalPane .termTools {
+#terminal-tools {
   display: flex;
   align-items: center;
+  gap: 6px;
+  flex: none;
+}
+@media (max-width: 1090px) {
+  .workspaceToolbar:has(#terminal-tools) {
+    gap: 6px;
+  }
+  #terminal-tools .termReconnect {
+    padding-inline: 7px;
+  }
+  #terminal-tools .termReconnect span {
+    display: none;
+  }
+}
+:is(.terminalPane, #terminal-tools) .termTools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
   margin-left: auto;
 }
-.terminalPane .termTools button {
+:is(.terminalPane, #terminal-tools) .termTools button {
   padding: 0 4px;
 }
-.terminalPane .termTools svg {
+:is(.terminalPane, #terminal-tools) .termTools svg {
   width: 15px;
   height: 15px;
 }
-.terminalPane .termZoom {
+:is(.terminalPane, #terminal-tools) .termZoom {
   min-width: 26px;
 }
-.terminalPane .icon[aria-pressed="true"],
+:is(.terminalPane, #terminal-tools) .icon[aria-pressed="true"],
 .terminalPane .icon[aria-expanded="true"] {
   background: var(--row);
   color: var(--accent);
@@ -101,9 +121,17 @@ section.terminalPane {
   gap: 8px;
 }
 .terminalPane .termDisconnected {
+  min-height: 36px;
+  padding: 4px 12px;
   max-height: 40%;
   overflow: auto;
   border-bottom: 1px solid var(--line);
+}
+.terminalPane .termDisconnected small {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
 }
 .terminalPane .termDisconnected .grow,
 .terminalPane .termClipboard .grow {
@@ -140,7 +168,39 @@ section.terminalPane {
   top: 8px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(520px, calc(100% - 16px));
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 12px;
+  padding: 8px 8px 8px 12px;
+  width: max-content;
+  max-width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 16px);
+  overflow: auto;
+}
+:root[data-glass="true"] .terminalPane .termClipboard {
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+.terminalPane .termClipboard .termClipboardIcon,
+.terminalPane .termClipboard svg {
+  width: 14px;
+  height: 14px;
+  color: var(--secondary);
+}
+.terminalPane .termClipboard button {
+  min-height: 24px;
+  font-size: 12px;
+}
+.terminalPane .termClipboard .border {
+  padding: 2px 8px;
+}
+.terminalPane .termClipboard .icon {
+  width: 24px;
+  height: 24px;
+}
+.terminalPane .termClipboard .grow {
+  min-width: 0;
 }
 .terminalPane .termNotification {
   bottom: 12px;
@@ -154,6 +214,20 @@ section.terminalPane {
   border-radius: 8px;
   background: var(--sunken);
   unicode-bidi: isolate;
+}
+.terminalPane .termPasteDialog {
+  width: min(480px, calc(100vw - 32px));
+}
+.terminalPane .termPasteDialog .termPastePreview {
+  width: 100%;
+  height: min(110px, 32vh);
+  overflow: auto;
+  font: 11px/1.45 var(--mono);
+  padding: 6px 4px;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: inset 0 1px 2px #0001;
 }
 .terminalPane .terminalSnippets {
   display: flex;
@@ -204,6 +278,7 @@ section.terminalPane {
 }
 .terminalPane .termSnippet > .inline {
   gap: 0;
+  position: relative;
   border-radius: 9px;
 }
 .terminalPane .termSnippet .inline:hover,
@@ -212,22 +287,42 @@ section.terminalPane {
 }
 .terminalPane .termSnippet .termSnippetRun {
   flex: 1;
-  min-height: 44px;
-  padding: 6px 8px;
+  min-height: 42px;
+  padding: 4px 8px;
   gap: 9px;
   text-align: left;
   background: transparent;
 }
 .terminalPane .termSnippetSymbol {
   color: var(--secondary);
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--sunken);
+  border-radius: 6px;
 }
-.terminalPane .termSnippetSymbol svg:last-child,
-.terminalPane .termSnippetRun:is(:hover, :focus-visible):enabled svg:first-child {
-  display: none;
+.terminalPane .termSnippetRun:disabled {
+  pointer-events: none;
 }
-.terminalPane .termSnippetRun:is(:hover, :focus-visible):enabled svg:last-child {
-  display: block;
+.terminalPane .termSnippetRun .termSnippetPlay {
+  width: 12px;
+  height: 12px;
+  opacity: 0;
+  fill: currentColor;
   color: var(--accent);
+}
+.terminalPane .termSnippetRun:is(:hover, :focus-visible):enabled .termSnippetPlay {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .terminalPane .termSnippet .snippetMore:not(:focus-visible) {
+    position: absolute;
+    right: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 .terminalPane .termSnippetRun strong {
   font-weight: 500;
@@ -237,32 +332,21 @@ section.terminalPane {
   font: 11px/1.3 var(--mono);
   color: var(--secondary);
 }
-.terminalPane .termSnippetActions {
-  display: grid;
-  margin: 4px 2px;
-  padding: 4px;
-  background: var(--surface);
-  box-shadow:
-    0 1px 5px #0001,
-    inset 0 0 0 1px var(--line);
-  border-radius: 10px;
-}
-.terminalPane .termSnippetActions button {
-  justify-content: flex-start;
-  text-align: left;
-  gap: 8px;
-}
-.terminalPane .termSnippetActions svg {
-  color: var(--secondary);
-  width: 14px;
-}
 .terminalPane .termSnippetEmpty {
+  display: grid;
+  justify-items: center;
+  gap: 9px;
   text-align: center;
   color: var(--secondary);
   padding: 32px 12px;
 }
-.terminalPane .termSnippetEmpty p {
-  margin-top: 7px;
+.terminalPane .termSnippetEmpty > svg {
+  width: 32px;
+  height: 32px;
+  stroke-width: 1.5;
+}
+.terminalPane .termSnippetEmpty > strong {
+  color: var(--ink);
 }
 .terminalPane .termSnippetFooter {
   display: flex;
@@ -275,18 +359,22 @@ section.terminalPane {
   min-width: 76px;
 }
 
-@container terminal-column (max-width: 525px) {
+@container terminal-column (max-width: 365px) {
   .terminalPane .termMetrics {
-    order: 1;
-    width: 100%;
+    column-gap: 6px;
   }
 }
 @container terminal-column (max-width: 370px) {
+  .terminalPane .termClipboard {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 6px;
+  }
   .terminalPane .termClipboard .grow {
-    min-width: calc(100% - 28px);
+    grid-column: 2 / -1;
   }
   .terminalPane .termClipboard button:first-of-type {
-    margin-left: auto;
+    grid-column: 2;
+    justify-self: end;
   }
 }
 @container terminal (max-width: 680px) {

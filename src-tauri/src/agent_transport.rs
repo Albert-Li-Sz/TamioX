@@ -300,7 +300,8 @@ fn program() -> Result<PathBuf> {
 
 pub(super) fn executable() -> String {
     program()
-        .map(|p| display_path(&p.to_string_lossy()))
+        .ok()
+        .and_then(|p| p.to_str().filter(|s| super::label(s)).map(display_path))
         .unwrap_or_default()
 }
 
@@ -408,11 +409,14 @@ pub fn stdio(identifier: &str) -> bool {
             runtime.shutdown_background();
             result
         });
-    if !matches!(result, Ok(Ok(()))) {
-        eprintln!("TamioX MCP is unavailable. Open TamioX and enable MCP in Settings.");
-        std::process::exit(1);
+    match result {
+        Ok(Ok(())) => return true,
+        Ok(Err(err)) if err.to_string() == "MCP disabled" => {
+            eprintln!("TamioX MCP is disabled. Open TamioX and turn it on in Settings → MCP.");
+        }
+        _ => eprintln!("TamioX MCP is unavailable. Open TamioX and check Settings → MCP."),
     }
-    true
+    std::process::exit(1);
 }
 
 pub fn setup(app: AppHandle) {
@@ -531,7 +535,22 @@ async fn serve(
         }
         let app = app.clone();
         clients.spawn(async move {
-            if let Ok(Ok(source)) = tokio::task::spawn_blocking(move || origin(pid)).await {
+            let handle = app.clone();
+            let verified = tokio::task::spawn_blocking(move || -> Result<Origin> {
+                let source = origin(pid)?;
+                let agent = handle.state::<Agent>();
+                let mut live = agent.lock();
+                ensure!(live.serving(generation), "MCP unavailable");
+                let updated = live.observe_origin(crate::store(&handle)?, &source);
+                drop(live);
+                if !matches!(updated, Ok(false)) {
+                    changed(&handle);
+                }
+                updated?;
+                Ok(source)
+            })
+            .await;
+            if let Ok(Ok(source)) = verified {
                 let _ = protocol::serve(stream, app, generation, source).await;
             }
         });

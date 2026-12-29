@@ -1,44 +1,52 @@
-import { useCallback, useRef, useState } from "react"
-import { Clipboard, X } from "lucide-react"
-import { t } from "./api"
+import { useCallback, useState } from "react"
+import { ClipboardCopy, X } from "lucide-react"
+import { call, desktop, t } from "./api"
 import { Modal } from "./EditorFrame"
-import { clipboardNotice, type ClipboardAnswer } from "./terminalSession"
+import { SnippetIcon } from "./SnippetIcon"
+import {
+  clipboardConfirmations,
+  clipboardNotice,
+  type ClipboardAnswer,
+  type ClipboardPrompt,
+} from "./terminalSession"
 
-interface Confirmation {
-  kind: "link" | "paste"
-  reason: string
-  preview: string
-  answer: ClipboardAnswer
-}
-
-export function useTerminalClipboard(focus: () => void) {
+export function useTerminalClipboard(focus: () => void, notify: (reason: string) => void) {
   const [write, setWrite] = useState<{ answer: ClipboardAnswer }>()
   const [notice] = useState(() => clipboardNotice((answer) => setWrite(answer && { answer })))
-  const [prompt, setPrompt] = useState<Confirmation>()
-  const pending = useRef<ClipboardAnswer | undefined>(undefined)
-
-  const confirm = useCallback((kind: Confirmation["kind"], reason: string, preview: string) => {
-    pending.current?.(false)
-    return new Promise<boolean>((resolve) => {
-      const answer = (approved: boolean) => {
-        if (pending.current !== answer) return
-        pending.current = undefined
-        setPrompt(undefined)
-        resolve(approved)
-      }
-      pending.current = answer
-      setPrompt({ kind, reason, preview, answer })
+  const [prompt, setPrompt] = useState<ClipboardPrompt>()
+  const [questions] = useState(() => {
+    if (!desktop || !navigator.platform.startsWith("Mac")) return clipboardConfirmations(setPrompt)
+    return clipboardConfirmations(setPrompt, {
+      open: (id, reason, preview) =>
+        call<boolean>("native_alert", {
+          alert: {
+            title: t("Paste text that could run commands?"),
+            body: reason,
+            label: t("Paste"),
+            cancel: t("Cancel"),
+            paste: { id, preview },
+          },
+        }),
+      close: (id) => {
+        void call("cancel_terminal_paste", { id }).catch(() =>
+          notify(t("Paste cancelled. Close the remaining paste dialog.")),
+        )
+      },
     })
-  }, [])
-  const cancel = useCallback(() => {
-    pending.current?.(false)
-    notice.cancel()
-  }, [notice])
+  })
+  const cancel = useCallback(
+    (disconnected = true) => {
+      questions.cancel()
+      if (disconnected) notice.cancel()
+    },
+    [questions, notice],
+  )
   return {
     confirmClipboardWrite: notice.request,
-    confirmPaste: (reason: string, preview: string) => confirm("paste", reason, preview),
+    cancelClipboardWrite: notice.cancel,
+    confirmPaste: (reason: string, preview: string) => questions.confirm("paste", reason, preview),
     confirmLink: (url: string) =>
-      confirm("link", t("Check the destination before opening this link in your browser."), url),
+      questions.confirm("link", t("Check the destination before opening this link in your browser."), url),
     cancel,
     prompts: (
       <>
@@ -50,7 +58,9 @@ export function useTerminalClipboard(focus: () => void) {
               "A program requested clipboard access using OSC 52. Change the default in Mouse & Clipboard.",
             )}
           >
-            <Clipboard />
+            <span className="termClipboardIcon">
+              <SnippetIcon symbol="doc.on.clipboard" fallback={ClipboardCopy} size={14} />
+            </span>
             <span className="grow">{t("Blocked a program from copying to the clipboard")}</span>
             <button
               className="border"
@@ -76,20 +86,34 @@ export function useTerminalClipboard(focus: () => void) {
         )}
         {prompt && (
           <Modal
-            title={prompt.kind === "link" ? t("Open link?") : t("Paste into terminal?")}
+            className={prompt.kind === "paste" ? "termPasteDialog" : undefined}
+            title={prompt.kind === "link" ? t("Open link?") : t("Paste text that could run commands?")}
             close={() => prompt.answer(false)}
           >
             <div className="message">
               {prompt.reason}
-              <pre dir={prompt.kind === "link" ? "ltr" : "auto"} className="termPastePreview">
+              <pre
+                dir={prompt.kind === "link" ? "ltr" : "auto"}
+                className="termPastePreview"
+                tabIndex={0}
+              >
                 {prompt.preview}
               </pre>
             </div>
             <footer>
-              <button onClick={() => prompt.answer(false)}>{t("Cancel")}</button>
-              <button className="primary" onClick={() => prompt.answer(true)}>
-                {prompt.kind === "link" ? t("Open Link") : t("Paste")}
+              {prompt.kind === "paste" && (
+                <button className="primary" onClick={() => prompt.answer(true)}>
+                  {t("Paste")}
+                </button>
+              )}
+              <button className="border" onClick={() => prompt.answer(false)}>
+                {t("Cancel")}
               </button>
+              {prompt.kind === "link" && (
+                <button className="primary" onClick={() => prompt.answer(true)}>
+                  {t("Open Link")}
+                </button>
+              )}
             </footer>
           </Modal>
         )}

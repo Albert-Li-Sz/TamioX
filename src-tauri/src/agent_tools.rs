@@ -7,6 +7,7 @@ mod metrics;
 mod records;
 mod runner;
 mod schema;
+mod scope;
 #[cfg(test)]
 pub(crate) use runner::check_loopback;
 #[cfg(test)]
@@ -41,8 +42,8 @@ type Active<'a> = dyn Fn() -> bool + Sync + 'a;
 
 enum Action {
     Hosts,
-    Host,
-    Metrics,
+    Host { extended: bool },
+    Metrics { extended: bool },
     Export,
     Run(runner::Command),
     Identities,
@@ -61,6 +62,7 @@ pub(crate) struct Plan {
     pub(crate) summary: String,
     pub(crate) detail: String,
     pub(crate) require_once: bool,
+    snippet_id: Option<String>,
     action: Action,
 }
 
@@ -113,6 +115,7 @@ impl Plan {
             summary,
             detail,
             require_once: once,
+            snippet_id: None,
             action,
         })
     }
@@ -122,11 +125,12 @@ impl Plan {
         app: &AppHandle,
         vault: &Vault,
         step_id: &str,
+        args: &Value,
         active: &Active<'_>,
     ) -> Result<Value> {
         ensure!(active(), "Cancelled");
         if let Action::Change(change) = self.action {
-            return change.commit(app, vault, active);
+            return change.commit(app, vault, args, active);
         }
         // Re-read device permissions as well as data after a potentially long
         // approval. A revoked proxy or forgotten host key must take effect.
@@ -134,10 +138,10 @@ impl Plan {
         let fresh;
         let vault = if matches!(
             self.action,
-            Action::Host | Action::Metrics | Action::Run(_) | Action::Switch { .. }
+            Action::Host { .. } | Action::Metrics { .. } | Action::Run(_) | Action::Switch { .. }
         ) {
             fresh = crate::snapshot(app)?;
-            unchanged(vault, &fresh)?;
+            scope::execution(vault, &fresh, &self)?;
             &fresh
         } else {
             vault
@@ -152,13 +156,13 @@ impl Plan {
             Action::Hosts => Ok(Value::Array(
                 hosts.iter().map(|h| records::host_info(vault, h)).collect(),
             )),
-            Action::Host => {
+            Action::Host { extended } => {
                 let h = hosts.first().context("Server not found")?;
                 let mut result = records::host_info(vault, h);
-                batch.add_status(approved, h, &mut result)?;
+                batch.add_status(approved, h, &mut result, extended)?;
                 Ok(result)
             }
-            Action::Metrics => batch.metrics_for(approved, &hosts),
+            Action::Metrics { extended } => batch.metrics_for(approved, &hosts, extended),
             Action::Export => records::export(vault, &hosts),
             Action::Run(command) => batch.run(&hosts, command),
             Action::Identities => Ok(Value::Array(
@@ -187,7 +191,11 @@ impl Plan {
                 let rule = records::forward(vault, &id)?;
                 ensure!(active(), "Cancelled");
                 let status = if start {
-                    Some(forward::start(app, rule.clone(), vault.login(&rule.host)?)?)
+                    Some(forward::start_mcp(
+                        app,
+                        rule.clone(),
+                        vault.login(&rule.host)?,
+                    )?)
                 } else {
                     forward::stop(app, &id)?;
                     None
@@ -208,7 +216,7 @@ impl Plan {
 impl Action {
     fn opens_connection(&self, vault: &Vault) -> bool {
         match self {
-            Self::Host | Self::Metrics => crate::monitor::monitor_enabled(vault),
+            Self::Host { .. } | Self::Metrics { .. } => crate::monitor::monitor_enabled(vault),
             Self::Run(_) | Self::Switch { start: true, .. } => true,
             Self::Change(c) => c.starts_forward(),
             _ => false,
@@ -216,28 +224,13 @@ impl Action {
     }
 }
 
-fn unchanged(approved: &Vault, current: &Vault) -> Result<()> {
-    // Activity is appended while the prompt is open. Check configuration and
-    // credentials only, and never restore an old snapshot over newer edits.
-    let a = &approved.catalog;
-    let b = &current.catalog;
-    ensure!(
-        a.hosts == b.hosts
-            && a.forwards == b.forwards
-            && a.snippets == b.snippets
-            && a.identities == b.identities
-            && a.known == b.known
-            && approved.credentials == current.credentials,
-        "Saved configuration changed. Review the request again."
-    );
-    Ok(())
-}
-
 pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
-    schema::validate(tool, args)?;
+    let normalized = schema::validate(tool, args)?;
     if tool.starts_with("add_") || tool.starts_with("update_") {
         changes::check_fields(vault, args)?;
     }
+    let original = args;
+    let args = &normalized;
     match tool {
         "list_hosts" => {
             let hosts = records::matching_hosts(vault, args);
@@ -254,7 +247,9 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
             let h = records::host(vault, field(args, "host"))?;
             Plan::new(
                 vault,
-                Action::Host,
+                Action::Host {
+                    extended: args["extended"] == true,
+                },
                 &[h],
                 "Get server details",
                 metrics::description(vault),
@@ -266,7 +261,9 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
             if tool == "get_metrics" {
                 Plan::new(
                     vault,
-                    Action::Metrics,
+                    Action::Metrics {
+                        extended: args["extended"] == true,
+                    },
                     &hosts,
                     "Read server metrics",
                     metrics::description(vault),
@@ -286,19 +283,15 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
         }
         "run_command" | "run_snippet" => {
             let hosts = records::targets(vault, &args["targets"])?;
-            let snippet = if tool == "run_snippet" {
-                Some(
-                    records::snippet(vault, field(args, "snippet"))?
-                        .code
-                        .as_str(),
-                )
-            } else {
-                None
-            };
-            let command = runner::Command::new(args, snippet)?;
+            let snippet = (tool == "run_snippet")
+                .then(|| records::snippet(vault, field(args, "snippet")))
+                .transpose()?;
+            let source = snippet.map_or_else(|| field(original, "command"), |s| s.code.as_str());
+            let command = runner::Command::new(args, snippet.map(|s| s.code.as_str()))?;
             let detail = command.detail();
             ensure!(
-                scrub(vault, command.code.clone()) == command.code
+                crate::agent::safe_field(vault, original, source)
+                    && scrub(vault, command.code.clone()) == command.code
                     && scrub(vault, detail.clone()) == detail,
                 "A command containing a saved credential cannot be approved"
             );
@@ -314,7 +307,9 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
                 command.timeout,
                 command.concurrency
             );
-            Plan::new(vault, Action::Run(command), &hosts, summary, detail, false)
+            let mut plan = Plan::new(vault, Action::Run(command), &hosts, summary, detail, false)?;
+            plan.snippet_id = snippet.map(|s| s.id.clone());
+            Ok(plan)
         }
         "list_identities" => Plan::new(
             vault,
@@ -362,7 +357,7 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
             let detail = if hosts.is_empty() {
                 "All servers"
             } else {
-                "Selected server"
+                "Tasks involving this server, including steps and outputs from other servers"
             };
             Plan::new(
                 vault,

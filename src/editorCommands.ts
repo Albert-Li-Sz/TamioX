@@ -51,7 +51,7 @@ export function sshCommand(host: Host, trustProxy = false) {
   return args && "ssh " + args
 }
 
-export function forwardCommand(rule: Forward, host: Host, trustProxy = false) {
+export function forwardCommand(rule: Forward, host: Host, trustProxy = false, mode: "tunnel" | "shell" = "tunnel") {
   const args = target(host, trustProxy)
   // Only remote OpenSSH listeners support dynamic allocation with port 0.
   if (
@@ -63,5 +63,6 @@ export function forwardCommand(rule: Forward, host: Host, trustProxy = false) {
     return ""
   const address = rule.destination.includes(":") ? "[" + rule.destination + "]" : rule.destination
   const spec = quote(`127.0.0.1:${rule.listen}:${address}:${rule.port}`)
-  return `ssh ${rule.remote ? "-R" : "-L"} ${spec} -N -o ExitOnForwardFailure=yes ${args}`
+  const option = mode === "tunnel" ? " -N" : ""
+  return `ssh ${rule.remote ? "-R" : "-L"} ${spec}${option} -o ExitOnForwardFailure=yes ${args}`
 }

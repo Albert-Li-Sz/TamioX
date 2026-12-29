@@ -4,14 +4,32 @@ import type { TerminalConfig } from "./terminalRules"
 // xterm 6 does not expose C0 handlers or the choice between mouse reporting
 // and selection through its public parser. Keep those dependencies together.
 interface XtermCore {
+  coreService?: { decPrivateModes: { cursorStyle?: string } }
+  registerCsiHandler?(
+    id: { prefix: string; final: string },
+    callback: (params: { length: number; params: Int32Array }) => boolean,
+  ): { dispose(): void }
+  _charSizeService?: {
+    measure(): void
+    _measureStrategy?: { measure(): { width: number; height: number } }
+  }
   _renderService?: { handleCharSizeChanged(): void }
   _inputHandler?: {
     _parser?: {
       setExecuteHandler(key: string, listener: () => void): void
       clearExecuteHandler(key: string): void
+      registerOscHandler?(
+        id: number,
+        handler: {
+          start(): void
+          put(data: Uint32Array, start: number, end: number): void
+          end(success: boolean): boolean
+        },
+      ): { dispose(): void }
     }
   }
   _selectionService?: {
+    _activeSelectionMode?: number
     shouldForceSelection(event: MouseEvent): boolean
   }
   coreMouseService?: {
@@ -23,7 +41,75 @@ interface XtermCore {
 // the same invalidation it performs when the regular family changes.
 export function remeasureTerminal(term: Terminal) {
   const core = (term as unknown as { _core?: XtermCore })._core
+  core?._charSizeService?.measure()
   core?._renderService?.handleCharSizeChanged()
+}
+
+// The DOM renderer disallows line heights below one and rounds spacing to
+// whole device pixels. Pass adjusted cell dimensions into its measurement
+// step so fitting, hit testing and drawing all share the same grid.
+export function terminalGrid(term: Terminal) {
+  const core = (term as unknown as { _core?: XtermCore })._core
+  const strategy = core?._charSizeService?._measureStrategy
+  const original = strategy?.measure
+  return {
+    set(width: number, height: number) {
+      if (strategy) strategy.measure = () => ({ width, height })
+      remeasureTerminal(term)
+    },
+    dispose() {
+      if (strategy && original) strategy.measure = original
+    },
+  }
+}
+
+// DECSCUSR overrides the configured shape until a reset. Both a hollow
+// default and an explicit solid block otherwise look like "block" in the DOM.
+export function hollowCursor(term: Terminal, config: TerminalConfig) {
+  const core = (term as unknown as { _core?: XtermCore })._core
+  return config["cursor-style"] === "block_hollow" && !core?.coreService?.decPrivateModes.cursorStyle
+}
+
+export function columnSelection(term: Terminal) {
+  const core = (term as unknown as { _core?: XtermCore })._core
+  return core?._selectionService?._activeSelectionMode === 3
+}
+
+// xterm's public OSC handler silently drops payloads above 10 million characters.
+// Bound memory while chunks arrive and report an oversized write at the terminator.
+export function registerClipboardWrites(term: Terminal, limit: number, receive: (data: string | null) => void) {
+  const parser = (term as unknown as { _core?: XtermCore })._core?._inputHandler?._parser
+  if (!parser?.registerOscHandler) {
+    return term.parser.registerOscHandler(52, (data) => {
+      receive(data.length > limit ? null : data)
+      return true
+    })
+  }
+  let payload: string | null = ""
+  return parser.registerOscHandler(52, {
+    start() {
+      payload = ""
+    },
+    put(data, start, end) {
+      if (payload === null) return
+      if (payload.length + end - start > limit) {
+        payload = null
+        return
+      }
+      for (let i = start; i < end; i += 8192) {
+        payload += String.fromCodePoint(...data.subarray(i, Math.min(end, i + 8192)))
+        if (payload.length > limit) {
+          payload = null
+          break
+        }
+      }
+    },
+    end(success) {
+      if (success) receive(payload)
+      payload = ""
+      return true
+    },
+  })
 }
 
 export function terminalProtocols(term: Terminal, onTitle?: (title: string) => void) {
@@ -41,10 +127,13 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
   let unicodeForced = false
   let shellTitle = ""
   let disconnected = false
-  let prompt: boolean | undefined
+  let prompt = false
+  let reply = ""
+  let replyBudget = 16_384
+  let lastReply = 0
 
   function title() {
-    return (config.title || shellTitle).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "").slice(0, 512)
+    return (config.title || shellTitle).replace(/[\p{Cc}\u2028-\u202e\u2066-\u2069]/gu, "")
   }
 
   function shiftCaptured() {
@@ -63,9 +152,14 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
   }
 
   c0?.setExecuteHandler("\x05", () => {
-    // An enquiry must not be able to submit commands or inject control keys.
-    const reply = config["enquiry-response"]?.replace(/\p{Cc}/gu, "").slice(0, 256)
-    if (reply && !disconnected) term.input(reply, false)
+    if (!reply || disconnected || readOnly || keyboardLocked) return
+    // Bound how much input a stream of one-byte enquiries can generate.
+    const now = performance.now()
+    replyBudget = Math.min(16_384, replyBudget + (now - lastReply) * 16)
+    lastReply = now
+    if (reply.length > replyBudget) return
+    replyBudget -= reply.length
+    term.input(reply, false)
   })
 
   function refreshInput() {
@@ -77,13 +171,13 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
   }
   function refreshPrompt() {
     term.options.altClickMovesCursor =
-      config["cursor-click-to-move"] !== "false" && prompt !== false && term.buffer.active.type === "normal"
+      !disconnected && config["cursor-click-to-move"] !== "false" && prompt && term.buffer.active.type === "normal"
   }
   function reset() {
     keyboardLocked = false
     unicodeForced = false
     shiftOverride = undefined
-    prompt = undefined
+    prompt = false
     refreshInput()
     refreshUnicode()
     refreshPrompt()
@@ -102,16 +196,14 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
       if (value === 0 || value === 1) shiftOverride = value === 1
       return true
     }),
-    ...[133, 633].map((id) =>
-      term.parser.registerOscHandler(id, (data) => {
-        const action = data.split(";", 1)[0]
-        if (["A", "B", "C", "D"].includes(action)) {
-          prompt = action === "A" || action === "B"
-          refreshPrompt()
-        }
-        return false
-      }),
-    ),
+    term.parser.registerOscHandler(133, (data) => {
+      const action = data.split(";", 1)[0]
+      if (term.buffer.active.type === "normal" && ["A", "B", "C", "D"].includes(action)) {
+        prompt = action === "A" || action === "B"
+        refreshPrompt()
+      }
+      return false
+    }),
     ...["h", "l"].flatMap((final) => [
       term.parser.registerCsiHandler({ final }, (params) => {
         if (params.includes(2)) {
@@ -126,15 +218,34 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
           unicodeForced = final === "h"
           refreshUnicode()
         }
-        if (params.length === 1 && params[0] === 12 && config["cursor-style-blink"]) return true
+        if (params.length === 1 && params[0] === 12 && config["cursor-style-blink"] !== "") return true
         return false
       }),
     ]),
   ]
+  // The public parser passes a copy. Neutralize only DEC 12 in the original
+  // list so xterm and addons can still process every other mode in order.
+  for (const final of ["h", "l"]) {
+    const listener = core?.registerCsiHandler?.({ prefix: "?", final }, (modes) => {
+      if (config["cursor-style-blink"] !== "") {
+        for (let i = 0; i < modes.length; i++) {
+          if (modes.params[i] === 12) modes.params[i] = 0
+        }
+      }
+      return false
+    })
+    if (listener) listeners.push(listener)
+  }
   return {
     title,
     update(next: TerminalConfig) {
       config = next
+      // An enquiry must never be able to submit commands or inject control keys.
+      reply = (config["enquiry-response"] || "")
+        .replace(/[\p{Cc}\u2028-\u202e\u2066-\u2069]/gu, "")
+        .slice(0, 4096)
+        .replace(/[\ud800-\udbff]$/, "")
+      if (config["cursor-style-blink"] !== "") term.options.cursorBlink = config["cursor-style-blink"] !== "false"
       if (config["vt-kam-allowed"] !== "true") keyboardLocked = false
       refreshInput()
       refreshUnicode()
@@ -151,7 +262,14 @@ export function terminalProtocols(term: Terminal, onTitle?: (title: string) => v
     mouseOff: () => mouseOff,
     disconnect() {
       disconnected = true
+      refreshPrompt()
       refreshInput()
+    },
+    reconnect() {
+      disconnected = false
+      shellTitle = ""
+      reset()
+      onTitle?.(title())
     },
     dispose() {
       for (const listener of listeners) listener.dispose()

@@ -4,8 +4,11 @@ import {
   hostPort,
   matchesHost,
   relativeTime,
+  rowTarget,
   ruleForCommand,
   selectedRange,
+  serverColumns,
+  serverRate,
   toggleVisible,
   uptime,
 } from "../src/managementModel.ts"
@@ -28,21 +31,66 @@ test("picker select all preserves hidden choices without mutating the previous s
   assert.deepEqual([...toggleVisible(all, [])], [...all])
 })
 
-test("server search combines tags, names and endpoints without searching local commands", () => {
+test("server search matches a whole phrase within one field, including each tag, banner and proxy", () => {
   const host = {
     name: "Worker 2",
     address: "host.example",
     group: "Ops",
     username: "test",
     port: 2222,
-    tags: "nightly",
+    tags: "nightly, west region, old",
     comment: "Audit",
-    proxy: "never-match",
+    banner: "SSH-2.0-OpenSSH_9.3",
+    proxy: "example-proxy --host %h",
   }
-  assert.ok(matchesHost(host, "  worker   ops 2222 NIGHTLY"))
-  assert.ok(matchesHost(host, "host.EXAMPLE audit"))
-  assert.ok(!matchesHost(host, "worker 1"))
-  assert.ok(!matchesHost(host, "never-match"))
+  for (const query of ["", "  WORKER 2 ", "host.EXAMPLE", "Ops", "2222", "west region", "audit",
+    "OpenSSH_9.3", "EXAMPLE-proxy --host"]) {
+    assert.ok(matchesHost(host, query), query)
+  }
+  for (const query of ["worker ops", "host.EXAMPLE audit", "west region, old", "worker 1", "test"]) {
+    assert.ok(!matchesHost(host, query), query)
+  }
+})
+
+test("row navigation clamps to displayed order and Shift can contract a range", () => {
+  const hosts = ["z", "a", "b"]
+  const next = rowTarget(hosts, "z", "ArrowDown")
+  assert.equal(next, "a")
+  assert.deepEqual(selectedRange(hosts, "z", rowTarget(hosts, next, "End")), hosts)
+  assert.deepEqual(selectedRange(hosts, "z", rowTarget(hosts, "b", "ArrowUp")), ["z", "a"])
+  assert.equal(rowTarget(hosts, "b", "Home"), "z")
+  assert.equal(rowTarget(hosts, "z", "ArrowUp"), "z")
+  assert.equal(rowTarget(hosts, "b", "ArrowDown"), "b")
+  assert.equal(rowTarget(hosts, "missing", "End"), undefined)
+  assert.equal(rowTarget(hosts, "z", "Delete"), undefined)
+})
+
+test("server table fits optional columns independently after reserving space for row actions", () => {
+  assert.deepEqual(serverColumns(643), {
+    cpu: false, memory: false, disk: false, network: false, identity: false, last: false,
+  })
+  assert.equal(serverColumns(644).cpu, true)
+  assert.equal(serverColumns(714).memory, true)
+  assert.equal(serverColumns(784).disk, true)
+  assert.equal(serverColumns(894).last, true)
+  assert.deepEqual(serverColumns(920), {
+    cpu: true, memory: true, disk: true, network: false, identity: true, last: false,
+  })
+  assert.equal(serverColumns(934).network, true)
+  assert.equal(serverColumns(934).identity, false)
+  assert.equal(serverColumns(1064).identity, true)
+  assert.equal(serverColumns(1174).last, true)
+})
+
+test("server speed uses decimal units and rounds after scaling", () => {
+  assert.equal(serverRate(), "—")
+  assert.equal(serverRate(-1), "0 B/s")
+  assert.equal(serverRate(999.9), "1000 B/s")
+  assert.equal(serverRate(1000), "1.0 KB/s")
+  assert.equal(serverRate(1249.9), "1.2 KB/s")
+  assert.equal(serverRate(100_500), "101 KB/s")
+  assert.equal(serverRate(1_500_000), "1.5 MB/s")
+  assert.equal(serverRate(1e15), "1.0 PB/s")
 })
 
 test("forward copies dynamic local ports only after binding, preserving saved rules", () => {

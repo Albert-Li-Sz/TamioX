@@ -102,7 +102,7 @@ fn query_intersection_target_union_and_ambiguity() -> Result<()> {
         json!({"targets":{"hosts":["unknown"]},"command":"true"}),
         json!({"targets":{"all":true},"command":"  "}),
         json!({"targets":{"all":true},"command":"true","timeout":0}),
-        json!({"targets":{"all":true},"command":"true","concurrency":33}),
+        json!({"targets":{"all":true},"command":"true","concurrency":33.5}),
         json!({"targets":{"all":true},"command":"true","sudo":"false"}),
         json!({"targets":{"all":true,"tags":["blue"]},"command":"true"}),
         json!({"targets":{"all":true},"command":"echo \u{202e}hidden"}),
@@ -212,6 +212,9 @@ fn identity_creation_import_and_removal() -> Result<()> {
     assert_eq!(host["auth"], "key");
     let users = records::identity_info(&v, &v.catalog.identities[0]);
     assert_eq!(users["usedBy"], json!(["Web 1"]));
+    let remove = prepare(&v, "remove_identity", &json!({"identity":id}))?;
+    assert!(remove.require_once);
+    assert_eq!(remove.host_names, ["Web 1"]);
     apply(&mut v, "remove_identity", json!({"identity":id}))?;
     assert!(v.catalog.hosts[0].auth == Auth::Pending);
     assert!(v.catalog.hosts[0].identity.is_empty());
@@ -258,7 +261,7 @@ fn startup_changes_and_proxy_use_require_individual_review() -> Result<()> {
 }
 
 #[test]
-fn forward_actions_and_server_cascade() -> Result<()> {
+fn deleting_a_server_keeps_its_rules_without_reconnecting() -> Result<()> {
     let mut v = fixture()?;
     let args = json!({"host":"cache.test","direction":"remote","bind_port":0,"target_host":"localhost","target_port":80});
     assert!(prepare(&v, "add_port_forward", &args)?.require_once);
@@ -274,8 +277,20 @@ fn forward_actions_and_server_cascade() -> Result<()> {
     let host_args = json!({"host":"Cache"});
     let remove = prepare(&v, "remove_host", &host_args)?;
     assert!(remove.detail.contains("localhost:80"));
-    apply(&mut v, "remove_host", host_args)?;
+    assert!(remove.require_once);
+    let removed = apply(&mut v, "remove_host", host_args)?;
     assert_eq!(v.catalog.hosts.len(), 2);
+    assert_eq!(removed["retainedForwards"], json!([record["id"]]));
+    assert_eq!(v.catalog.forwards.len(), 1);
+    assert!(v.catalog.forwards[0].host.is_empty());
+    apply(
+        &mut v,
+        "add_host",
+        json!({"address":"cache.test","name":"Cache"}),
+    )?;
+    assert!(prepare(&v, "start_port_forward", &arg).is_err());
+    assert!(prepare(&v, "remove_port_forward", &arg)?.require_once);
+    apply(&mut v, "remove_port_forward", arg.clone())?;
     assert!(v.catalog.forwards.is_empty());
     assert!(prepare(&v, "remove_port_forward", &arg).is_err());
     Ok(())
@@ -310,13 +325,14 @@ fn ssh_export_and_external_reports() -> Result<()> {
 #[test]
 fn approved_snapshot_cannot_overwrite_a_changed_destination_or_key() -> Result<()> {
     let v = fixture()?;
+    let plan = prepare(&v, "get_host", &json!({"host":"Web 1"}))?;
     let mut target = v.clone();
     target.catalog.hosts[0].address = "other.test".into();
-    assert!(unchanged(&v, &target).is_err());
+    assert!(scope::execution(&v, &target, &plan).is_err());
     let mut key = v.clone();
     key.credentials
         .insert(v.catalog.hosts[0].id.clone(), Credential::default());
-    assert!(unchanged(&v, &key).is_err());
+    assert!(scope::execution(&v, &key, &plan).is_err());
     let mut trust = v.clone();
     trust.edit(
         Edit::Trust {
@@ -327,7 +343,7 @@ fn approved_snapshot_cannot_overwrite_a_changed_destination_or_key() -> Result<(
         },
         None,
     )?;
-    assert!(unchanged(&v, &trust).is_err());
+    assert!(scope::execution(&v, &trust, &plan).is_err());
     Ok(())
 }
 
@@ -395,6 +411,7 @@ fn forward_status_reports_only_live_listeners() -> Result<()> {
     };
     let running = records::forward_info(&v, selected, Some(&status));
     assert_eq!(running["bindPort"], 10022);
+    assert_eq!(running["configuredBindPort"], 0);
     assert_eq!(running["running"], true);
     status.state = forward::Stage::Stopping;
     let stopping = records::forward_info(&v, selected, Some(&status));
@@ -427,4 +444,186 @@ fn timestamps_and_indexes_do_not_trust_malformed_data() {
         &json!({"address":"test.example","tags":["A\nB"]})
     )
     .is_err());
+}
+
+#[test]
+fn legacy_selectors_are_bound_and_checked_before_approval() -> Result<()> {
+    let v = fixture()?;
+    let plan = prepare(
+        &v,
+        "run_command",
+        &json!({
+            "hosts":"web.test","tag":"blue","command":"echo hello\r\necho world",
+            "timeout":"120","concurrency":"55"
+        }),
+    )?;
+    assert_eq!(plan.host_names, ["Web 1", "Cache"]);
+    assert_eq!(plan.detail, "sh -c 'echo hello\necho world'");
+    assert!(plan.summary.contains("120 s · concurrency 32"));
+    let one = prepare(
+        &v,
+        "run_command",
+        &json!({
+            "targets":{"host":["Web 2","Cache"],"hosts":"Cache"},"command":"true","concurrency":-1
+        }),
+    )?;
+    assert_eq!(one.host_names, ["Cache", "Web 2"]);
+    assert!(one.summary.ends_with("concurrency 1"));
+    for bad in [
+        json!({"host":"Cache","targets":{"all":true},"command":"true"}),
+        json!({"host":"Cache","command":"a\rb"}),
+        json!({"host":"Cache","command":"true","timeout":"0"}),
+        json!({"host":"Cache","command":"true","timeout":"86401"}),
+        json!({"host":"Cache","command":"true","concurrency":"8.0"}),
+        json!({"targets":{"host":false,"all":true},"command":"true"}),
+        json!({"targets":{"host":"Web 2","typo":"Cache"},"command":"true"}),
+    ] {
+        assert!(prepare(&v, "run_command", &bad).is_err());
+    }
+    let metrics = prepare(&v, "get_metrics", &json!({"hosts":"Cache"}))?;
+    assert_eq!(metrics.host_names, ["Cache"]);
+    let report = prepare(
+        &v,
+        "log_activity",
+        &json!({"hosts":"Web 2","summary":"Ok","commands":"echo x\r\necho y"}),
+    )?;
+    assert_eq!(report.detail, "$ echo x\necho y");
+    assert!(prepare(&v, "get_metrics", &json!({"hosts":false})).is_err());
+    Ok(())
+}
+
+#[test]
+fn snippet_drafts_windows_lines_and_script_limits() -> Result<()> {
+    let mut v = fixture()?;
+    let run = json!({"snippet":"Draft","host":"Cache"});
+    apply(&mut v, "add_snippet", json!({"name":"Draft","code":""}))?;
+    assert!(prepare(&v, "run_snippet", &run).is_err());
+    let code = format!("# {}\r\necho ok\r\n", "注".repeat(50000));
+    let saved = apply(
+        &mut v,
+        "update_snippet",
+        json!({"snippet":"Draft","code":code}),
+    )?;
+    assert_eq!(saved["code"], code.replace("\r\n", "\n"));
+    v.catalog.snippets[0].code = code;
+    let plan = prepare(&v, "run_snippet", &run)?;
+    assert!(plan.detail.ends_with("\necho ok\n"));
+    assert!(!plan.detail.contains('\r'));
+    let over = "x".repeat(schema::SCRIPT_LIMIT + 1);
+    assert!(prepare(&v, "run_command", &json!({"host":"Cache","command":over})).is_err());
+    assert!(prepare(
+        &v,
+        "update_snippet",
+        &json!({"snippet":"Draft","code":over})
+    )
+    .is_err());
+    apply(
+        &mut v,
+        "update_snippet",
+        json!({"snippet":"Draft","code":" \t"}),
+    )?;
+    assert!(prepare(&v, "run_snippet", &run).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_compatibility_does_not_silently_switch_authentication() -> Result<()> {
+    let mut v = fixture()?;
+    let edited = apply(
+        &mut v,
+        "update_host",
+        json!({
+            "host":"Cache","address":"","username":"demo_legacy","tags":"one, two， three, ","port":"2022"
+        }),
+    )?;
+    assert_eq!(edited["address"], "cache.test");
+    assert_eq!(edited["port"], 2022);
+    assert_eq!(edited["tags"], json!(["one", "two", "three"]));
+    assert!(prepare(&v, "list_hosts", &json!({"query":"demo_legacy"}))?
+        .hosts
+        .is_empty());
+    assert_eq!(
+        prepare(
+            &v,
+            "list_hosts",
+            &json!({"query":"demo_legacy","include_username":true})
+        )?
+        .host_names,
+        ["Cache"]
+    );
+    assert!(prepare(&v, "add_host", &json!({"address":"","port":"22"})).is_err());
+    assert!(prepare(&v, "add_host", &json!({"address":"test","port":"65536"})).is_err());
+    assert!(prepare(
+        &v,
+        "update_host",
+        &json!({"host":"Cache","identity":"key","password":"x"})
+    )
+    .is_err());
+    apply(
+        &mut v,
+        "add_host",
+        json!({"name":"Other","address":"CACHE.test"}),
+    )?;
+    assert_eq!(records::host(&v, "cache.test")?.name, "Cache");
+    assert_eq!(records::host(&v, "CACHE.test")?.name, "Other");
+    assert!(records::host(&v, "Cache.Test").is_err());
+    Ok(())
+}
+
+#[test]
+fn key_type_can_be_inferred_without_returning_a_saved_private_key() -> Result<()> {
+    let mut v = fixture()?;
+    apply(
+        &mut v,
+        "add_identity",
+        json!({"name":"Legacy","generate":true}),
+    )?;
+    apply(
+        &mut v,
+        "update_host",
+        json!({"host":"Cache","identity":"Legacy"}),
+    )?;
+    v.catalog.identities[0].public_key.clear();
+    let identity = &v.catalog.identities[0];
+    let secret = v.credentials[&identity.id].clone();
+    let info = records::identity_info(&v, identity);
+    assert_eq!(info["keyType"], "ed25519");
+    assert!(info["publicKey"].is_null());
+    assert!(!info.to_string().contains("PRIVATE KEY"));
+    let linked = records::host_info(&v, records::host(&v, "Cache")?);
+    assert_eq!(linked["keyType"], "ed25519");
+    v.catalog.hosts[0].auth = Auth::Key;
+    v.credentials.insert(v.catalog.hosts[0].id.clone(), secret);
+    let direct = records::host_info(&v, &v.catalog.hosts[0]);
+    assert_eq!(direct["keyType"], "ed25519");
+    assert!(!direct.to_string().contains("PRIVATE KEY"));
+    Ok(())
+}
+
+#[test]
+fn identity_import_rejects_mismatch_and_discards_comments() -> Result<()> {
+    let mut v = Vault::default();
+    let (secret, public) = crate::keys::generate_ed25519(String::new())?;
+    let (_, unrelated) = crate::keys::generate_ed25519(String::new())?;
+    let mut args = json!({"name":"Import","private_key":secret.value,"public_key":unrelated});
+    assert!(apply(&mut v, "add_identity", args.clone()).is_err());
+    assert!(v.catalog.identities.is_empty() && v.credentials.is_empty());
+    args["public_key"] = json!(format!("{public} untrusted-comment"));
+    let info = apply(&mut v, "add_identity", args)?;
+    assert_eq!(info["publicKey"], public);
+    assert!(!info.to_string().contains("PRIVATE KEY"));
+    assert!(!info.to_string().contains("untrusted-comment"));
+    Ok(())
+}
+
+#[test]
+fn export_uses_distinct_aliases_for_the_same_display_name() -> Result<()> {
+    let mut v = fixture()?;
+    v.catalog.hosts[1].name = "Web 1".into();
+    let hosts = records::optional_hosts(&v, &json!({"hosts":["web.test","app.test","web.test"]}))?;
+    let config = records::export(&v, &hosts)?;
+    let config = config.as_str().unwrap();
+    assert_eq!(config.matches("Host ").count(), 2);
+    assert!(config.contains("Host web-1-2\n    HostName app.test"));
+    Ok(())
 }
