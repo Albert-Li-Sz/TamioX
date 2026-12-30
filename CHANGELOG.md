@@ -26,7 +26,7 @@ TamioX 基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3)，版�
 ### 验证
 
 - 前端 328 项测试、国际化检查、第三方声明检查和生产构建通过。
-- Rust 格式检查、382 项 Rust 测试和 Clippy 全目标检查通过，4 项系统依赖测试按项目约定忽略。
+- Rust 格式检查、383 项 Rust 测试和 Clippy 全目标检查通过，4 项系统依赖测试按项目约定忽略。
 - Desktop 工作流验证 macOS DMG、Windows MSI、Linux DEB 和 AppImage，并运行打包 MCP stdio 检查。
 
 ### 已知边界
