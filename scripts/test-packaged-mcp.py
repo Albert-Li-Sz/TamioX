@@ -44,8 +44,8 @@ def exchange(executable):
     check(init["protocolVersion"] == PROTOCOL, "Unexpected protocol version")
     check(init["serverInfo"] == {"name": "tamiox", "version": VERSION}, "Wrong packaged version")
     names = {tool["name"] for tool in tools["tools"]}
-    check(len(tools["tools"]) == len(names) == 23, "Unexpected MCP catalog")
-    check({"list_hosts", "get_metrics", "run_command", "log_activity"} <= names, "Missing tool")
+    check(len(tools["tools"]) == len(names) == 24, "Unexpected MCP catalog")
+    check({"list_hosts", "get_metrics", "run_command", "get_audit", "log_activity"} <= names, "Missing tool")
     check(any(r["uri"] == "tamio://hosts" for r in resources["resources"]), "Missing resource")
     check(pong == {}, "Invalid ping response")
 
@@ -67,7 +67,7 @@ def verify(label, executable, data_dir):
         exchange(executable)
         exchange(executable)
         check(host.poll() is None, f"{label} exited between clients")
-        print(f"{label} passed two MCP sessions, 23 tools, hosts resource and ping")
+        print(f"{label} passed two MCP sessions, 24 tools, hosts resource and ping")
     finally:
         if host.poll() is None:
             host.terminate()

@@ -1,8 +1,18 @@
 # TamioX updates and MCP audit
 
-This guide covers TamioX v0.6.0. See the [installation guide](../README.en.md#download-and-install)
+This guide covers TamioX v0.7.0. See the [installation guide](../README.en.md#download-and-install)
 for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
 for the full set of desktop features.
+
+## Choose connection capabilities
+
+The server editor keeps an **Enabled connections** list that can be changed
+after a host has been created. SSH includes the terminal, monitoring and SFTP
+workspaces, so Linux servers start with SSH + SFTP enabled. Switch, router, NAS
+and custom presets provide different starting suggestions, and every item can
+still be adjusted. The default connection controls the route opened by the
+overview and sidebar tools. Enabling a capability never bypasses credentials
+or host-key verification.
 
 ## Install updates
 

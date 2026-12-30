@@ -40,7 +40,9 @@ import { hostPort, relativeTime, rowTarget, ruleForCommand, serverColumns, serve
 import { forwardLabel } from "./forwardModel"
 import {
   countryFlag,
+  enabledProtocols,
   pct,
+  protocolNames,
   type Catalog,
   type Forward,
   type Host,
@@ -329,6 +331,12 @@ function ServerList(props: ManageProps) {
                         )}
                         {h.group && <span className="managementTag" title={h.group}>{h.group}</span>}
                       </div>
+                      <small
+                        className="managementCapabilities"
+                        title={t("Enabled connections") + " · " + enabledProtocols(h).map((value) => t(protocolNames[value])).join(" · ")}
+                      >
+                        {enabledProtocols(h).map((value) => t(protocolNames[value])).join(" · ")}
+                      </small>
                     </td>
                     <td className="serverAddress" title={addressDetail} aria-label={address}>
                       {redact === "none"

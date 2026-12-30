@@ -315,13 +315,12 @@ nav.appSidebar {
   display: flex;
   height: 46px;
   flex: none;
-  align-items: flex-start;
-  padding-top: 4px;
-  padding-left: 78px;
+  align-items: center;
+  padding-left: 13px;
   gap: 6px;
 }
 :root:not([data-platform="mac"]) .navTop {
-  padding-left: 0;
+  padding-left: 13px;
   justify-content: space-between;
   align-items: center;
 }
@@ -1086,6 +1085,43 @@ fieldset .segments {
 }
 fieldset .segments button {
   padding: 4px 8px;
+}
+.protocolCapabilities {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.protocolCapabilities legend {
+  margin-bottom: 8px;
+}
+.protocolChoices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: 140px;
+}
+.protocolChoices label {
+  display: inline-flex;
+  grid-template-columns: none;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--secondary);
+  cursor: default;
+}
+.protocolChoices label.chosen {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+.protocolChoices input {
+  margin: 0;
+}
+.protocolCapabilities > small {
+  margin-left: 140px;
 }
 summary {
   cursor: default;

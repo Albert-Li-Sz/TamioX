@@ -1,47 +1,44 @@
-<p align="center">
-  <img src="src-tauri/icons/128x128.png" width="88" alt="TamioX">
-</p>
+# TamioX
 
-<h1 align="center">TamioX</h1>
+![TamioX](src-tauri/icons/128x128.png)
 
-<p align="center">A secure server workspace for macOS, Windows and Linux</p>
+A cross-platform server workspace. Connect, observe and audit servers on macOS, Windows and Linux from one Tauri 2, Rust and React codebase.
 
-<p align="center">
-  <a href="README.md">简体中文</a> · English ·
-  <a href="docs/guide.en.md">User guide</a> ·
-  <a href="docs/desktop.md">Build and package</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="LICENSE">MITNC-1.1</a>
-</p>
+[![Desktop](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml/badge.svg)](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
+[![Latest tag](https://img.shields.io/github/v/tag/Albert-Li-Sz/TamioX?sort=semver)](https://github.com/Albert-Li-Sz/TamioX/tags)
+[![License](https://img.shields.io/badge/license-MITNC--1.1-7cf7c5)](LICENSE)
 
-TamioX is an independent cross-platform port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3). The desktop client shares one Tauri 2, Rust and React codebase.
+**[Website](https://albert-li-sz.github.io/TamioX/)** · **[Downloads](https://github.com/Albert-Li-Sz/TamioX/releases)** · **[User guide](docs/guide.en.md)** · **[简体中文](README.md)**
 
-## Features
+## Why TamioX
 
-- SSH terminals, host-key verification, identities, snippets and port forwarding
-- SSH monitoring, process and container views, and SSH/SFTP two-pane transfers
-- Telnet sessions, plus FTP, WebDAV and NFS browsing with basic directory operations
-- MCP approval with once, timed and permanent grants that can be revoked
-- Encrypted MCP audit with redacted output, conversation identity and chain verification
-- Import from Tamio, OpenSSH configuration and encrypted sync files
-- Windows MSI, macOS DMG, Linux AppImage and DEB packages
+TamioX brings terminals, files, monitoring, port forwarding and MCP audit into one desktop workspace. It is an independent cross-platform port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3), preserving Tamio's information density and pixel scale while keeping one maintainable codebase.
 
-> SMB, VNC and RDP are present in the cross-platform catalog. Current release builds show an explicit unavailable message for sessions whose native adapter is not shipped yet.
+## Capabilities
 
-## Download
+- **Connections** Per-host capabilities for SSH + SFTP, Telnet, VNC, RDP, FTP, SMB, WebDAV and NFS. SSH remains the Linux server default
+- **Workspace** terminals, host metrics, process and container views, two-pane transfers, snippets and port forwarding
+- **Automation** MCP tools, explicit approvals, once / timed / permanent grants and revocation
+- **Audit** encrypted local records, conversation identity, redacted output, authorization traceability and chain verification
+- **Migration** import from Tamio, OpenSSH configuration or encrypted sync files
+- **Platforms** Windows MSI, macOS DMG, Linux AppImage and DEB
 
-Choose a package from [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest). Release manifests include SHA-256 checksums and an independent Ed25519 signature in `SHA256SUMS.sig`.
+The server editor lets you change enabled connection methods at any time. The default method controls which route opens from terminal or Files actions, while the capability list stays with the host for future workspace adapters. Current release builds report adapter status for SMB, VNC and RDP instead of pretending to connect.
+
+## Install
+
+Choose a package from [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases). Official release manifests include SHA-256 checksums and an independent Ed25519 signature.
 
 | Platform | Package | Install |
 | --- | --- | --- |
 | Windows | `.msi` | Run the installer |
 | macOS | `.dmg` | Drag TamioX to Applications |
-| Linux | `.AppImage` | Make it executable and run it |
+| Linux | `.AppImage` | `chmod +x TamioX_*.AppImage && ./TamioX_*.AppImage` |
 | Debian / Ubuntu | `.deb` | `sudo apt install ./TamioX_*.deb` |
 
-## Build from source
+## Develop
 
-You need Node.js 24, npm and stable Rust.
+Requirements are Node.js 24, npm and stable Rust.
 
 ```sh
 npm ci
@@ -49,24 +46,30 @@ npm run build
 npm run desktop
 ```
 
-Run the full verification suite before submitting a change.
+Run the complete verification suite before submitting a change.
 
 ```sh
 npm test
 node scripts/check-i18n.mjs
+node scripts/third-party-notices.mjs --check
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-## Design and performance
+## Documentation
 
-The interface keeps Tamio's pixel scale and information density. Design notes follow the approach in [awesome-design-md](https://github.com/VoltAgent/awesome-design-md). Motion uses [GSAP](https://github.com/greensock/GSAP) with scoped cleanup and respects reduced-motion preferences.
+- [User guide](docs/guide.en.md)
+- [使用指南](docs/guide.zh-CN.md)
+- [Desktop development and packaging](docs/desktop.md)
+- [Feature parity](docs/parity.md)
+- [Product design](docs/product-design.md)
+- [Changelog](CHANGELOG.md)
 
-## Security
+## Security boundary
 
-Credentials and audit records live in a local encrypted vault. MCP tools require approval by default, host fingerprints are checked before credentials are sent, and audit output is redacted. Export an encrypted backup before upgrading and verify release signatures in production.
+Credentials and audit records live in a local encrypted vault. TamioX verifies host fingerprints before sending credentials, requires explicit approval for MCP tools by default, and redacts audit output. Export an encrypted backup before upgrading and verify release manifests in production.
 
 ## License
 
-New TamioX code is released under [MITNC-1.1](LICENSE). Tamio material keeps its original license in [LICENSE-Tamio](LICENSE-Tamio). Third-party notices are in [src/licenses](src/licenses).
+New TamioX code is released under [MITNC-1.1](LICENSE). Tamio material keeps its original license in [LICENSE-Tamio](LICENSE-Tamio). Third-party notices and resources are listed in [src/licenses](src/licenses).

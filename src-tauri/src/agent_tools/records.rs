@@ -286,6 +286,7 @@ pub(super) fn host_info(vault: &Vault, h: &Host) -> Value {
     };
     json!({
         "id":h.id,"name":h.name,"address":h.address,"port":h.port,
+        "protocol":h.protocol,"protocols":h.enabled_protocols(),"preset":h.preset,
         "username":username(vault,h),"group":h.group,"tags":tags(h).collect::<Vec<_>>(),"comment":h.comment,
         "auth":auth_name(auth),"identity":identity.map(|i| &i.name),
         "keyType":kind,

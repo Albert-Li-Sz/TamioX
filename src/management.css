@@ -347,6 +347,15 @@
   gap: 6px;
   align-items: center;
 }
+.managementCapabilities {
+  display: block;
+  margin-top: 3px;
+  color: var(--secondary);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .managementName :is(.serverLabel, .managementTag),
 .serverEndpoint > span:first-child {
   display: block;

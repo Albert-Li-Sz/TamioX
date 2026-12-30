@@ -28,6 +28,7 @@ import { byName, TerminalPicker, useMenu, useCopy, type ServerActions } from "./
 import { matchesHost } from "./managementModel"
 import {
   empty,
+  enabledProtocols,
   endpoint,
   fileProtocols,
   type Catalog,
@@ -336,7 +337,7 @@ function App() {
       : undefined
   }
   function protocol(h: Host) {
-    return h.protocol ?? "ssh"
+    return h.protocol ?? enabledProtocols(h)[0] ?? "ssh"
   }
   async function verify(h: Host) {
     if (protocol(h) !== "ssh") return true
@@ -479,10 +480,10 @@ function App() {
       s.loginOptions === loginOptions(host) &&
       host.auth !== "pending" &&
       host.username === prior.username &&
-      (host.protocol ?? "ssh") === (prior.protocol ?? "ssh") &&
+      protocol(host) === (prior.protocol ?? "ssh") &&
       (!prior.account || loginAccounts(host, current.current.identities).has(prior.account)) &&
       endpoint(host) === prior.endpoint &&
-      ((host.protocol ?? "ssh") !== "ssh" || current.current.known[prior.endpoint] === prior.pin)
+      (protocol(host) !== "ssh" || current.current.known[prior.endpoint] === prior.pin)
     )
   }
   function terminalLabel(s: Shell) {

@@ -183,6 +183,36 @@ fn partial_edits_and_secret_lifecycle() -> Result<()> {
 }
 
 #[test]
+fn host_protocol_capabilities_are_editable_after_creation() -> Result<()> {
+    let mut v = Vault::default();
+    let added = apply(
+        &mut v,
+        "add_host",
+        json!({
+            "address":"switch.test",
+            "auth":"none",
+            "protocol":"ssh",
+            "protocols":["ssh","telnet"]
+        }),
+    )?;
+    assert_eq!(added["protocol"], "ssh");
+    assert_eq!(added["protocols"], json!(["ssh", "telnet"]));
+    let changed = apply(
+        &mut v,
+        "update_host",
+        json!({"host":"switch.test","protocols":["ssh","telnet","vnc"]}),
+    )?;
+    assert_eq!(changed["protocols"], json!(["ssh", "telnet", "vnc"]));
+    assert!(prepare(
+        &v,
+        "update_host",
+        &json!({"host":"switch.test","protocols":[]})
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
 fn identity_creation_import_and_removal() -> Result<()> {
     let mut v = fixture()?;
     let response = apply(

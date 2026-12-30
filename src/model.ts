@@ -10,6 +10,8 @@ export interface Host {
   address: string
   port: number
   protocol?: Protocol
+  /** Enabled connection capabilities. `protocol` remains the default route for legacy sessions. */
+  protocols?: Protocol[]
   preset?: DevicePreset
   ftpSecurity?: FtpSecurity
   region?: string
@@ -107,6 +109,7 @@ export const newHost = (): Host => ({
   address: "",
   port: 22,
   protocol: "ssh",
+  protocols: ["ssh"],
   preset: "server",
   ftpSecurity: "required",
   username: "root",
@@ -131,14 +134,37 @@ export const protocolPorts: Record<Protocol, number> = {
   nfs: 2049,
 }
 
+export const protocolChoices: Protocol[] = ["ssh", "telnet", "vnc", "rdp", "ftp", "smb", "webdav", "nfs"]
+
 export const fileProtocols = new Set<Protocol>(["ssh", "ftp", "smb", "webdav", "nfs"])
 
 export const presetDefaults: Record<DevicePreset, { protocols: Protocol[]; protocol: Protocol; port: number }> = {
-  server: { protocols: ["ssh", "ftp", "webdav"], protocol: "ssh", port: 22 },
+  // SSH includes the SFTP workspace, so a Linux server starts with the two
+  // commonly expected capabilities enabled without exposing insecure extras.
+  server: { protocols: ["ssh"], protocol: "ssh", port: 22 },
   switch: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
   nas: { protocols: ["smb", "webdav", "nfs", "ftp", "ssh"], protocol: "smb", port: 445 },
   router: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
   custom: { protocols: ["ssh", "telnet", "ftp", "smb", "webdav", "nfs", "vnc", "rdp"], protocol: "ssh", port: 22 },
+}
+
+/** Return the enabled capabilities while keeping legacy single-protocol hosts valid. */
+export function enabledProtocols(host: Pick<Host, "protocol" | "protocols">): Protocol[] {
+  const values = host.protocols?.length ? [...host.protocols] : [host.protocol ?? "ssh"]
+  const primary = host.protocol ?? values[0] ?? "ssh"
+  if (!values.includes(primary)) values.unshift(primary)
+  return [...new Set(values)]
+}
+
+export const protocolNames: Record<Protocol, string> = {
+  ssh: "SSH + SFTP",
+  telnet: "Telnet",
+  vnc: "VNC",
+  rdp: "RDP",
+  ftp: "FTP",
+  smb: "SMB",
+  webdav: "WebDAV",
+  nfs: "NFS",
 }
 export interface Metric {
   error?: string

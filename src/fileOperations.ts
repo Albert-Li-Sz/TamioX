@@ -4,6 +4,9 @@ const fileProtocols = new Set(["ssh", "ftp", "smb", "webdav", "nfs"])
 
 export const serverChanged = "The server or its trusted key changed. Reconnect before continuing."
 export const accountChanged = "The SSH account changed. Reopen the connection."
+function defaultProtocol(host: Host) {
+  return host.protocol ?? host.protocols?.[0] ?? "ssh"
+}
 export function sessionRejected(error: unknown) {
   return String(error) === serverChanged || String(error) === accountChanged
 }
@@ -12,8 +15,9 @@ export function sessionRejected(error: unknown) {
 const connectionOptions = Symbol("connectionOptions")
 const eligibleAccounts = Symbol("eligibleAccounts")
 export function loginOptions(host: Host) {
+  const protocol = defaultProtocol(host)
   return JSON.stringify([
-    host.protocol ?? "ssh",
+    protocol,
     host.address,
     host.auth,
     host.identity,
@@ -69,7 +73,7 @@ export function fileTargets(
   const targets = new Map<string, Binding>()
   for (const host of hosts) {
     const key = endpoint(host)
-    const protocol = host.protocol ?? "ssh"
+    const protocol = defaultProtocol(host)
     const fingerprint = fileProtocols.has(protocol)
       ? protocol === "ssh"
         ? known[key]

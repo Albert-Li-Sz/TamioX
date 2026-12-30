@@ -18,6 +18,9 @@ import {
   type DevicePreset,
   type FtpSecurity,
   type Snippet,
+  enabledProtocols,
+  protocolChoices,
+  protocolNames,
 } from "./model"
 import { CommentField, multiline, GroupField, readText, useEditorAction } from "./EditorControls"
 import { ServerCredentials, authorize, readSecret } from "./EditorCredentials"
@@ -104,6 +107,7 @@ function ServerEditor({
   )
   const [identityId, setIdentityId] = useState(base.identity || firstKey?.id || "")
   const [protocol, setProtocol] = useState<Protocol>(base.protocol ?? "ssh")
+  const [protocols, setProtocols] = useState<Protocol[]>(() => enabledProtocols(base))
   const [preset, setPreset] = useState<DevicePreset>(base.preset ?? "server")
   const [ftpSecurity, setFtpSecurity] = useState<FtpSecurity>(base.ftpSecurity ?? "required")
   const [keyValid, setKeyValid] = useState(original?.auth === "key")
@@ -133,6 +137,24 @@ function ServerEditor({
   const loginName = (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser
   const valid = validEndpoint(target) && validPort(Number(port)) && (auth !== "key" || keyValid)
   const disabled = action.busy || !valid
+
+  function chooseProtocol(next: Protocol) {
+    setProtocol(next)
+    setProtocols((current) => (current.includes(next) ? current : [...current, next]))
+    if (!port || Number(port) === protocolPorts[protocol]) setPort(String(protocolPorts[next]))
+    if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(auth)) setAuth("password")
+  }
+
+  function toggleProtocol(next: Protocol) {
+    if (protocols.includes(next)) {
+      if (protocols.length === 1) return
+      const remaining = protocols.filter((value) => value !== next)
+      setProtocols(remaining)
+      if (protocol === next) chooseProtocol(remaining[0])
+      return
+    }
+    setProtocols((current) => [...current, next])
+  }
 
   useEffect(() => {
     const value = target
@@ -208,6 +230,7 @@ function ServerEditor({
       username: loginName,
       port: quickEntry?.port ?? Number(port),
       protocol,
+      protocols: enabledProtocols({ protocol, protocols }),
       auth: method,
       identity: identity?.id ?? "",
       preset,
@@ -358,28 +381,36 @@ function ServerEditor({
         <fieldset className="serverFields">
           <legend>{t("General")}</legend>
           <label>
-            {t("Protocol")}
+            {t("Default protocol")}
             <select
               name="protocol"
               value={protocol}
               onChange={(e) => {
-                const next = e.target.value as Protocol
-                setProtocol(next)
-                if (!port || Number(port) === protocolPorts[protocol]) setPort(String(protocolPorts[next]))
-                if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(auth))
-                  setAuth("password")
+                chooseProtocol(e.target.value as Protocol)
               }}
             >
-              <option value="ssh">SSH</option>
-              <option value="telnet">Telnet</option>
-              <option value="vnc">VNC</option>
-              <option value="rdp">RDP</option>
-            <option value="ftp">FTP</option>
-            <option value="smb">SMB</option>
-            <option value="webdav">WebDAV</option>
-            <option value="nfs">NFS</option>
+              {protocolChoices.map((value) => (
+                <option key={value} value={value}>{t(protocolNames[value])}</option>
+              ))}
             </select>
           </label>
+          <fieldset className="protocolCapabilities">
+            <legend>{t("Enabled connections")}</legend>
+            <div className="protocolChoices">
+              {protocolChoices.map((value) => (
+                <label key={value} className={protocols.includes(value) ? "chosen" : ""}>
+                  <input
+                    type="checkbox"
+                    checked={protocols.includes(value)}
+                    onChange={() => toggleProtocol(value)}
+                    aria-label={t(protocolNames[value])}
+                  />
+                  <span>{t(protocolNames[value])}</span>
+                </label>
+              ))}
+            </div>
+            <small>{t("SSH includes SFTP for the Files workspace. Enable other services here whenever this machine provides them.")}</small>
+          </fieldset>
           <label>
             {t("Device preset")}
             <select
@@ -390,9 +421,10 @@ function ServerEditor({
                 setPreset(next)
                 const defaults = presetDefaults[next]
                 if (!protocol || protocol === presetDefaults[preset].protocol) {
-                  setProtocol(defaults.protocol)
+                  chooseProtocol(defaults.protocol)
                   setPort(String(defaults.port))
                 }
+                setProtocols(defaults.protocols)
               }}
             >
               <option value="server">{t("Server")}</option>

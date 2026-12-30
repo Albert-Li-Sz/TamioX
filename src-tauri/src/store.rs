@@ -74,6 +74,10 @@ pub struct Host {
     pub port: u16,
     #[serde(default)]
     pub protocol: Protocol,
+    /// Capabilities enabled for this host. An empty vector represents a legacy
+    /// record and is interpreted as the single `protocol` route.
+    #[serde(default)]
+    pub protocols: Vec<Protocol>,
     #[serde(default)]
     pub preset: DevicePreset,
     #[serde(default)]
@@ -99,6 +103,24 @@ pub struct Host {
 impl Host {
     pub fn endpoint(&self) -> String {
         format!("[{}]:{}", self.address.to_lowercase(), self.port)
+    }
+
+    pub fn enabled_protocols(&self) -> Vec<Protocol> {
+        let values = if self.protocols.is_empty() {
+            vec![self.protocol]
+        } else {
+            self.protocols.clone()
+        };
+        let mut protocols = Vec::with_capacity(values.len() + 1);
+        for value in values {
+            if !protocols.contains(&value) {
+                protocols.push(value);
+            }
+        }
+        if !protocols.contains(&self.protocol) {
+            protocols.insert(0, self.protocol);
+        }
+        protocols
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -804,6 +826,9 @@ impl Vault {
             Edit::Host(mut h) => {
                 let id = h.id.clone();
                 check_id(&id)?;
+                // Normalize capability lists at the vault boundary so legacy
+                // records and MCP edits share one canonical representation.
+                h.protocols = h.enabled_protocols();
                 ensure!(
                     valid_address(&h.address)
                         && h.port > 0
@@ -1657,6 +1682,25 @@ mod tests {
             username: "guest".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn legacy_hosts_expose_their_default_protocol_as_a_capability() {
+        let host = Host {
+            protocol: Protocol::Telnet,
+            ..host("legacy")
+        };
+        assert_eq!(host.enabled_protocols(), vec![Protocol::Telnet]);
+    }
+
+    #[test]
+    fn capability_lists_keep_the_default_route_and_remove_duplicates() {
+        let host = Host {
+            protocol: Protocol::Ssh,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh, Protocol::Ftp],
+            ..host("multi")
+        };
+        assert_eq!(host.enabled_protocols(), vec![Protocol::Ftp, Protocol::Ssh]);
     }
 
     fn secret() -> Credential {

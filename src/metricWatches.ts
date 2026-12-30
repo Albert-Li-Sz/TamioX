@@ -4,6 +4,10 @@ import type { Catalog, Host, Metric } from "./model"
 type Targets = Map<string, { host: Host; signature: string }>
 export type MetricSample = { reading: Metric; signature: string }
 
+function defaultProtocol(host: Host) {
+  return host.protocol ?? host.protocols?.[0] ?? "ssh"
+}
+
 export interface MetricWatch {
   signature: string
   update: (host: Host, handlers: Handlers) => void
@@ -33,7 +37,7 @@ export function metricTargets(
     ? catalog.automaticIdentities.map((id) => identities.get(id)).filter(Boolean)
     : catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
   for (const host of catalog.hosts) {
-    if ((host.protocol ?? "ssh") !== "ssh") continue
+    if (defaultProtocol(host) !== "ssh") continue
     if (!overview && !host.pinned) continue
     const address = endpoint(host)
     const fingerprint = catalog.known[address]

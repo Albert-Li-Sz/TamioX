@@ -245,5 +245,12 @@
   "Timed grants": "限时授权",
   "SMB": "SMB",
   "WebDAV": "WebDAV",
-  "NFS": "NFS"
+  "NFS": "NFS",
+  "Default protocol": "默认连接方式",
+  "Enabled connections": "启用的连接方式",
+  "SSH + SFTP": "SSH + SFTP",
+  "Telnet": "Telnet",
+  "VNC": "VNC",
+  "RDP": "RDP",
+  "SSH includes SFTP for the Files workspace. Enable other services here whenever this machine provides them.": "SSH 已包含文件工作区所需的 SFTP。机器提供其他服务时，可随时在这里启用。"
 }

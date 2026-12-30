@@ -22,9 +22,21 @@ fn definitions() -> &'static [Value] {
             "description":"Combine hosts, group, tag, or all to select a union of servers. Each runs once.",
             "properties":{"hosts":hosts,"group":string,"tag":string,"all":boolean}
         });
+        let protocol = json!({
+            "type":"string",
+            "enum":["ssh","telnet","vnc","rdp","ftp","smb","webdav","nfs"],
+            "default":"ssh",
+            "description":"Default route used when opening a terminal or Files workspace. SSH includes SFTP."
+        });
+        let protocols = json!({
+            "type":"array",
+            "items":protocol.clone(),
+            "description":"Enabled connection capabilities. The default route is included automatically."
+        });
         let mut host_fields = json!({
             "address":string,"port":port,"username":string,"name":string,
             "group":string,"tags":strings,"comment":string,
+            "protocol":protocol,"protocols":protocols,
             "identity":{"type":"string","description":"ID or name of a saved identity."},
             "password":{"type":"string","writeOnly":true,"description":"Server-specific password. Never returned."},
             "auth":{"type":"string","enum":["none"],"description":"Use only for servers that require no credentials."},

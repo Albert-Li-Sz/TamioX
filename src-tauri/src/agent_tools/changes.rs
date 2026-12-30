@@ -4,7 +4,9 @@ use super::{field, records, scope, strings, Action, Active, Plan};
 use crate::{
     agent::scrub,
     forward, keys,
-    store::{Auth, Credential, Edit, Forward, Host, Identity, RemovalHost, Snippet, Vault},
+    store::{
+        Auth, Credential, Edit, Forward, Host, Identity, Protocol, RemovalHost, Snippet, Vault,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -312,6 +314,18 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
     if args.get("tags").is_some() {
         h.tags = tags(args).collect::<Vec<_>>().join(", ");
     }
+    let previous_route = (h.protocol, h.enabled_protocols());
+    if let Some(value) = args.get("protocol") {
+        h.protocol = serde_json::from_value::<Protocol>(value.clone())
+            .context("Invalid default protocol")?;
+    }
+    if let Some(value) = args.get("protocols") {
+        h.protocols = serde_json::from_value::<Vec<Protocol>>(value.clone())
+            .context("Invalid enabled protocols")?;
+        ensure!(!h.protocols.is_empty(), "Enable at least one protocol");
+    }
+    let route_changed = previous_route != (h.protocol, h.enabled_protocols());
+    h.protocols = h.enabled_protocols();
     let auth_fields = ["identity", "password", "auth"]
         .iter()
         .filter(|k| args.get(**k).is_some())
@@ -344,7 +358,7 @@ pub(super) fn host(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
         old.address != h.address || old.port != h.port || old.username != h.username
     });
     let proxy = args.get("proxy_command").is_some();
-    let force = redirect || proxy || auth_fields > 0;
+    let force = redirect || proxy || auth_fields > 0 || route_changed;
     let mut detail = records::host_info(vault, &h);
     if secret.is_some() {
         detail["replaceLoginSecret"] = json!(true);
