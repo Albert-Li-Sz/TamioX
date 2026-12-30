@@ -307,15 +307,15 @@ const sections = [
     "Always Allow",
     "Model Context Protocol",
     "AI",
-    "Claude Code",
     "Codex",
+    "Google Antigravity",
     serverDescription,
     approvalDescription,
   ],
   [
     "Set Up an Agent",
-    "Claude Code",
     "Codex",
+    "Google Antigravity",
     "TamioX skill",
     "Install Skill",
     "Update Skill…",
@@ -546,14 +546,14 @@ type SkillStatus = { state: "installed" | "missing" } | { state: "different"; re
 
 function Setup({ data, error: unavailable, refresh }: ReturnType<typeof useDesktopData<Status>>) {
   const executable = data?.executable ?? ""
-  const [client, setClient] = useState<SkillClient>("claude")
+  const [client, setClient] = useState<SkillClient>("codex")
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<SkillStatus>()
   const [checkFailure, setCheckFailure] = useState("")
   const [confirm, setConfirm] = useState<string>()
   const [backup, setBackup] = useState("")
   const [error, setError] = useState("")
-  const { windows, claude, codex, command, guide, skill, config } = mcpConfig(executable, client)
+  const { codex, antigravity, command, guide, skill, config } = mcpConfig(executable, client)
   useEffect(() => {
     if (!desktop || busy) return
     let current = true
@@ -621,13 +621,13 @@ function Setup({ data, error: unavailable, refresh }: ReturnType<typeof useDeskt
             title={t("Moving from Tamio")}
             help={t("Replace your client's old tamio entry with tamiox and the --mcp argument. Copying a client configuration selects its skill below.")}
           />
-          <CopyRow
-            title="Claude Code"
-            help={windows ? "Run once in PowerShell." : "Run once in Terminal."}
-            text={claude}
-            copied={() => choose("claude")}
-          />
           <CopyRow title="Codex" help="Add to ~/.codex/config.toml." text={codex} copied={() => choose("codex")} />
+          <CopyRow
+            title="Google Antigravity"
+            help="Add this JSON to ~/.gemini/config/mcp_config.json."
+            text={antigravity}
+            copied={() => choose("antigravity")}
+          />
         </>
       ) : (
         <Row
@@ -671,10 +671,10 @@ function Setup({ data, error: unavailable, refresh }: ReturnType<typeof useDeskt
             aria-label={t("Install skill for")}
             disabled={busy}
             value={client}
-            onChange={(e) => choose(e.currentTarget.value === "codex" ? "codex" : "claude")}
+            onChange={(e) => choose(e.currentTarget.value === "antigravity" ? "antigravity" : "codex")}
           >
-            <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
+            <option value="antigravity">Google Antigravity</option>
           </select>
           {executable && <CopyButton key={client} text={command} label="Copy Command" />}
           <button

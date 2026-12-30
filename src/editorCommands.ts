@@ -46,6 +46,14 @@ export function validPort(n: number, allowZero = false) {
   return Number.isInteger(n) && n >= (allowZero ? 0 : 1) && n <= 65535
 }
 
+export function validSmbFolder(value: string) {
+  const folder = value.trim().replace(/^\/+|\/+$/g, "")
+  if (!folder) return false
+  const [share, ...parts] = folder.split("/")
+  const unsafe = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/
+  return !!share && !unsafe.test(share) && parts.every((part) => !unsafe.test(part))
+}
+
 export function sshCommand(host: Host, trustProxy = false) {
   const args = target(host, trustProxy)
   return args && "ssh " + args

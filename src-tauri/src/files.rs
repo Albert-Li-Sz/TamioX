@@ -1,4 +1,4 @@
-use crate::store::Protocol;
+use crate::store::{Credential, Host, Protocol};
 use crate::{
     blocking, file_backends,
     session::{self, Event, Jobs},
@@ -6,10 +6,12 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, FileStat, Sftp};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -39,6 +41,8 @@ pub struct Location {
     #[serde(deserialize_with = "Option::deserialize")]
     host: Option<String>,
     path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
 }
@@ -398,6 +402,354 @@ fn generic_listing(
     })
 }
 
+// Generic backends expose the same safe path contract as SFTP, but they do
+// not fit the SFTP-specific transactional pane implementation below. Keep a
+// bounded direct path for FTP, WebDAV and NFS so uploads and downloads still
+// work without weakening the existing SSH transfer guarantees.
+const GENERIC_TRANSFER_LIMIT: u64 = 256 * 1024 * 1024;
+
+enum GenericPane {
+    Local {
+        path: PathBuf,
+    },
+    Remote {
+        client: file_backends::Shared,
+        path: PathBuf,
+    },
+}
+
+impl GenericPane {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local { path } | Self::Remote { path, .. } => path,
+        }
+    }
+
+    fn remote(&self) -> Option<&file_backends::Shared> {
+        match self {
+            Self::Remote { client, .. } => Some(client),
+            Self::Local { .. } => None,
+        }
+    }
+
+    fn entry(&self, path: &Path) -> Result<Entry> {
+        match self {
+            Self::Local { .. } => local::lookup(path)?.context("File no longer exists"),
+            Self::Remote { client, .. } => Ok(generic_entry(client.stat(path)?)),
+        }
+    }
+
+    fn lookup(&self, path: &Path) -> Result<Option<Entry>> {
+        match self {
+            Self::Local { .. } => local::lookup(path),
+            Self::Remote { client, .. } => {
+                client
+                    .stat(path)
+                    .map(generic_entry)
+                    .map(Some)
+                    .or_else(|error| {
+                        let text = error.to_string().to_ascii_lowercase();
+                        if text.contains("not found") || text.contains("no such") {
+                            Ok(None)
+                        } else {
+                            Err(error)
+                        }
+                    })
+            }
+        }
+    }
+
+    fn contents(&self, path: &Path) -> Result<Vec<Entry>> {
+        match self {
+            Self::Local { .. } => local::contents(path, true),
+            Self::Remote { client, .. } => client
+                .list(path)
+                .map(|items| items.into_iter().map(generic_entry).collect()),
+        }
+    }
+
+    fn mkdir(&self, path: &Path) -> Result<()> {
+        match self {
+            Self::Local { .. } => local::mkdir(path, 0o700),
+            Self::Remote { client, .. } => client.mkdir(path),
+        }
+    }
+
+    fn rename(&self, source: &Path, target: &Path) -> Result<()> {
+        match self {
+            Self::Local { .. } => local::rename(source, target),
+            Self::Remote { client, .. } => client.rename(source, target),
+        }
+    }
+
+    fn remove_leaf(&self, path: &Path, dir: bool) -> Result<()> {
+        match self {
+            Self::Local { .. } => local::remove(path, dir),
+            Self::Remote { client, .. } => client.remove(path, dir),
+        }
+    }
+}
+
+fn generic_read(side: &GenericPane, path: &Path, entry: &Entry) -> Result<Vec<u8>> {
+    ensure!(
+        entry.size <= GENERIC_TRANSFER_LIMIT,
+        "File is too large for this file backend"
+    );
+    let mut data = Vec::with_capacity(entry.size.min(GENERIC_TRANSFER_LIMIT) as usize);
+    match side {
+        GenericPane::Local { .. } => {
+            let mut input = local::reader(path, entry)?;
+            input.read_to_end(&mut data)?;
+        }
+        GenericPane::Remote { client, .. } => {
+            client.read(path, &mut data)?;
+        }
+    }
+    ensure!(data.len() as u64 == entry.size, "Incomplete transfer");
+    Ok(data)
+}
+
+fn generic_write(side: &GenericPane, path: &Path, data: &[u8]) -> Result<()> {
+    match side {
+        GenericPane::Local { .. } => {
+            let mut output = local::writer(path)?;
+            output.write_all(data)?;
+            output.sync_data()?;
+        }
+        GenericPane::Remote { client, .. } => {
+            let mut input = Cursor::new(data);
+            let written = client.write(path, &mut input)?;
+            ensure!(written == data.len() as u64, "Incomplete transfer");
+        }
+    }
+    Ok(())
+}
+
+fn generic_remove_tree(side: &GenericPane, path: &Path, entry: &Entry) -> Result<()> {
+    if entry.dir {
+        for child in side.contents(path)? {
+            generic_remove_tree(side, &path.join(&child.name), &child)?;
+        }
+    }
+    side.remove_leaf(path, entry.dir)
+}
+
+fn generic_copy_tree(
+    from: &GenericPane,
+    to: &GenericPane,
+    source: &Path,
+    target: &Path,
+    entry: &Entry,
+    report: &mut dyn for<'a> FnMut(Pulse<'a>) -> Result<()>,
+) -> Result<()> {
+    report(Pulse::File(&entry.name))?;
+    ensure!(!entry.link, "Symbolic links cannot be transferred");
+    if entry.dir {
+        to.mkdir(target)?;
+        for child in from.contents(source)? {
+            generic_copy_tree(
+                from,
+                to,
+                &source.join(&child.name),
+                &target.join(&child.name),
+                &child,
+                report,
+            )?;
+        }
+        return Ok(());
+    }
+    let data = generic_read(from, source, entry)?;
+    generic_write(to, target, &data)?;
+    report(Pulse::Bytes(data.len() as u64))?;
+    Ok(())
+}
+
+fn generic_numbered(name: &str, dir: bool, number: u32) -> String {
+    if !dir {
+        if let Some((stem, extension)) = name.rsplit_once('.') {
+            if !stem.is_empty() && !extension.is_empty() {
+                return format!("{stem} {number}.{extension}");
+            }
+        }
+    }
+    format!("{name} {number}")
+}
+
+fn generic_keep_both(side: &GenericPane, parent: &Path, entry: &Entry) -> Result<String> {
+    for number in 1..=u32::MAX {
+        let name = if number == 1 {
+            entry.name.clone()
+        } else {
+            generic_numbered(&entry.name, entry.dir, number)
+        };
+        if side.lookup(&parent.join(&name))?.is_none() {
+            return Ok(name);
+        }
+    }
+    bail!("No available filename")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generic_transfer(
+    app: &AppHandle,
+    browsers: &Browsers,
+    from: &Location,
+    to: &Location,
+    from_login: Option<Remote>,
+    to_login: Option<Remote>,
+    name: &str,
+    collision: Collision,
+    move_item: bool,
+    confirmation: &Confirmation,
+    report: &mut dyn for<'a> FnMut(Pulse<'a>) -> Result<()>,
+) -> Result<Option<String>> {
+    ensure!(
+        from_login
+            .as_ref()
+            .is_none_or(|remote| remote.login.host.protocol != Protocol::Ssh)
+            && to_login
+                .as_ref()
+                .is_none_or(|remote| remote.login.host.protocol != Protocol::Ssh),
+        "Transfers between SFTP and other file protocols are not available in this build"
+    );
+    let same_remote = match (from_login.as_ref(), to_login.as_ref()) {
+        (Some(a), Some(b)) => {
+            a.login.host.id == b.login.host.id
+                && a.login.host.protocol == b.login.host.protocol
+                && a.login.host.endpoint() == b.login.host.endpoint()
+                && a.account == b.account
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let connect_side = |location: &Location, remote: Option<Remote>| -> Result<GenericPane> {
+        if let Some(remote) = remote {
+            let (client, account) = remote.connect_generic()?;
+            let current = snapshot(app)?.catalog;
+            browsers.bind(&remote.login.host, &current, location, &account)?;
+            Ok(GenericPane::Remote {
+                client,
+                path: generic_path(&location.path)?,
+            })
+        } else {
+            let path = Path::new(&location.path).canonicalize()?;
+            ensure!(path.is_dir(), "Not a folder");
+            Ok(GenericPane::Local { path })
+        }
+    };
+    let source_side = connect_side(from, from_login)?;
+    let target_side = connect_side(to, to_login)?;
+    browsers.check(from)?;
+    browsers.check(to)?;
+    ensure!(
+        !name.is_empty() && !matches!(name, "." | ".."),
+        "Invalid filename"
+    );
+    if source_side.remote().is_some() || target_side.remote().is_some() {
+        safe_remote_name(name)?;
+    } else {
+        safe_name(name)?;
+    }
+    let source = source_side.path().join(name);
+    let mut target_name = name.to_owned();
+    let mut target = target_side.path().join(name);
+    let entry = source_side.entry(&source)?;
+    ensure!(!entry.link, "Symbolic links cannot be transferred");
+    let existing = target_side.lookup(&target)?;
+    confirmation.check(&entry, existing.as_ref(), collision)?;
+    if let Some(item) = &existing {
+        match collision {
+            Collision::Skip => return Ok(None),
+            Collision::Fail => bail!("Destination exists"),
+            Collision::KeepBoth => {
+                target_name = generic_keep_both(&target_side, target_side.path(), &entry)?;
+                target = target_side.path().join(&target_name);
+            }
+            Collision::Merge => ensure!(entry.dir && item.dir, "Only folders can be merged"),
+            Collision::Replace => generic_remove_tree(&target_side, &target, item)?,
+        }
+    }
+    ensure!(!move_item || same_remote, "Moves require the same server");
+    if move_item {
+        ensure!(source_side.entry(&source)? == entry, "Source changed");
+        source_side.rename(&source, &target)?;
+        browsers.check(from)?;
+        browsers.check(to)?;
+        return Ok(Some(target_name));
+    }
+    report(Pulse::Total(if entry.dir { 0 } else { entry.size }))?;
+    if collision == Collision::Merge && existing.is_some() {
+        for child in source_side.contents(&source)? {
+            let child_source = source.join(&child.name);
+            let child_target = target.join(&child.name);
+            if let Some(old) = target_side.lookup(&child_target)? {
+                if child.dir && old.dir {
+                    generic_transfer_tree_merge(
+                        &source_side,
+                        &target_side,
+                        &child_source,
+                        &child_target,
+                        report,
+                    )?;
+                } else {
+                    generic_remove_tree(&target_side, &child_target, &old)?;
+                    generic_copy_tree(
+                        &source_side,
+                        &target_side,
+                        &child_source,
+                        &child_target,
+                        &child,
+                        report,
+                    )?;
+                }
+            } else {
+                generic_copy_tree(
+                    &source_side,
+                    &target_side,
+                    &child_source,
+                    &child_target,
+                    &child,
+                    report,
+                )?;
+            }
+        }
+    } else {
+        generic_copy_tree(&source_side, &target_side, &source, &target, &entry, report)?;
+    }
+    ensure!(
+        source_side.entry(&source)? == entry,
+        "Source changed during transfer"
+    );
+    browsers.check(from)?;
+    browsers.check(to)?;
+    Ok(Some(target_name))
+}
+
+fn generic_transfer_tree_merge(
+    from: &GenericPane,
+    to: &GenericPane,
+    source: &Path,
+    target: &Path,
+    report: &mut dyn for<'a> FnMut(Pulse<'a>) -> Result<()>,
+) -> Result<()> {
+    for child in from.contents(source)? {
+        let child_source = source.join(&child.name);
+        let child_target = target.join(&child.name);
+        if let Some(old) = to.lookup(&child_target)? {
+            ensure!(old.dir == child.dir, "Cannot merge a file and a folder");
+            if child.dir {
+                generic_transfer_tree_merge(from, to, &child_source, &child_target, report)?;
+            } else {
+                generic_remove_tree(to, &child_target, &old)?;
+                generic_copy_tree(from, to, &child_source, &child_target, &child, report)?;
+            }
+        } else {
+            generic_copy_tree(from, to, &child_source, &child_target, &child, report)?;
+        }
+    }
+    Ok(())
+}
+
 fn parent(path: &Path) -> Result<&Path> {
     path.parent().context("Missing parent folder")
 }
@@ -723,10 +1075,22 @@ struct Idle {
     since: Instant,
 }
 
+struct GenericIdle {
+    // The complete selected profile and credential bind this transport to the
+    // exact protocol route that opened it. A password change therefore cannot
+    // reuse an old FTP, SMB, WebDAV or NFS session.
+    host: Host,
+    secret_fingerprint: [u8; 32],
+    account: String,
+    client: file_backends::Shared,
+    since: Instant,
+}
+
 #[derive(Default)]
 struct Pool {
     generation: u64,
     idle: Vec<Idle>,
+    generic: Vec<GenericIdle>,
     targets: HashMap<String, Target>,
     cleaning: bool,
 }
@@ -740,6 +1104,14 @@ fn retry_read(e: &anyhow::Error) -> bool {
     crate::ssh::retryable(e)
         || e.downcast_ref::<ssh2::Error>()
             .is_some_and(|err| matches!(err.code(), ErrorCode::SFTP(6 | 7)))
+}
+
+fn secret_fingerprint(secret: &Credential) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(secret.value.as_bytes());
+    digest.update([0]);
+    digest.update(secret.passphrase.as_bytes());
+    digest.finalize().into()
 }
 
 impl Browsers {
@@ -757,11 +1129,18 @@ impl Browsers {
             .idle
             .extract_if(.., |item| host.is_none_or(|id| item.host == id))
             .collect();
+        let old_generic: Vec<_> = pool
+            .generic
+            .extract_if(.., |item| host.is_none_or(|id| item.host.id == id))
+            .collect();
         drop(pool);
         // Closing an SFTP channel may wait for the server. Never do this on
         // the webview's page-load thread.
-        if !old.is_empty() {
-            std::thread::spawn(move || drop(old));
+        if !old.is_empty() || !old_generic.is_empty() {
+            std::thread::spawn(move || {
+                drop(old);
+                drop(old_generic);
+            });
         }
     }
 
@@ -795,6 +1174,38 @@ impl Browsers {
         if cleaning {
             return;
         }
+        self.schedule_cleanup();
+    }
+
+    fn put_generic(&self, generation: u64, mut item: GenericIdle) {
+        let mut pool = self.0.lock().unwrap();
+        if pool.generation != generation {
+            return;
+        }
+        let retired = if pool.generic.len() >= 4 {
+            let index = pool
+                .generic
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, idle)| idle.since)
+                .map(|(index, _)| index);
+            index.map(|index| pool.generic.swap_remove(index))
+        } else {
+            None
+        };
+        item.since = Instant::now();
+        pool.generic.push(item);
+        let cleaning = pool.cleaning;
+        pool.cleaning = true;
+        drop(pool);
+        drop(retired);
+        if cleaning {
+            return;
+        }
+        self.schedule_cleanup();
+    }
+
+    fn schedule_cleanup(&self) {
         let browsers = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(IDLE);
@@ -803,10 +1214,15 @@ impl Browsers {
                 .idle
                 .extract_if(.., |item| item.since.elapsed() >= IDLE)
                 .collect();
-            let done = pool.idle.is_empty();
+            let expired_generic: Vec<_> = pool
+                .generic
+                .extract_if(.., |item| item.since.elapsed() >= IDLE)
+                .collect();
+            let done = pool.idle.is_empty() && pool.generic.is_empty();
             pool.cleaning = !done;
             drop(pool);
             drop(expired);
+            drop(expired_generic);
             if done {
                 return;
             }
@@ -828,6 +1244,22 @@ impl Browsers {
                 && item.since.elapsed() < IDLE
         });
         Ok((pool.generation, index.map(|i| pool.idle.swap_remove(i))))
+    }
+
+    fn take_generic(&self, remote: &Remote) -> Result<(u64, Option<GenericIdle>)> {
+        let account = remote
+            .account
+            .clone()
+            .unwrap_or_else(|| remote.login.host.username.clone());
+        let mut pool = self.0.lock().unwrap();
+        let fingerprint = secret_fingerprint(&remote.login.secret);
+        let index = pool.generic.iter().position(|item| {
+            crate::ssh::same_connection(&item.host, &remote.login.host)
+                && item.secret_fingerprint == fingerprint
+                && item.account == account
+                && item.since.elapsed() < IDLE
+        });
+        Ok((pool.generation, index.map(|i| pool.generic.swap_remove(i))))
     }
 
     fn transfer_connection(
@@ -916,14 +1348,59 @@ impl Browsers {
         read_only: bool,
         run: impl Fn(file_backends::Shared, &str) -> Result<Listing>,
     ) -> Result<Listing> {
-        let (client, account) = remote.connect_generic()?;
-        let listing = run(client, &account)?;
+        self.browse_generic_with(remote, read_only, |remote| remote.connect_generic(), run)
+    }
+
+    fn browse_generic_with(
+        &self,
+        remote: Remote,
+        read_only: bool,
+        connect: impl FnOnce(&Remote) -> Result<(file_backends::Shared, String)>,
+        run: impl Fn(file_backends::Shared, &str) -> Result<Listing>,
+    ) -> Result<Listing> {
+        let (generation, cached) = self.take_generic(&remote)?;
+        if let Some(item) = cached {
+            match run(item.client.clone(), &item.account) {
+                Ok(listing) => {
+                    self.put_generic(generation, item);
+                    return Ok(listing);
+                }
+                Err(error) if read_only && generic_retryable(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (client, account) = connect(&remote)?;
+        let listing = run(client.clone(), &account)?;
+        self.put_generic(
+            generation,
+            GenericIdle {
+                host: remote.login.host,
+                secret_fingerprint: secret_fingerprint(&remote.login.secret),
+                account,
+                client: client.clone(),
+                since: Instant::now(),
+            },
+        );
         if !read_only {
             // A write operation has already completed before this method
             // returns. The caller still rechecks the binding after the call.
         }
         Ok(listing)
     }
+}
+
+fn generic_retryable(error: &anyhow::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    [
+        "connection",
+        "timed out",
+        "timeout",
+        "broken pipe",
+        "connection reset",
+        "connection closed",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 #[tauri::command]
@@ -980,7 +1457,11 @@ pub async fn browse(
             let remote = browsers
                 .authorize(Some(&vault), &location, action.is_none())?
                 .context("Missing server")?;
-            let host = vault.host(id)?.clone();
+            let base = vault.host(id)?.clone();
+            let host = location
+                .protocol
+                .map(|protocol| base.for_protocol(protocol))
+                .unwrap_or(base);
             drop(vault);
             if host.protocol != Protocol::Ssh {
                 return browsers.browse_generic(remote, action.is_none(), |client, account| {
@@ -1038,6 +1519,7 @@ fn sources(paths: Vec<String>) -> Result<Vec<Source>> {
             let from = Location {
                 host: None,
                 path: pane.display(&pane.path),
+                protocol: None,
                 binding: None,
             };
             items.push(Source { from, entry });
@@ -1095,6 +1577,37 @@ pub async fn file_sources(
     blocking(move || sources(paths)).await
 }
 
+#[derive(Serialize)]
+pub struct FileSpace {
+    capacity: u64,
+    used: u64,
+}
+
+#[tauri::command]
+pub async fn file_space(app: AppHandle, host: String, protocol: Protocol) -> Reply<FileSpace> {
+    blocking(move || {
+        let vault = snapshot(&app)?;
+        let selected = vault.host(&host)?.for_protocol(protocol);
+        let (capacity, used) = match protocol {
+            Protocol::Nfs => file_backends::nfs_space(&selected)?,
+            Protocol::Smb => {
+                let login = vault.login_for_protocol(&host, protocol)?;
+                file_backends::smb_space(&selected, &login.secret)?
+            }
+            Protocol::Webdav => {
+                let login = vault.login_for_protocol(&host, protocol)?;
+                file_backends::webdav_space(&selected, &login.secret)?
+            }
+            Protocol::Ftp => {
+                bail!("File capacity is unavailable for this protocol.")
+            }
+            _ => bail!("File capacity is unavailable for this protocol."),
+        };
+        Ok(FileSpace { capacity, used })
+    })
+    .await
+}
+
 // A transfer never borrows a browsing connection. The two panes of a move on
 // one server must, however, resolve paths on exactly the same SSH connection.
 fn transfer_panes(
@@ -1116,7 +1629,7 @@ fn transfer_panes(
             && to_login
                 .as_ref()
                 .is_none_or(|remote| remote.login.host.protocol == Protocol::Ssh),
-        "Transfers for FTP, SMB, WebDAV and NFS are not available in this build"
+        "Non-SSH transfers require a protocol-bound file route"
     );
     drop(vault);
     let check = || {
@@ -1179,57 +1692,86 @@ pub fn transfer(
             let batch = batch
                 .as_deref()
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok());
-            let (source, target) = transfer_panes(&app, &browsers, &from, &to, batch, &mut reuse)?;
             let mut sent = 0_u64;
             let mut last = Instant::now();
             let mut current = String::new();
             let mut total = 0_u64;
-            let placement = transfer::run_checked(
-                &source,
-                &target,
-                &name,
-                collision.unwrap_or_default(),
-                move_item.unwrap_or(false),
-                skip_links.unwrap_or(false),
-                &confirmation,
-                &send_to_trash,
-                &mut |update| {
-                    if !matches!(update, Pulse::Warning(_)) {
-                        ensure!(!session::stopped(rx), "Cancelled");
-                        browsers.check(&from)?;
-                        browsers.check(&to)?;
+            let mut report = |update: Pulse<'_>| {
+                if !matches!(update, Pulse::Warning(_)) {
+                    ensure!(!session::stopped(rx), "Cancelled");
+                    browsers.check(&from)?;
+                    browsers.check(&to)?;
+                }
+                match update {
+                    Pulse::Check => return Ok(()),
+                    Pulse::Warning(message) => {
+                        // Publication succeeded even if the renderer is closing.
+                        let _ = events.send(Event::Status(
+                            serde_json::json!({ "warning": message }).to_string(),
+                        ));
+                        return Ok(());
                     }
-                    match update {
-                        Pulse::Check => return Ok(()),
-                        Pulse::Warning(message) => {
-                            // Publication succeeded even if the renderer is closing.
-                            let _ = events.send(Event::Status(
-                                serde_json::json!({ "warning": message }).to_string(),
-                            ));
-                            return Ok(());
-                        }
-                        Pulse::Total(n) => {
-                            total = n;
-                            events.send(Event::Status(
-                                serde_json::json!({ "total": n }).to_string(),
-                            ))?;
-                        }
-                        Pulse::File(name) => current = name.to_owned(),
-                        Pulse::Bytes(n) => sent = sent.saturating_add(n),
+                    Pulse::Total(n) => {
+                        total = n;
+                        events
+                            .send(Event::Status(serde_json::json!({ "total": n }).to_string()))?;
                     }
-                    if last.elapsed() >= Duration::from_millis(100) {
-                        if !current.is_empty() {
-                            events.send(Event::Status(
-                                serde_json::json!({ "name": current }).to_string(),
-                            ))?;
-                            current.clear();
-                        }
-                        events.send(Event::Progress(sent))?;
-                        last = Instant::now();
+                    Pulse::File(name) => current = name.to_owned(),
+                    Pulse::Bytes(n) => sent = sent.saturating_add(n),
+                }
+                if last.elapsed() >= Duration::from_millis(100) {
+                    if !current.is_empty() {
+                        events.send(Event::Status(
+                            serde_json::json!({ "name": current }).to_string(),
+                        ))?;
+                        current.clear();
                     }
-                    Ok(())
-                },
-            )?;
+                    events.send(Event::Progress(sent))?;
+                    last = Instant::now();
+                }
+                Ok(())
+            };
+            let placement = if from
+                .protocol
+                .is_some_and(|protocol| protocol != Protocol::Ssh)
+                || to
+                    .protocol
+                    .is_some_and(|protocol| protocol != Protocol::Ssh)
+            {
+                let vault = (from.host.is_some() || to.host.is_some())
+                    .then(|| snapshot(&app))
+                    .transpose()?;
+                let (from_login, to_login) =
+                    browsers.transfer_logins(vault.as_ref(), &from, &to)?;
+                drop(vault);
+                generic_transfer(
+                    &app,
+                    &browsers,
+                    &from,
+                    &to,
+                    from_login,
+                    to_login,
+                    &name,
+                    collision.unwrap_or_default(),
+                    move_item.unwrap_or(false),
+                    &confirmation,
+                    &mut report,
+                )?
+            } else {
+                let (source, target) =
+                    transfer_panes(&app, &browsers, &from, &to, batch, &mut reuse)?;
+                transfer::run_checked(
+                    &source,
+                    &target,
+                    &name,
+                    collision.unwrap_or_default(),
+                    move_item.unwrap_or(false),
+                    skip_links.unwrap_or(false),
+                    &confirmation,
+                    &send_to_trash,
+                    &mut report,
+                )?
+            };
             // Drop cached connections instead of returning them on failure.
             for (generation, item) in reuse {
                 browsers.put(generation, item);

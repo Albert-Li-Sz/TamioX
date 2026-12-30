@@ -257,6 +257,8 @@ pub(crate) fn same_connection(a: &Host, b: &Host) -> bool {
         && a.identity == b.identity
         && a.agent_socket == b.agent_socket
         && a.agent_key == b.agent_key
+        && a.connections == b.connections
+        && a.ftp_security == b.ftp_security
 }
 
 impl PartialEq for Login {

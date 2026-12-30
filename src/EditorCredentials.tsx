@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { FolderOpen, KeyRound, LockKeyhole, Plus, RefreshCw } from "lucide-react"
 import { call, choosePath, t } from "./api"
-import { automaticIdentities, type Auth, type Catalog, type Host, type Identity } from "./model"
+import { automaticIdentities, type Auth, type Catalog, type Host, type Identity, type Protocol } from "./model"
 import { Choices, CopyButton, SecretField, type EditorAction } from "./EditorControls"
 import { identityName, identityOption, privateKeyIssue, readSecret } from "./identityModel"
 
@@ -168,6 +168,7 @@ export function ServerCredentials({
   action,
   username,
   address,
+  protocol,
   onKeyValidity,
   error,
 }: CredentialProps & {
@@ -178,9 +179,21 @@ export function ServerCredentials({
   createIdentity: () => void
   username: string
   address: string
+  protocol?: Protocol
   error?: ReactNode
 }) {
   const automatic = auth === "auto" ? automaticIdentities(catalog, username) : []
+  const authOptions: [Auth, string][] =
+    protocol === "nfs"
+      ? [["password", "Password"], ...(auth === "none" ? [["none", "AUTH_SYS"] as [Auth, string]] : [])]
+      : [
+          ["password", "Password"],
+          ["key", "Private key"],
+          ["identity", "Shared identity"],
+          ["agent", "Agent"],
+          ["auto", "Auto"],
+          ["none", "None"],
+        ]
   return (
     <fieldset className="serverFields">
       <legend>{t("Credentials")}</legend>
@@ -192,14 +205,7 @@ export function ServerCredentials({
         <span>{t("Sign in with")}</span>
         <Choices
           label="Sign in with"
-          options={[
-            ["password", "Password"],
-            ["key", "Private key"],
-            ["identity", "Shared identity"],
-            ["agent", "Agent"],
-            ["auto", "Auto"],
-            ["none", "None"],
-          ]}
+          options={authOptions}
           selected={auth}
           select={setAuth}
         />
@@ -251,6 +257,11 @@ export function ServerCredentials({
       {auth === "none" && (
         <small>
           {t("Use only if the server lets you sign in without a password or key, such as Tailscale SSH.")}
+        </small>
+      )}
+      {protocol === "nfs" && (
+        <small className="danger">
+          {t("NFS account/password login requires Kerberos. The current NFS transport cannot use this credential.")}
         </small>
       )}
       {auth === "auto" ? (

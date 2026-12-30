@@ -594,6 +594,33 @@ header > strong {
   color: white;
   font-weight: 500;
 }
+.protocolChooser {
+  position: relative;
+  display: flex;
+}
+.protocolMenu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 128px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.protocolMenu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.protocolMenu button.chosen,
+.protocolMenu button:hover {
+  background: var(--sunken);
+}
 .groups {
   overflow-x: auto;
   scrollbar-width: none;
@@ -1094,34 +1121,119 @@ fieldset .segments button {
 .protocolCapabilities legend {
   margin-bottom: 8px;
 }
-.protocolChoices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.protocolGroups {
+  display: grid;
+  gap: 4px;
   margin-left: 140px;
 }
-.protocolChoices label {
-  display: inline-flex;
-  grid-template-columns: none;
-  gap: 6px;
-  min-height: 28px;
-  padding: 4px 9px;
-  border-radius: 8px;
-  background: var(--sunken);
-  box-shadow: inset 0 0 0 1px var(--line);
-  color: var(--secondary);
-  cursor: default;
+.protocolGroup {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
 }
-.protocolChoices label.chosen {
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+.protocolGroup > strong {
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.35px;
+  text-transform: uppercase;
+}
+.protocolChoices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 6px;
+}
+.protocolChoices > div {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  min-height: 34px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+}
+.protocolChoices > div.chosen {
+  background: var(--row);
   color: var(--ink);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+}
+.protocolChoices > div.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 .protocolChoices input {
   margin: 0;
+  accent-color: var(--accent);
+}
+.protocolChoiceLabel {
+  min-width: 0;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 4px;
+  justify-content: flex-start;
+  color: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.protocolChoiceLabel:hover:not(:disabled) {
+  background: transparent;
+}
+.protocolIncluded {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 3px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 9px;
+  color: var(--secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.protocolTabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 4px;
+  margin-top: 10px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--pill);
+}
+.protocolTabs button {
+  min-height: 30px;
+  border-radius: 8px;
+  padding-inline: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.protocolTabs button.active,
+.protocolTabs button.active:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px #0002;
+  font-weight: 600;
 }
 .protocolCapabilities > small {
-  margin-left: 140px;
+  display: block;
+  margin-left: 0;
+  padding-left: 0;
+}
+.editorProtocolNote {
+  display: block;
+  margin: 10px 0 0 0;
+  color: var(--secondary);
+}
+.protocolSettingsPanel {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
 }
 summary {
   cursor: default;
@@ -1272,6 +1384,58 @@ details[open] svg {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+}
+.desktopPage {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.desktopRoute {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  margin: 8px 16px 16px;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--terminal);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.desktopToolbar {
+  min-height: 38px;
+  padding: 0 10px 0 14px;
+  background: var(--surface);
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.desktopToolbar .desktopClipboard {
+  max-width: 30%;
+  overflow: hidden;
+  color: var(--secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.desktopSurface {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 12px;
+}
+.desktopSurface canvas {
+  display: block;
+  width: min(100%, 1600px);
+  height: auto;
+  max-height: 100%;
+  image-rendering: auto;
+  outline: none;
+  background: #000;
+  box-shadow: 0 8px 24px #0008;
 }
 
 .welcome pre {

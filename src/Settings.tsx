@@ -28,7 +28,7 @@ import {
 } from "lucide-react"
 import { version } from "../package.json"
 import license from "../LICENSE?raw"
-import upstreamLicense from "../LICENSE-Tamio?raw"
+import upstreamLicense from "./licenses/Tamio-LICENSE.txt?raw"
 import upstreamAgreement from "./licenses/Tamio-EULA.txt?raw"
 import trayLicense from "./licenses/menubar-runcat.txt?raw"
 import terminalNotice from "./licenses/terminal/NOTICE.txt?raw"
@@ -264,7 +264,6 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
     {
       title: "Encrypted sync",
       keywords: [
-        "Sync with iCloud Drive",
         "Sync across devices",
         "directory folder cloud devices",
         "Passphrase",
@@ -579,14 +578,19 @@ function aboutGroups(
       rows: [
         {
           title: "Contributors",
-          description:
-            "@Albert-Li-Sz · @mizorewww · @missuo · @Lakr233 · @sarkrui · @delete-cloud · @SukkaW · @thedavidweng · @FahimFBA · @pengpercy · @NyaMisty · @FaiChou",
+          description: "@Albert-Li-Sz",
         },
-        { title: "Based on", description: "missuo/tamio · mizorewww/catussh · Lakr233/Rayon" },
         {
-          title: "Originally created by",
-          description:
-            "Lakr Aream (@Lakr233) with @__oquery, @zlind0, @unixzii, @82flex and @xnth97. TamioX is an independent port.",
+          title: "Tamio",
+          description: "missuo/tamio · 原始作者 MOE AI LLC",
+        },
+        {
+          title: "catussh",
+          description: "mizorewww/catussh · 原始作者 mizorewww 与 catussh contributors",
+        },
+        {
+          title: "Rayon",
+          description: "Lakr233/Rayon · 原始作者 Lakr Aream",
         },
         {
           title: "Terminal",
@@ -616,6 +620,7 @@ function aboutGroups(
             </button>
           ),
         },
+        { title: "Dedication", description: "献给每一位日夜奋斗的运维兄弟。" },
       ],
     },
   ]

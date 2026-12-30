@@ -112,7 +112,7 @@ function FolderPath({ state }: { state: SyncStatus }) {
   return (
     <small>
       <bdi className="syncPath" title={state.directory}>
-        {state.isICloud ? t("iCloud Drive") + " / TamioX" : state.directory}
+        {state.directory}
       </bdi>
     </small>
   )
@@ -252,7 +252,7 @@ export function SyncSettings() {
     setPrompt(undefined)
   }
 
-  const title = t(state?.isICloud ? "Sync with iCloud Drive" : "Sync across devices")
+  const title = t("Sync across devices")
   if (!state)
     return (
       <div className="settingsRow">
@@ -610,16 +610,14 @@ function SyncDialog({ initial, action, done, close }: DialogProps) {
     ],
   }[mode]
 
-  async function selectFolder(iCloud: boolean) {
+  async function selectFolder() {
     setPending("folder")
     setError("")
     try {
-      const selected = iCloud
-        ? ""
-        : await choosePath("folder", {
-            title: t("Choose sync folder"),
-            defaultPath: status === "unavailable" ? undefined : directory || undefined,
-          })
+      const selected = await choosePath("folder", {
+        title: t("Choose sync folder"),
+        defaultPath: status === "unavailable" ? undefined : directory || undefined,
+      })
       if (selected === null) return
       const preview = await call<SyncStatus>("sync_status", { directory: selected })
       setIncorrect(false)
@@ -679,21 +677,11 @@ function SyncDialog({ initial, action, done, close }: DialogProps) {
             </div>
             {choosing && (
               <div className="settingsActions">
-                {!target.isICloud && navigator.platform.startsWith("Mac") && (
-                  <button
-                    className="border"
-                    disabled={!!pending}
-                    type="button"
-                    onClick={() => selectFolder(true)}
-                  >
-                    {t("Use iCloud Drive")}
-                  </button>
-                )}
                 <button
                   className="border"
                   type="button"
                   disabled={!!pending}
-                  onClick={() => selectFolder(false)}
+                  onClick={() => selectFolder()}
                 >
                   {t("Choose folder…")}
                 </button>

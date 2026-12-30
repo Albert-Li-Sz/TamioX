@@ -238,6 +238,10 @@
 .auditHostRow button {
   margin-left: auto;
 }
+.auditProtocol {
+  color: var(--secondary);
+  font-size: 11px;
+}
 .auditMore {
   display: flex;
   margin: 16px auto 0;

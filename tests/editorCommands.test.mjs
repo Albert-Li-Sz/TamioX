@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { forwardCommand, sshCommand, validEndpoint, validPort } from "../src/editorCommands.ts"
+import { forwardCommand, sshCommand, validEndpoint, validPort, validSmbFolder } from "../src/editorCommands.ts"
 
 const host = { username: "operator", address: "node.example", port: 22 }
 const rule = { remote: false, listen: 8000, destination: "127.0.0.1", port: 443 }
@@ -60,5 +60,13 @@ test("only a remote OpenSSH listener can request allocation with zero", () => {
   for (const number of [NaN, Infinity, -1, 1.5, 65536]) {
     assert.equal(validPort(number, true), false)
     assert.equal(forwardCommand({ ...rule, remote: true, listen: number }, host), "")
+  }
+})
+
+test("SMB folders require a share and reject unsafe path separators", () => {
+  assert.equal(validSmbFolder("Documents"), true)
+  assert.equal(validSmbFolder("/Documents/projects/"), true)
+  for (const folder of ["", "/", "  /  ", "Documents\\projects", "Documents/part\\two", "Documents\nprojects"]) {
+    assert.equal(validSmbFolder(folder), false)
   }
 })

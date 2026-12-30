@@ -17,6 +17,7 @@ mod menu;
 mod monitor;
 mod openssh;
 mod protocols;
+mod remote_desktop;
 mod session;
 mod snippet_symbol;
 mod ssh;
@@ -102,6 +103,7 @@ async fn edit(
     edit: Edit,
     secret: Option<Credential>,
     trust_proxy: Option<bool>,
+    credential_protocol: Option<store::Protocol>,
 ) -> Reply<Catalog> {
     blocking(move || {
         let mut secret = secret;
@@ -122,7 +124,16 @@ async fn edit(
                 credential.import_key(&app.path().home_dir()?)?;
             }
         }
-        let next = store(&app)?.edit_manual(edit, secret, trust_proxy.unwrap_or(false))?;
+        let next = if let (Edit::Host(_), Some(protocol)) = (&edit, credential_protocol) {
+            store(&app)?.edit_manual_protocol(
+                edit,
+                secret,
+                trust_proxy.unwrap_or(false),
+                protocol,
+            )?
+        } else {
+            store(&app)?.edit_manual(edit, secret, trust_proxy.unwrap_or(false))?
+        };
         reconcile_connections(&app, &next);
         Ok(next)
     })
@@ -180,7 +191,7 @@ fn watch(
         .clone()
         .start(id, events, move |rx, events| {
             session::monitor(
-                snapshot(&app)?.login(&host)?,
+                snapshot(&app)?.login_for_protocol(&host, store::Protocol::Ssh)?,
                 interval.unwrap_or(3),
                 rx,
                 events,
@@ -195,6 +206,7 @@ fn terminal(
     app: AppHandle,
     id: String,
     host: Option<String>,
+    protocol: Option<store::Protocol>,
     expected: Option<ssh::Expected>,
     directory: Option<String>,
     skip_startup: Option<bool>,
@@ -206,7 +218,9 @@ fn terminal(
     jobs.start(id, events, move |rx, events| {
         if let Some(host) = host {
             let vault = snapshot(&app)?;
-            let raw_login = vault.login(&host)?;
+            let raw_login = protocol
+                .map(|value| vault.login_for_protocol(&host, value))
+                .unwrap_or_else(|| vault.login(&host))?;
             let login = if raw_login.host.protocol == store::Protocol::Ssh {
                 expected
                     .ok_or_else(|| anyhow::anyhow!("Server changed."))?
@@ -261,7 +275,12 @@ fn input(
     app.state::<Jobs>().send(&id, msg).map_err(message)
 }
 
+#[allow(deprecated)]
 fn main() {
+    // Several optional features bring both ring and aws-lc-rs into the same
+    // process. Select ring before any FTP, WebDAV or desktop TLS connection
+    // can construct a rustls client.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(code) = agent_setup::install_cli() {
         std::process::exit(code);
     }
@@ -298,6 +317,7 @@ fn main() {
         .manage(desktop::Desktop::default())
         .manage(forward::Forwards::default())
         .manage(files::Browsers::default())
+        .manage(remote_desktop::Sessions::default())
         .manage(sync::SyncService::default())
         .manage(updates::UpdateCenter::default())
         .setup(move |app| {
@@ -323,6 +343,7 @@ fn main() {
                 agent::release_update(window.app_handle());
                 window.state::<monitor::LiveMetrics>().close();
                 window.state::<files::Browsers>().clear();
+                window.state::<remote_desktop::Sessions>().close();
             }
         })
         .on_window_event(|_window, _event| {
@@ -349,6 +370,7 @@ fn main() {
             resolve_region,
             watch,
             terminal,
+            protocols::serial_devices,
             input,
             desktop::desktop_ready,
             desktop::quit_app,
@@ -379,12 +401,15 @@ fn main() {
             files::browse,
             files::transfer,
             files::file_sources,
+            files::file_space,
             file_native::clipboard_files,
             file_native::copy_file_paths,
             file_native::drag_files,
             file_native::local_file_action,
             file_native::create_export_folder,
             file_native::notify_transfer,
+            remote_desktop::desktop_start,
+            remote_desktop::desktop_input,
             forward::start_forward,
             forward::stop_forward,
             forward::stop_all_forwards,
@@ -447,6 +472,7 @@ fn main() {
             app.state::<monitor::LiveMetrics>().close();
             app.state::<forward::Forwards>().close();
             app.state::<files::Browsers>().clear();
+            app.state::<remote_desktop::Sessions>().close();
             app.state::<tamio_commands::Imports>().close();
             ssh::shutdown_proxies();
             updates::finish_exit(app);

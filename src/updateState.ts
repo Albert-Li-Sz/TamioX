@@ -106,7 +106,7 @@ function preferences(storage: StorageAccess): Preferences {
 export function canApply(view: View) {
   const item = selectedPackage(view)
   return !!(view.automatic && view.canInstall && view.release?.signed &&
-    item?.canInstall && item.ready && item.format !== "dmg")
+    item?.canInstall && item.ready)
 }
 
 export function reminderPending(view: View) {

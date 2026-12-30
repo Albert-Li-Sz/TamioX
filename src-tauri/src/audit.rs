@@ -43,6 +43,9 @@ pub(crate) struct Record {
 pub(crate) struct Host {
     pub id: String,
     pub name: String,
+    /// The protocol selected for this host operation. Older records leave it
+    /// empty and remain readable after the protocol model migration.
+    pub protocol: String,
     pub status: String,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,

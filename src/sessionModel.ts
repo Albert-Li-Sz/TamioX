@@ -1,11 +1,12 @@
 import type { Shell } from "./Terminal"
-import type { Catalog, Host } from "./model"
+import type { Catalog, Host, Protocol } from "./model"
 
 export type SessionState = "connecting" | "ready" | "ended"
-export type RouteKind = "terminal" | "files" | "monitor"
+export type RouteKind = "terminal" | "files" | "desktop" | "monitor"
 export interface Route {
   id: string
   tool: RouteKind
+  protocol?: Protocol
   shell?: Shell
 }
 export interface Owner {
@@ -19,10 +20,33 @@ export const kindsMap = {
   snippet: "snippets",
   forward: "forwards",
 } as const
-export const fileRoute = (id: string) => "files-" + id
+// Keep the original SSH route stable so restored workspaces and existing
+// transfer records continue to resolve. Other file protocols carry their
+// protocol in the route because the same host may have several file services.
+export const fileRoute = (id: string, protocol?: Protocol) =>
+  !protocol || protocol === "ssh" ? "files-" + id : `files:${id}:${protocol}`
+export const desktopRoute = (id: string, protocol: Protocol = "vnc") => `desktop:${id}:${protocol}`
 export const monitorRoute = (id: string) => "monitor-" + id
 
-export function ownersFor(catalog: Catalog, shells: Shell[], files: string[], monitors: string[]) {
+export function parseProtocolRoute(id: string, kind: "files" | "desktop") {
+  const prefix = kind + ":"
+  if (!id.startsWith(prefix)) {
+    if (kind === "files" && id.startsWith("files-")) return { host: id.slice("files-".length), protocol: "ssh" as Protocol }
+    return undefined
+  }
+  const value = id.slice(prefix.length)
+  const separator = value.lastIndexOf(":")
+  if (separator < 1) return undefined
+  return { host: value.slice(0, separator), protocol: value.slice(separator + 1) as Protocol }
+}
+
+export function ownersFor(
+  catalog: Catalog,
+  shells: Shell[],
+  files: string[],
+  monitors: string[],
+  desktops: string[] = [],
+) {
   const map = new Map<string, Owner>()
   const hosts = new Map(catalog.hosts.map((h) => [h.id, h]))
   function insert(id: string, route: Route) {
@@ -31,7 +55,16 @@ export function ownersFor(catalog: Catalog, shells: Shell[], files: string[], mo
     map.set(id, owner)
   }
   for (const shell of shells) insert(shell.host || shell.id, { id: shell.id, tool: "terminal", shell })
-  for (const id of files) insert(id, { id: fileRoute(id), tool: "files" })
+  for (const id of files) {
+    const route = parseProtocolRoute(id, "files")
+    if (route) insert(route.host, { id, tool: "files", protocol: route.protocol })
+    else insert(id, { id: fileRoute(id), tool: "files", protocol: "ssh" })
+  }
+  for (const id of desktops) {
+    const route = parseProtocolRoute(id, "desktop")
+    if (route) insert(route.host, { id, tool: "desktop", protocol: route.protocol })
+    else insert(id, { id: desktopRoute(id), tool: "desktop", protocol: "vnc" })
+  }
   for (const id of monitors) insert(id, { id: monitorRoute(id), tool: "monitor" })
   return [...map.values()]
 }

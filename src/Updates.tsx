@@ -363,7 +363,7 @@ function UpdateDetails() {
                     " " + t("TamioX waits for tasks to finish and asks before closing connections.")}
                 </small>
               )}
-              {item.ready && release.signed && release.canInstallOnQuit && item.format === "dmg" && (
+              {item.ready && !installable && release.signed && release.canInstallOnQuit && item.format === "dmg" && (
                 <label className="updateInstall">
                   <input
                     type="checkbox"

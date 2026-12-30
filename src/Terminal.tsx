@@ -366,6 +366,7 @@ export function TerminalPane({
       id,
       {
         host: shell.host,
+        protocol: shell.binding?.protocol,
         expected: shell.binding && { ...shell.binding, account: account.current },
         ...initialPtyGrid(term.cols, term.rows),
         ...launch,

@@ -9,7 +9,7 @@ use std::{
 };
 
 const SKILL: &[u8] = include_bytes!("../../skills/tamiox/SKILL.md");
-const INVALID_CLIENT: &str = "Choose Claude Code or Codex.";
+const INVALID_CLIENT: &str = "Choose Codex or Google Antigravity.";
 const UNSAFE_PATH: &str = "The skill path contains a link or an unexpected file.";
 const EXISTS: &str = "A different SKILL.md already exists. Move it aside before installing.";
 const IO_ERROR: &str = "Could not install the skill. Check folder permissions and free space.";
@@ -40,13 +40,13 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 }
 
 fn directory(home: &Path, client: &str, create: bool) -> Result<Option<PathBuf>, &'static str> {
-    let client_dir = match client {
-        "claude" => ".claude",
-        "codex" => ".codex",
+    let parts: &[&str] = match client {
+        "codex" => &[".codex", "skills", "tamiox"],
+        "antigravity" => &[".gemini", "config", "skills", "tamiox"],
         _ => return Err(INVALID_CLIENT),
     };
     let mut dir = home.to_path_buf();
-    for part in [client_dir, "skills", "tamiox"] {
+    for part in parts {
         dir.push(part);
         if create {
             match fs::create_dir(&dir) {
@@ -205,7 +205,7 @@ pub fn install_cli() -> Option<i32> {
         return None;
     }
     let Some(client) = args.next().filter(|_| args.next().is_none()) else {
-        eprintln!("Usage: tamiox --install-skill claude|codex");
+        eprintln!("Usage: tamiox --install-skill codex|antigravity");
         return Some(2);
     };
     match home().and_then(|path| install(&path, client.to_str().unwrap_or_default())) {
@@ -226,12 +226,14 @@ mod tests {
     #[test]
     fn skill_is_embedded_and_installation_is_idempotent() {
         let home = tempfile::tempdir().unwrap();
-        for client in ["claude", "codex"] {
+        for client in ["codex", "antigravity"] {
             install(home.path(), client).unwrap();
             install(home.path(), client).unwrap();
-            let path = home
-                .path()
-                .join(format!(".{client}/skills/tamiox/SKILL.md"));
+            let path = if client == "codex" {
+                home.path().join(".codex/skills/tamiox/SKILL.md")
+            } else {
+                home.path().join(".gemini/config/skills/tamiox/SKILL.md")
+            };
             assert_eq!(fs::read(path).unwrap(), SKILL);
         }
         assert!(
@@ -290,8 +292,8 @@ mod tests {
         use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        symlink(other.path(), home.path().join(".claude")).unwrap();
-        assert_eq!(install(home.path(), "claude"), Err(UNSAFE_PATH));
+        symlink(other.path(), home.path().join(".gemini")).unwrap();
+        assert_eq!(install(home.path(), "antigravity"), Err(UNSAFE_PATH));
         let dir = home.path().join(".codex/skills/tamiox");
         fs::create_dir_all(&dir).unwrap();
         symlink(other.path().join("missing"), dir.join("SKILL.md")).unwrap();

@@ -2,17 +2,17 @@
 //!
 //! Telnet deliberately stays in a small, auditable state machine. It never
 //! sends a saved password automatically because Telnet provides no channel
-//! confidentiality or server identity. VNC and RDP use different frame and
-//! input contracts and are rejected here until their desktop surface is
-//! attached to the session API.
+//! confidentiality or server identity. VNC and RDP use the separate desktop
+//! session API so they cannot accidentally open a terminal route.
 
 use crate::{
     session::{Event, Input},
     ssh::Login,
-    store::Protocol,
+    store::{Host, Protocol},
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serialport::{DataBits, FlowControl, Parity, StopBits};
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
@@ -21,6 +21,20 @@ use std::{
     time::Duration,
 };
 use tauri::ipc::Channel;
+
+/// Enumerate local serial ports so the editor can offer platform-specific
+/// device names such as COM ports and ttyUSB/ttyACM paths.
+#[tauri::command]
+pub fn serial_devices() -> Result<Vec<String>, String> {
+    let mut devices = serialport::available_ports()
+        .map_err(|error| format!("Could not list serial devices: {error}"))?
+        .into_iter()
+        .map(|port| port.port_name)
+        .collect::<Vec<_>>();
+    devices.sort();
+    devices.dedup();
+    Ok(devices)
+}
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -43,12 +57,101 @@ pub fn terminal(
 ) -> Result<()> {
     match login.host.protocol {
         Protocol::Telnet => telnet(login, cols, rows, rx, events),
-        Protocol::Vnc => bail!("VNC desktop sessions are not available in this build yet."),
-        Protocol::Rdp => bail!("RDP desktop sessions are not available in this build yet."),
+        Protocol::Serial => serial(login.host, rx, events),
+        Protocol::Vnc => bail!("VNC sessions must use the desktop route."),
+        Protocol::Rdp => bail!("RDP sessions must use the desktop route."),
         Protocol::Ftp | Protocol::Smb | Protocol::Webdav | Protocol::Nfs => {
             bail!("File protocols do not provide terminal sessions.")
         }
         Protocol::Ssh => bail!("SSH sessions must use the SSH transport."),
+    }
+}
+
+fn serial_config(host: &Host) -> Result<(String, u32, DataBits, Parity, StopBits, FlowControl)> {
+    let configured = host
+        .connections
+        .iter()
+        .find(|connection| connection.protocol == Protocol::Serial);
+    let device = configured
+        .map(|connection| connection.device.as_str())
+        .filter(|device| !device.trim().is_empty())
+        .unwrap_or(host.address.as_str())
+        .to_owned();
+    ensure!(
+        !device.trim().is_empty(),
+        "Choose a serial device before connecting."
+    );
+    let baud = configured.map_or(115_200, |connection| connection.baud_rate.max(1));
+    let data_bits = match configured.map_or(8, |connection| connection.data_bits) {
+        5 => DataBits::Five,
+        6 => DataBits::Six,
+        7 => DataBits::Seven,
+        8 | 0 => DataBits::Eight,
+        value => bail!("Unsupported serial data bits: {value}"),
+    };
+    let parity = match configured.map_or("none", |connection| connection.parity.as_str()) {
+        "none" | "" => Parity::None,
+        "odd" => Parity::Odd,
+        "even" => Parity::Even,
+        value => bail!("Unsupported serial parity: {value}"),
+    };
+    let stop_bits = match configured.map_or("1", |connection| connection.stop_bits.as_str()) {
+        "1" | "" => StopBits::One,
+        "2" => StopBits::Two,
+        value => bail!("Unsupported serial stop bits: {value}"),
+    };
+    let flow = match configured.map_or("none", |connection| connection.flow_control.as_str()) {
+        "none" | "" => FlowControl::None,
+        "software" => FlowControl::Software,
+        "hardware" => FlowControl::Hardware,
+        value => bail!("Unsupported serial flow control: {value}"),
+    };
+    Ok((device, baud, data_bits, parity, stop_bits, flow))
+}
+
+fn serial(host: Host, rx: &Receiver<Input>, events: &Channel<Event>) -> Result<()> {
+    let username = host.username.clone();
+    let (device, baud, data_bits, parity, stop_bits, flow) = serial_config(&host)?;
+    let mut port = serialport::new(&device, baud)
+        .data_bits(data_bits)
+        .parity(parity)
+        .stop_bits(stop_bits)
+        .flow_control(flow)
+        .timeout(Duration::from_millis(40))
+        .open()
+        .with_context(|| format!("Could not open serial device {device}"))?;
+    let _ = events.send(Event::Account(username));
+    events.send(Event::Banner(format!("Serial · {device} · {baud} baud")))?;
+    events.send(Event::Ready)?;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let mut wrote = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Input::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(Input::Data(data)) => {
+                    port.write_all(&data)?;
+                    port.flush()?;
+                    wrote = true;
+                }
+                // Serial terminals do not have a negotiated window size.
+                Ok(Input::Size(_, _)) => {}
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        match port.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => events.send(Event::Data(STANDARD.encode(&buf[..n])))?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if !wrote {
+            thread::sleep(Duration::from_millis(4));
+        }
     }
 }
 
@@ -287,6 +390,10 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{Auth, Host, Vault};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use tauri::ipc::InvokeResponseBody;
 
     #[test]
     fn telnet_data_escapes_iac() {
@@ -299,5 +406,62 @@ mod tests {
         let (text, replies) = parser.consume(&[b'a', IAC, WILL, ECHO, b'b']);
         assert_eq!(text, b"ab");
         assert_eq!(replies, vec![IAC, DO, ECHO]);
+    }
+
+    #[test]
+    fn serial_device_enumeration_returns_sorted_unique_paths() {
+        let devices = serial_devices().expect("serial device enumeration should be readable");
+        assert!(devices.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(devices.iter().all(|device| !device.is_empty()));
+    }
+
+    #[test]
+    fn telnet_loopback_negotiates_and_returns_remote_data() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = std::thread::spawn(move || -> anyhow::Result<Vec<u8>> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut negotiation = vec![0u8; 128];
+            let count = stream.read(&mut negotiation)?;
+            stream.write_all(&[IAC, WILL, ECHO, b'l', b'o', b'o', b'p'])?;
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let mut replies = [0u8; 128];
+            let _ = stream.read(&mut replies);
+            Ok(negotiation[..count].to_vec())
+        });
+
+        let host = Host {
+            address: "127.0.0.1".into(),
+            port,
+            protocol: Protocol::Telnet,
+            protocols: vec![Protocol::Telnet],
+            username: "telnet-test".into(),
+            auth: Auth::None,
+            ..Host::default()
+        };
+        let mut vault = Vault::default();
+        vault.catalog.hosts.push(host.clone());
+        let login = vault.login_for_protocol(&host.id, Protocol::Telnet)?;
+        let (events_tx, events_rx) = mpsc::channel();
+        let events = Channel::new(move |message| {
+            let InvokeResponseBody::Json(json) = message else {
+                return Err(tauri::Error::Anyhow(anyhow::anyhow!(
+                    "unexpected raw event"
+                )));
+            };
+            events_tx
+                .send(json)
+                .map_err(|error| tauri::Error::Anyhow(anyhow::anyhow!(error)))
+        });
+        let (_input_tx, input_rx) = mpsc::channel();
+        terminal(login, 80, 24, &input_rx, &events)?;
+        let negotiation = server.join().expect("telnet fixture thread")?;
+        assert!(negotiation.windows(3).any(|part| part == [IAC, WILL, NAWS]));
+        assert!(negotiation
+            .windows(3)
+            .any(|part| part == [IAC, WILL, TTYPE]));
+        let _ = events_rx.try_iter().collect::<Vec<_>>();
+        Ok(())
     }
 }

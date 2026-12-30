@@ -28,9 +28,14 @@ import { byName, TerminalPicker, useMenu, useCopy, type ServerActions } from "./
 import { matchesHost } from "./managementModel"
 import {
   empty,
+  hostForProtocol,
+  defaultProtocolForCategory,
+  desktopProtocols,
   enabledProtocols,
   endpoint,
   fileProtocols,
+  protocolsForCategory,
+  type Protocol,
   type Catalog,
   type Forward,
   type Host,
@@ -55,6 +60,8 @@ import {
   kindsMap,
   lastSession,
   monitorRoute,
+  desktopRoute,
+  parseProtocolRoute,
   ownersFor,
   recentAfterClose,
   type Owner,
@@ -70,6 +77,7 @@ import { useTray } from "./useTray"
 import { HostActions, WorkspaceToolbar } from "./WorkspaceToolbar"
 
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })))
+const DesktopPane = lazy(() => import("./Desktop").then((m) => ({ default: m.Desktop })))
 const SettingsPage = lazy(() => import("./Settings").then((m) => ({ default: m.SettingsPage })))
 const Audit = lazy(() => import("./Audit").then((m) => ({ default: m.Audit })))
 const mac = navigator.platform.startsWith("Mac")
@@ -105,7 +113,8 @@ function App() {
   const [snippet, run] = useState<Snippet>()
   const [shells, setShells] = useState<Shell[]>([]),
     [files, setFiles] = useState<string[]>([]),
-    [monitors, setMonitors] = useState<string[]>([])
+    [monitors, setMonitors] = useState<string[]>([]),
+    [desktops, setDesktops] = useState<string[]>([])
   const [recent, setRecent] = useState<string[]>([]),
     lastPlace = useRef("home")
   const [states, setStates] = useState<Record<string, SessionState>>({})
@@ -137,7 +146,7 @@ function App() {
     return [...sessions, ...routes]
   })
   useUpdateChecks(loaded && !welcome, () => void requestQuit())
-  const owners = ownersFor(catalog, shells, files, monitors)
+  const owners = ownersFor(catalog, shells, files, monitors, desktops)
   const owner = owners.find((o) => o.routes.some((r) => r.id === page))
   const selectedShell = shells.find((s) => s.id === page)
   const main = mainPlaces.includes(page)
@@ -254,15 +263,15 @@ function App() {
   useNativeEvent("catalog-changed", refreshCatalog, () => void reload())
   useNativeEvent<boolean>("window-background", setBackground)
   useEffect(() => {
-    if (!background || !(files.length || monitors.length)) return
+    if (!background || !(files.length || monitors.length || desktops.length)) return
     const closeIdle = () => {
       const closing = monitors.map(monitorRoute)
-      if (!hasActiveTransfers()) closing.push(...files.map(fileRoute))
+      if (!hasActiveTransfers()) closing.push(...files, ...desktops)
       if (closing.length) finishClose(new Set(closing))
     }
     closeIdle()
     if (files.length && hasActiveTransfers()) return transferQueue.subscribe(closeIdle)
-  }, [background, files, monitors])
+  }, [background, files, monitors, desktops])
   useNativeEvent("app-quit", () => void requestQuit())
   useNativeEvent<string>("audit-error", report)
   useNativeEvent<string>("navigation", navigate)
@@ -313,7 +322,7 @@ function App() {
   function done(next: Catalog, open?: Host) {
     setCatalog(next)
     closeDraft()
-    if (open) enable(open, () => shell(open))
+    if (open) openSavedHost(open)
   }
   async function editBackground(kind: string, data: unknown) {
     const before = current.current
@@ -329,15 +338,33 @@ function App() {
   const opening = useRef(new Set<string>())
   function currentHost(h: Host) {
     const target = current.current.hosts.find((host) => host.id === h.id)
-    return target &&
-      endpoint(target) === endpoint(h) &&
-      target.username === h.username &&
-      loginOptions(h) === loginOptions(target)
-      ? target
+    if (!target) return undefined
+    const route = routedHost(target, h.protocol ?? protocol(target))
+    return endpoint(route) === endpoint(h) && target.username === h.username && loginOptions(h) === loginOptions(route)
+      ? route
       : undefined
   }
   function protocol(h: Host) {
     return h.protocol ?? enabledProtocols(h)[0] ?? "ssh"
+  }
+  function openSavedHost(h: Host) {
+    const selected = protocol(h)
+    if (fileProtocols.has(selected)) return showFiles(h, selected)
+    if (desktopProtocols.has(selected)) return showDesktop(h, selected)
+    enable(routedHost(h, selected), () => shell(h, { protocol: selected }))
+  }
+  function routedHost(host: Host, selected: Protocol) {
+    return hostForProtocol(host, selected)
+  }
+  function rememberedProtocol(host: Host, category: "terminal" | "files" | "desktop" | "monitor", selected?: Protocol) {
+    const available = protocolsForCategory(host, category)
+    if (!available.length) return undefined
+    if (selected && available.includes(selected)) {
+      localStorage.setItem(`recent-protocol:${host.id}:${category}`, selected)
+      return selected
+    }
+    const stored = localStorage.getItem(`recent-protocol:${host.id}:${category}`) as Protocol | null
+    return (stored && available.includes(stored) ? stored : undefined) ?? defaultProtocolForCategory(host, category)
   }
   async function verify(h: Host) {
     if (protocol(h) !== "ssh") return true
@@ -404,47 +431,60 @@ function App() {
       directory,
       container,
       account,
-    }: { force?: boolean; directory?: string; container?: Shell["container"]; account?: string } = {},
+      protocol: selected,
+    }: { force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
   ) {
+    const routed = h && selected ? routedHost(h, selected) : h
     const id = crypto.randomUUID()
-    const binding = h
+    const binding = routed
       ? {
-          host: h.id,
-          endpoint: endpoint(h),
-          username: h.username,
-          pin: current.current.known[endpoint(h)] || "",
-          protocol: protocol(h),
+          host: routed.id,
+          endpoint: endpoint(routed),
+          username: routed.username,
+          pin: current.current.known[endpoint(routed)] || "",
+          protocol: protocol(routed),
           account,
         }
       : undefined
-    if (h && (!currentHost(h) || (protocol(h) === "ssh" && !binding?.pin))) return report("Server changed.")
+    if (routed && (!currentHost(routed) || (protocol(routed) === "ssh" && !binding?.pin))) return report("Server changed.")
     const next: Shell = {
       id,
       binding,
-      loginOptions: h && loginOptions(h),
-      host: h?.id,
-      name: h?.name ?? t("Local Terminal"),
+      loginOptions: routed && loginOptions(routed),
+      host: routed?.id,
+      name: routed?.name ?? t("Local Terminal"),
       container,
       directory,
     }
     setShells((old) => [...old, next])
     if (!h || force || getPreferences().openSession) go(id)
   }
-  function showFiles(h: Host) {
-    if (!fileProtocols.has(protocol(h))) return report("File browsing is not available for this protocol.")
-    enable(h, () => {
-      setFiles((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
-      go(fileRoute(h.id))
+  function showFiles(h: Host, selected?: Protocol) {
+    const chosen = rememberedProtocol(h, "files", selected)
+    if (!chosen || !fileProtocols.has(chosen) || !protocolsForCategory(h, "files").includes(chosen))
+      return report("File browsing is not available for this protocol.")
+    const route = fileRoute(h.id, chosen)
+    enable(routedHost(h, chosen), () => {
+      setFiles((prev) => (prev.includes(route) ? prev : [...prev, route]))
+      go(route)
     })
   }
   function monitor(h: Host) {
-    if (protocol(h) !== "ssh") return report("Monitoring is available for SSH servers only.")
+    if (!protocolsForCategory(h, "monitor").length) return report("Monitoring is available for SSH servers only.")
     enable(h, () => {
       setMonitors((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
       go(monitorRoute(h.id))
     })
   }
-  function selectTool(o: Owner, tool: RouteKind) {
+  function showDesktop(h: Host, selected?: Protocol) {
+    const chosen = rememberedProtocol(h, "desktop", selected)
+    if (!chosen || !desktopProtocols.has(chosen) || !protocolsForCategory(h, "desktop").includes(chosen))
+      return report("Desktop sessions are not available for this protocol.")
+    const route = desktopRoute(h.id, chosen)
+    setDesktops((prev) => (prev.includes(route) ? prev : [...prev, route]))
+    go(route)
+  }
+  function selectTool(o: Owner, tool: RouteKind, selected?: Protocol) {
     const id = lastSession(
       { ...o, routes: o.routes.filter((r) => !r.shell || canReconnect(r.shell)) },
       recent,
@@ -453,8 +493,12 @@ function App() {
     if (id) go(id)
     else if (o.host) {
       const h = o.host
-      if (tool === "terminal") enable(h, () => shell(h))
-      if (tool === "files") showFiles(h)
+      if (tool === "terminal") {
+        const chosen = rememberedProtocol(h, "terminal", selected)
+        if (chosen) enable(routedHost(h, chosen), () => shell(h, { protocol: chosen }))
+      }
+      if (tool === "files") showFiles(h, selected)
+      if (tool === "desktop") showDesktop(h, selected)
       if (tool === "monitor") monitor(h)
     }
   }
@@ -697,6 +741,7 @@ function App() {
   const act: ServerActions = {
     open: (h) => void openTerminal(h),
     files: showFiles,
+    desktop: showDesktop,
     monitor,
     more: (h, event) => {
       setMenu(h)
@@ -726,7 +771,7 @@ function App() {
 
   async function closeSessions(ids: string[], selectedRows?: number) {
     const closing = new Set(ids)
-    const transfers = files.some((id) => closing.has(fileRoute(id))) && hasActiveTransfers()
+    const transfers = files.some((id) => closing.has(id)) && hasActiveTransfers()
     const live = shells.some((s) => closing.has(s.id) && states[s.id] !== "ended")
     const destinations = owners
       .filter((o) => o.routes.some((route) => closing.has(route.id)))
@@ -753,8 +798,9 @@ function App() {
   function finishClose(closing: Set<string>) {
     const next = fallbackPage(page, closing, lastPlace.current)
     setShells((old) => old.filter((s) => !closing.has(s.id)))
-    setFiles((old) => old.filter((id) => !closing.has(fileRoute(id))))
+    setFiles((old) => old.filter((id) => !closing.has(id)))
     setMonitors((old) => old.filter((id) => !closing.has(monitorRoute(id))))
+    setDesktops((old) => old.filter((id) => !closing.has(id)))
     setStates((old) => without(old, closing))
     setTitles((old) => without(old, closing))
     setRecent((old) => recentAfterClose(owners, old, closing))
@@ -1045,22 +1091,45 @@ function App() {
             />
           ))}
         </Suspense>
-        {files.map((id) => (
-          <div key={id} className="filesPage" hidden={page !== fileRoute(id)}>
+        {files.map((route) => {
+          const parsed = parseProtocolRoute(route, "files")
+          if (!parsed) return null
+          const active = page === route
+          return (
+          <div key={route} className="filesPage" hidden={!active}>
             <Files
-              host={id}
+              host={parsed.host}
+              protocol={parsed.protocol}
               hosts={hosts}
               identities={catalog.identities}
               known={catalog.known}
               enable={enable}
-              active={page === fileRoute(id)}
+              active={active}
               openTerminal={(h, path, account?: string) =>
                 enable(h, () => shell(h, { force: true, directory: path, account }))
               }
               directories={directories}
             />
           </div>
-        ))}
+          )
+        })}
+        {desktops.map((route) => {
+          const parsed = parseProtocolRoute(route, "desktop")
+          const host = parsed && hosts.find((item) => item.id === parsed.host)
+          if (!parsed || !host || !desktopProtocols.has(parsed.protocol)) return null
+          return (
+            <div key={route} className="desktopPage" hidden={page !== route}>
+              <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
+                <DesktopPane
+                  host={host}
+                  protocol={parsed.protocol}
+                  active={!background && page === route}
+                  onClose={() => void closeSessions([route])}
+                />
+              </Suspense>
+            </div>
+          )
+        })}
         {monitors.map((id) => {
           const host = hosts.find((h) => h.id === id)
           const pin = host && catalog.known[endpoint(host)]

@@ -32,9 +32,9 @@
     "category": "DeveloperTool",
     "resources": {
       "../LICENSE": "LICENSE",
-      "../LICENSE-Tamio": "LICENSE-Tamio"
+      "../src/licenses/Tamio-LICENSE.txt": "licenses/Tamio-LICENSE.txt"
     },
-    "shortDescription": "SSH terminal and SFTP client",
+    "shortDescription": "Cross-platform remote connection workspace",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

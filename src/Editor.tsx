@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronRight } from "lucide-react"
-import { call, edit, t } from "./api"
+import { call, desktop, edit, t } from "./api"
 import {
   newHost,
-  presetDefaults,
+  connectionFor,
+  categoryProtocols,
   protocolPorts,
   fileProtocols,
   quick,
@@ -15,19 +16,22 @@ import {
   type Item,
   type Kind,
   type Protocol,
+  type ProtocolConnection,
   type DevicePreset,
   type FtpSecurity,
   type Snippet,
   enabledProtocols,
   protocolChoices,
   protocolNames,
+  protocolLabel,
+  hostForProtocol,
 } from "./model"
 import { CommentField, multiline, GroupField, readText, useEditorAction } from "./EditorControls"
 import { ServerCredentials, authorize, readSecret } from "./EditorCredentials"
 import { EditorFrame } from "./EditorFrame"
 import { IdentityForm } from "./EditorIdentity"
 import { ForwardEditor, SnippetEditor } from "./EditorTools"
-import { validEndpoint, validPort } from "./editorCommands"
+import { validEndpoint, validPort, validSmbFolder } from "./editorCommands"
 import { credentialProblem, serverAuth, serverTags, startVerification } from "./serverEditorModel"
 import { isLoginFailure } from "./sshDiagnostics"
 
@@ -99,23 +103,90 @@ function ServerEditor({
   const [identityCatalog, setIdentityCatalog] = useState<Catalog>()
   const identities = (identityCatalog ?? catalog).identities
   const firstKey = identities.find((i) => i.auth === "key" || i.auth === "agent")
-  const initialAuth = original?.auth ?? initial?.auth ?? (firstKey ? "identity" : "password")
-  const [auth, setAuth] = useState<Auth>(
-    base.protocol !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(initialAuth)
-      ? "password"
-      : initialAuth,
-  )
-  const [identityId, setIdentityId] = useState(base.identity || firstKey?.id || "")
   const [protocol, setProtocol] = useState<Protocol>(base.protocol ?? "ssh")
   const [protocols, setProtocols] = useState<Protocol[]>(() => enabledProtocols(base))
+  const [defaultProtocol, setDefaultProtocol] = useState<Protocol>(
+    base.protocol ?? enabledProtocols(base)[0] ?? "ssh",
+  )
+  const [ports, setPorts] = useState<Partial<Record<Protocol, string>>>(() => {
+    const values = Object.fromEntries(
+      protocolChoices.map((value) => {
+        const configured = connectionFor(base, value)
+        return [value, String(value === base.protocol ? base.port : configured.port ?? protocolPorts[value])]
+      }),
+    ) as Partial<Record<Protocol, string>>
+    return values
+  })
+  const [usernames, setUsernames] = useState<Partial<Record<Protocol, string>>>(() => {
+    const values = Object.fromEntries(
+      protocolChoices.map((value) => {
+        const configured = connectionFor(base, value)
+        return [value, configured.username ?? (value === base.protocol ? base.username : "")]
+      }),
+    ) as Partial<Record<Protocol, string>>
+    return values
+  })
+  const [auths, setAuths] = useState<Partial<Record<Protocol, Auth>>>(() => {
+    const values = Object.fromEntries(
+      protocolChoices.map((value) => {
+        const configured = connectionFor(base, value)
+        return [
+          value,
+          configured.auth ??
+            (value === base.protocol ? base.auth : value === "serial" ? "none" : "password"),
+        ]
+      }),
+    ) as Partial<Record<Protocol, Auth>>
+    return values
+  })
+  const [identityIds, setIdentityIds] = useState<Partial<Record<Protocol, string>>>(() => {
+    const values = Object.fromEntries(
+      protocolChoices.map((value) => {
+        const configured = connectionFor(base, value)
+        return [value, configured.identity ?? (value === base.protocol ? base.identity || firstKey?.id || "" : "")]
+      }),
+    ) as Partial<Record<Protocol, string>>
+    return values
+  })
+  const port = ports[protocol] ?? String(protocolPorts[protocol])
+  const username = usernames[protocol] ?? ""
+  const auth = auths[protocol] ?? (protocol === "serial" ? "none" : "password")
+  const identityId = identityIds[protocol] ?? ""
+  const setPort = (value: string) => setPorts((current) => ({ ...current, [protocol]: value }))
+  const setUsername = (value: string) => setUsernames((current) => ({ ...current, [protocol]: value }))
+  const setAuth = (value: Auth) => setAuths((current) => ({ ...current, [protocol]: value }))
+  const setIdentityId = (value: string) => setIdentityIds((current) => ({ ...current, [protocol]: value }))
+  const [folders, setFolders] = useState<Partial<Record<Protocol, string>>>(() => {
+    const values = Object.fromEntries(
+      protocolChoices.map((value) => {
+        const configured = connectionFor(base, value)
+        return [value, configured.folder ?? (value === base.protocol ? base.folder : "")]
+      }),
+    ) as Partial<Record<Protocol, string>>
+    return values
+  })
+  const folder = folders[protocol] ?? ""
+  const updateFolder = (value: string) => {
+    setFolders((current) => ({ ...current, [protocol]: value }))
+  }
+  const serial = connectionFor(base, "serial")
+  const [serialDevice, setSerialDevice] = useState(serial.device ?? (base.protocol === "serial" ? base.address : ""))
+  const [serialBaudRate, setSerialBaudRate] = useState(String(serial.baudRate ?? 115200))
+  const [serialDataBits, setSerialDataBits] = useState(String(serial.dataBits ?? 8))
+  const [serialParity, setSerialParity] = useState(serial.parity ?? "none")
+  const [serialStopBits, setSerialStopBits] = useState(serial.stopBits ?? "1")
+  const [serialFlowControl, setSerialFlowControl] = useState(serial.flowControl ?? "none")
+  const [serialDevices, setSerialDevices] = useState<string[]>([])
+  const smb = connectionFor(base, "smb")
+  const [smbWorkgroup, setSmbWorkgroup] = useState(smb.workgroup ?? "")
+  const webdav = connectionFor(base, "webdav")
+  const [webdavScheme, setWebdavScheme] = useState<"http" | "https">(webdav.webdavScheme ?? "https")
   const [preset, setPreset] = useState<DevicePreset>(base.preset ?? "server")
   const [ftpSecurity, setFtpSecurity] = useState<FtpSecurity>(base.ftpSecurity ?? "required")
   const [keyValid, setKeyValid] = useState(original?.auth === "key")
   const [newIdentity, setNewIdentity] = useState(false)
   const [address, setAddress] = useState(base.address)
   const [region, setRegion] = useState(base.region ?? "")
-  const [username, setUsername] = useState(original?.username ?? initial?.username ?? "")
-  const [port, setPort] = useState(String(base.port))
   const [connecting, setConnecting] = useState(false)
   const [problem, setProblem] = useState<{ login: boolean; message: string }>()
   const verification = useRef<ReturnType<typeof startVerification<Verification>> | undefined>(undefined)
@@ -128,21 +199,63 @@ function ServerEditor({
     [],
   )
   const [open, setOpen] = useState(
-    !!(base.startup || base.folder || base.comment || base.proxy || base.integration),
+    !!(
+      base.startup ||
+      base.folder ||
+      base.comment ||
+      base.proxy ||
+      base.integration ||
+      base.connections?.some((connection) => connection.folder || connection.workgroup) ||
+      serial.device ||
+      serial.baudRate ||
+      serial.dataBits ||
+      serial.parity ||
+      serial.stopBits ||
+      serial.flowControl
+    ),
   )
   const identity = auth === "identity" ? identities.find((i) => i.id === identityId) : undefined
+  const credentialOriginal = original ? hostForProtocol(original, protocol) : undefined
   const defaultUser = auth === "auto" ? "" : identity?.username || "root"
   const quickEntry = /@|^ssh\s|:\d+$/i.test(address.trim()) ? quick(address, Number(port)) : null
-  const target = quickEntry?.address ?? address.trim().replace(/^\[([^\]]+)\]$/, "$1")
+  const serialMode = protocol === "serial"
+  useEffect(() => {
+    if (!serialMode || !desktop) return
+    let active = true
+    void call<string[]>("serial_devices")
+      .then((devices) => {
+        if (active) setSerialDevices(devices)
+      })
+      .catch(() => {
+        if (active) setSerialDevices([])
+      })
+    return () => {
+      active = false
+    }
+  }, [serialMode])
+  const target = serialMode
+    ? serialDevice.trim()
+    : quickEntry?.address ?? address.trim().replace(/^\[([^\]]+)\]$/, "$1")
+  const validSmbFolderValue = protocol !== "smb" || validSmbFolder(folder)
   const loginName = (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser
-  const valid = validEndpoint(target) && validPort(Number(port)) && (auth !== "key" || keyValid)
+  const valid =
+    (serialMode
+      ? !!target && !/[\u0000-\u001f\u007f]/.test(target)
+      : validEndpoint(target)) &&
+    (serialMode || validPort(Number(port))) &&
+    (serialMode || auth !== "key" || keyValid) &&
+    validSmbFolderValue
   const disabled = action.busy || !valid
 
   function chooseProtocol(next: Protocol) {
+    if (!protocols.includes(next)) return
     setProtocol(next)
-    setProtocols((current) => (current.includes(next) ? current : [...current, next]))
-    if (!port || Number(port) === protocolPorts[protocol]) setPort(String(protocolPorts[next]))
-    if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(auth)) setAuth("password")
+    if (next === "serial") {
+      setAuths((current) => ({ ...current, [next]: "none" }))
+      if (!serialDevice.trim() && address.trim()) setSerialDevice(address.trim())
+    } else if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending", "none"].includes(auth)) {
+      setAuths((current) => ({ ...current, [next]: "password" }))
+    }
   }
 
   function toggleProtocol(next: Protocol) {
@@ -150,20 +263,44 @@ function ServerEditor({
       if (protocols.length === 1) return
       const remaining = protocols.filter((value) => value !== next)
       setProtocols(remaining)
-      if (protocol === next) chooseProtocol(remaining[0])
+      if (protocol === next) setProtocol(remaining[0])
+      if (defaultProtocol === next) setDefaultProtocol(remaining[0])
       return
     }
     setProtocols((current) => [...current, next])
+    setProtocol(next)
   }
 
   useEffect(() => {
     const value = target
-    if (!value) return
+    if (!value) {
+      setRegion("")
+      return
+    }
+    const cacheKey = `tamiox-region:${value.toLowerCase()}`
+    const cached = (() => {
+      try {
+        const item = JSON.parse(localStorage.getItem(cacheKey) || "null") as
+          | { value?: string; expires?: number }
+          | null
+        return item?.expires && item.expires > Date.now() && item.value ? item.value : ""
+      } catch {
+        return ""
+      }
+    })()
+    setRegion(cached || (value.toLowerCase() === base.address.toLowerCase() ? base.region ?? "" : ""))
     let live = true
     const timer = window.setTimeout(() => {
       void call<string>("resolve_region", { address: value })
         .then((next) => {
-          if (live && next) setRegion(next)
+          if (live && next) {
+            setRegion(next)
+            try {
+              localStorage.setItem(cacheKey, JSON.stringify({ value: next, expires: Date.now() + 30 * 86400000 }))
+            } catch {
+              // A full or privacy-restricted storage must not block editing.
+            }
+          }
         })
         .catch(() => {})
     }, 350)
@@ -205,50 +342,107 @@ function ServerEditor({
     if (!valid) return
     setProblem(undefined)
     const secret = readSecret(data, auth)
-    const method = serverAuth(auth, original?.auth, !!secret, !!identity)
-    if (intent === "connect" && method === "pending") {
+    const originalConnection = original ? connectionFor(original, protocol) : undefined
+    const originalAuth = originalConnection?.auth ?? (protocol === original?.protocol ? original?.auth : undefined)
+    const method = serverAuth(auth, originalAuth, !!secret, !!identity)
+    // Monitoring and pinning may update the catalog while this sheet is open.
+    const current = original && catalog.hosts.find((h) => h.id === original.id)
+    const existingConnections = new Map((base.connections ?? []).map((connection) => [connection.protocol, connection]))
+    const defaultProfile = connectionFor(base, defaultProtocol)
+    const defaultIdentityId = identityIds[defaultProtocol] ?? defaultProfile.identity ?? ""
+    const defaultIdentity = identities.find((item) => item.id === defaultIdentityId)
+    const defaultOriginalAuth = original
+      ? connectionFor(original, defaultProtocol).auth ??
+        (defaultProtocol === original.protocol ? original.auth : undefined)
+      : undefined
+    const defaultRawAuth = auths[defaultProtocol] ?? (defaultProtocol === "serial" ? "none" : "password")
+    const defaultMethod =
+      defaultProtocol === protocol
+        ? method
+        : serverAuth(defaultRawAuth, defaultOriginalAuth, false, !!defaultIdentity)
+    const defaultUsername = usernames[defaultProtocol] ?? defaultProfile.username ?? ""
+    const defaultLoginName =
+      defaultMethod === "auto"
+        ? ""
+        : (defaultProtocol === protocol && address.includes("@") && quickEntry?.username) ||
+          defaultUsername.trim() ||
+          defaultIdentity?.username ||
+          "root"
+    const defaultPort =
+      defaultProtocol === "serial"
+        ? 0
+        : defaultProtocol === protocol && quickEntry?.port
+          ? quickEntry.port
+          : Number(ports[defaultProtocol]) || protocolPorts[defaultProtocol]
+    const defaultFolder = folders[defaultProtocol] ?? ""
+    const routeMethod = defaultProtocol === protocol ? method : defaultMethod
+    if (intent === "connect" && routeMethod === "pending") {
       setProblem({
         login: true,
         message: t(
-          auth === "password"
+          (defaultProtocol === protocol ? auth : defaultRawAuth) === "password"
             ? "Enter a password to connect, or save this server and set up login later."
-            : auth === "identity"
+            : (defaultProtocol === protocol ? auth : defaultRawAuth) === "identity"
               ? "Choose an identity"
               : "Choose an authentication method before connecting.",
         ),
       })
       return
     }
-    // Monitoring and pinning may update the catalog while this sheet is open.
-    const current = original && catalog.hosts.find((h) => h.id === original.id)
+    const connections: ProtocolConnection[] = protocols.map((value) => {
+      const prior = existingConnections.get(value)
+      const profileAuth = value === protocol ? method : auths[value] ?? (value === "serial" ? "none" : "password")
+      return {
+        ...(prior ?? {}),
+        protocol: value,
+        port: Number(ports[value]) || (value === "serial" ? 0 : protocolPorts[value]),
+        folder: value === protocol ? folder : folders[value] ?? prior?.folder ?? "",
+        username: usernames[value] ?? prior?.username ?? "",
+        auth: profileAuth,
+        identity: identityIds[value] ?? prior?.identity ?? "",
+        ...(value === "serial"
+          ? {
+              device: serialDevice.trim(),
+              baudRate: Number(serialBaudRate) || 115200,
+              dataBits: Number(serialDataBits) as 5 | 6 | 7 | 8,
+              parity: serialParity as ProtocolConnection["parity"],
+              stopBits: serialStopBits as ProtocolConnection["stopBits"],
+              flowControl: serialFlowControl as ProtocolConnection["flowControl"],
+            }
+          : {}),
+        ...(value === "smb" ? { workgroup: smbWorkgroup.trim() } : {}),
+        ...(value === "webdav" ? { webdavScheme } : {}),
+      }
+    })
     const host: Host = {
       ...(current ?? base),
       name: readText(data, "name") || target,
       group: readText(data, "group"),
       address: target,
       tags: serverTags(readText(data, "tags")),
-      username: loginName,
-      port: quickEntry?.port ?? Number(port),
-      protocol,
-      protocols: enabledProtocols({ protocol, protocols }),
-      auth: method,
-      identity: identity?.id ?? "",
+      username: defaultProtocol === "serial" ? "" : defaultLoginName,
+      port: defaultPort,
+      protocol: defaultProtocol,
+      protocols: enabledProtocols({ protocol: defaultProtocol, protocols }),
+      connections,
+      auth: defaultProtocol === "serial" ? "none" : defaultMethod,
+      identity: defaultMethod === "identity" ? defaultIdentityId : "",
       preset,
       ftpSecurity,
       region,
-      folder: protocol === "ssh" || fileProtocols.has(protocol) ? readText(data, "folder") : "",
+      folder: defaultProtocol === "ssh" || fileProtocols.has(defaultProtocol) ? defaultFolder : "",
       comment: multiline(data, "comment", base.comment),
-      startup: protocol === "ssh" ? readText(data, "startup") : "",
-      proxy: protocol === "ssh" ? readText(data, "proxy") : "",
-      integration: protocol === "ssh" && data.has("integration"),
+      startup: defaultProtocol === "ssh" ? readText(data, "startup") : "",
+      proxy: defaultProtocol === "ssh" ? readText(data, "proxy") : "",
+      integration: defaultProtocol === "ssh" && data.has("integration"),
       agentSocket: readText(data, "agentSocket"),
       agentKey: readText(data, "agentKey"),
     }
     if (/PRIVATE KEY-----/i.test(host.agentKey ?? "")) throw t("Use only a public key in this field.")
     if (
       original &&
-      ["key", "password"].includes(original.auth) &&
-      original.auth !== method &&
+      ["key", "password"].includes(originalAuth ?? "") &&
+      originalAuth !== method &&
       !(await action.ask({
         title: t("Replace the saved credential?"),
         body: t("The previous credential will be removed from this server when you save."),
@@ -259,17 +453,17 @@ function ServerEditor({
       return
     const trustProxy = await authorize(action, host, original, !!secret)
     if (trustProxy === null) return
-    if (protocol !== "ssh") {
+    if (defaultProtocol !== "ssh") {
       if (intent !== "connect") {
-        done(await edit("host", host, secret, false))
+        done(await edit("host", host, secret, false, protocol))
       } else {
-        const saved = await edit("host", host, secret, false)
+        const saved = await edit("host", host, secret, false, protocol)
         done(saved, saved.hosts.find((item) => item.id === host.id))
       }
       return
     }
     if (intent !== "connect") {
-      done(await edit("host", host, secret, trustProxy))
+      done(await edit("host", host, secret, trustProxy, protocol))
       return
     }
     setConnecting(true)
@@ -353,7 +547,7 @@ function ServerEditor({
           placeholder={t("IP or hostname")}
           autoCapitalize="none"
           spellCheck={false}
-          value={address}
+          value={serialMode ? serialDevice : address}
           onBlur={() => {
             if (quickEntry) parseAddress(address)
           }}
@@ -364,7 +558,8 @@ function ServerEditor({
           onChange={(e) => {
             const text = e.target.value
             if (text.length - address.length > 1 && /@|^ssh\s/i.test(text) && parseAddress(text)) return
-            setAddress(text)
+            if (serialMode) setSerialDevice(text)
+            else setAddress(text)
           }}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || e.nativeEvent.isComposing) return
@@ -374,7 +569,7 @@ function ServerEditor({
             if (!disabled && button) e.currentTarget.form?.requestSubmit(button)
           }}
         />
-        {target && !validEndpoint(target) && (
+        {target && !serialMode && !validEndpoint(target) && (
           <small className="danger">{t("Enter an IP address or hostname.")}</small>
         )}
         {problem && !problem.login && <ServerError message={problem.message} />}
@@ -384,48 +579,81 @@ function ServerEditor({
             {t("Default protocol")}
             <select
               name="protocol"
-              value={protocol}
+              value={defaultProtocol}
               onChange={(e) => {
-                chooseProtocol(e.target.value as Protocol)
+                const next = e.target.value as Protocol
+                setDefaultProtocol(next)
+                chooseProtocol(next)
               }}
             >
-              {protocolChoices.map((value) => (
+              {protocols.map((value) => (
                 <option key={value} value={value}>{t(protocolNames[value])}</option>
               ))}
             </select>
           </label>
           <fieldset className="protocolCapabilities">
             <legend>{t("Enabled connections")}</legend>
-            <div className="protocolChoices">
-              {protocolChoices.map((value) => (
-                <label key={value} className={protocols.includes(value) ? "chosen" : ""}>
-                  <input
-                    type="checkbox"
-                    checked={protocols.includes(value)}
-                    onChange={() => toggleProtocol(value)}
-                    aria-label={t(protocolNames[value])}
-                  />
-                  <span>{t(protocolNames[value])}</span>
-                </label>
+            <div className="protocolGroups">
+              {([
+                ["Terminal", categoryProtocols.terminal],
+                ["Files", categoryProtocols.files],
+                ["Desktop", categoryProtocols.desktop],
+              ] as const).map(([category, values]) => (
+                <div className="protocolGroup" key={category}>
+                  <strong>{t(category)}</strong>
+                  <div className="protocolChoices">
+                    {values
+                      .filter((value) => category !== "Files" || value !== "ssh")
+                      .map((value) => (
+                        <div
+                          key={value}
+                          className={`${protocols.includes(value) ? "chosen" : ""} ${protocol === value ? "active" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={protocols.includes(value)}
+                            onChange={() => toggleProtocol(value)}
+                            aria-label={t(protocolLabel(value, category.toLowerCase() as "terminal" | "files" | "desktop"))}
+                          />
+                          <button
+                            type="button"
+                            className="protocolChoiceLabel"
+                            aria-current={protocol === value ? "true" : undefined}
+                            onClick={() => chooseProtocol(value)}
+                          >
+                            {t(protocolLabel(value, category.toLowerCase() as "terminal" | "files" | "desktop"))}
+                          </button>
+                        </div>
+                      ))}
+                    {category === "Files" && protocols.includes("ssh") && (
+                      <div className="protocolIncluded" title={t("SSH + SFTP")}>SFTP · {t("Included with SSH")}</div>
+                    )}
+                  </div>
+                </div>
               ))}
             </div>
-            <small>{t("SSH includes SFTP for the Files workspace. Enable other services here whenever this machine provides them.")}</small>
+            <div className="protocolTabs" role="tablist" aria-label={t("Protocol settings")}>
+              {protocols.map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="tab"
+                  aria-selected={protocol === value}
+                  className={protocol === value ? "active" : ""}
+                  onClick={() => chooseProtocol(value)}
+                >
+                  {t(protocolLabel(value, value === "ssh" ? "terminal" : fileProtocols.has(value) ? "files" : "desktop"))}
+                </button>
+              ))}
+            </div>
+            <small>{t("Each enabled protocol has its own settings. SSH and SFTP share one profile.")}</small>
           </fieldset>
           <label>
-            {t("Device preset")}
+            {t("Device tag")}
             <select
               name="preset"
               value={preset}
-              onChange={(e) => {
-                const next = e.target.value as DevicePreset
-                setPreset(next)
-                const defaults = presetDefaults[next]
-                if (!protocol || protocol === presetDefaults[preset].protocol) {
-                  chooseProtocol(defaults.protocol)
-                  setPort(String(defaults.port))
-                }
-                setProtocols(defaults.protocols)
-              }}
+              onChange={(e) => setPreset(e.target.value as DevicePreset)}
             >
               <option value="server">{t("Server")}</option>
               <option value="switch">{t("Switch")}</option>
@@ -448,34 +676,164 @@ function ServerEditor({
             <input name="tags" placeholder="prod, tokyo" defaultValue={serverTags(base.tags)} />
           </label>
         </fieldset>
-        <fieldset className="serverFields">
-          <legend>{protocol.toUpperCase()}</legend>
-          <label>
-            {t("Username")}
-            <input
-              name="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder={defaultUser || t("Use identity username")}
-            />
-          </label>
-          <label>
-            {t("Port")}
-            <span className="editorLine">
+        <fieldset className="serverFields protocolSettingsPanel">
+          <legend>{t("Protocol settings")} · {t(protocolNames[protocol])}</legend>
+          {!serialMode && (
+            <>
+              <label>
+                {t("Username")}
+                <input
+                  name="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder={defaultUser || t("Use identity username")}
+                />
+              </label>
+              <label>
+                {t("Port")}
+                <span className="editorLine">
+                  <input
+                    name="port"
+                    required
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                  />
+                  {!validPort(Number(port)) && <span className="danger">1–65535</span>}
+                </span>
+              </label>
+            </>
+          )}
+          {serialMode && (
+            <>
+              <label>
+                {t("Serial device")}
+                <select
+                  name="serialDevice"
+                  value={serialDevice}
+                  onChange={(e) => setSerialDevice(e.target.value)}
+                >
+                  <option value="">{t("Choose a serial device")}</option>
+                  {serialDevice && !serialDevices.includes(serialDevice) && <option value={serialDevice}>{serialDevice}</option>}
+                  {serialDevices.map((device) => <option key={device} value={device}>{device}</option>)}
+                </select>
+              </label>
+              <label>
+                {t("Baud rate")}
+                <input type="number" min={1} value={serialBaudRate} onChange={(e) => setSerialBaudRate(e.target.value)} />
+              </label>
+              <label>
+                {t("Data bits")}
+                <select value={serialDataBits} onChange={(e) => setSerialDataBits(e.target.value)}>
+                  {[5, 6, 7, 8].map((value) => <option key={value}>{value}</option>)}
+                </select>
+              </label>
+              <label>
+                {t("Parity")}
+                  <select value={serialParity} onChange={(e) => setSerialParity(e.target.value as "none" | "odd" | "even") }>
+                  <option value="none">{t("None")}</option>
+                  <option value="odd">{t("Odd")}</option>
+                  <option value="even">{t("Even")}</option>
+                </select>
+              </label>
+              <label>
+                {t("Stop bits")}
+                <select value={serialStopBits} onChange={(e) => setSerialStopBits(e.target.value)}>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                </select>
+              </label>
+              <label>
+                {t("Flow control")}
+                <select value={serialFlowControl} onChange={(e) => setSerialFlowControl(e.target.value as "none" | "software" | "hardware") }>
+                  <option value="none">{t("None")}</option>
+                  <option value="software">{t("Software")}</option>
+                  <option value="hardware">{t("Hardware")}</option>
+                </select>
+              </label>
+            </>
+          )}
+          {protocol === "smb" && (
+            <>
+              <label>
+                {t("SMB share name or folder")}
+                <input
+                  name="folder"
+                  required
+                  aria-invalid={!validSmbFolderValue}
+                  placeholder="documents or documents/projects"
+                  value={folder}
+                  onChange={(e) => updateFolder(e.target.value)}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                />
+              </label>
+              <small className={validSmbFolderValue ? undefined : "danger"}>
+                {validSmbFolderValue
+                  ? t("Enter the SMB share name, optionally followed by a folder.")
+                  : t("Enter an SMB share name before connecting.")}
+              </small>
+            </>
+          )}
+          {protocol === "ssh" && (
+            <label>
+              {t("SFTP start folder")}
               <input
-                name="port"
-                required
-                type="number"
-                min={1}
-                max={65535}
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
+                name="folder"
+                placeholder={t("Home folder")}
+                value={folder}
+                onChange={(e) => updateFolder(e.target.value)}
               />
-              {!validPort(Number(port)) && <span className="danger">1–65535</span>}
-            </span>
-          </label>
+            </label>
+          )}
+          {fileProtocols.has(protocol) && protocol !== "ssh" && protocol !== "smb" && (
+            <label>
+              {t("File start folder")}
+              <input
+                name="folder"
+                placeholder="/"
+                value={folder}
+                onChange={(e) => updateFolder(e.target.value)}
+                spellCheck={false}
+                autoCapitalize="none"
+              />
+            </label>
+          )}
+          {protocol === "ftp" && (
+            <label>
+              {t("FTP security")}
+              <select value={ftpSecurity} onChange={(e) => setFtpSecurity(e.target.value as FtpSecurity)}>
+                <option value="required">{t("FTPS required")}</option>
+                <option value="preferred">{t("FTPS preferred")}</option>
+                <option value="plain">{t("Plain FTP")}</option>
+              </select>
+            </label>
+          )}
+          {protocol === "smb" && (
+            <label>
+              {t("SMB workgroup")}
+              <input
+                value={smbWorkgroup}
+                onChange={(e) => setSmbWorkgroup(e.target.value)}
+                placeholder="WORKGROUP"
+                spellCheck={false}
+                autoCapitalize="characters"
+              />
+            </label>
+          )}
+          {protocol === "webdav" && (
+            <label>
+              {t("WebDAV transport")}
+              <select value={webdavScheme} onChange={(e) => setWebdavScheme(e.target.value as "http" | "https")}>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+              </select>
+            </label>
+          )}
         </fieldset>
         <ServerCredentials
           auth={auth}
@@ -484,10 +842,11 @@ function ServerEditor({
           catalog={identityCatalog ?? catalog}
           setIdentityId={setIdentityId}
           createIdentity={() => setNewIdentity(true)}
-          original={original}
+          original={credentialOriginal}
           action={action}
           username={loginName}
           address={target}
+          protocol={protocol}
           onKeyValidity={setKeyValid}
           error={problem?.login && <ServerError message={problem.message} />}
         />
@@ -500,10 +859,6 @@ function ServerEditor({
             <CommentField value={base.comment} compact />
             {protocol === "ssh" ? (
               <>
-                <label>
-                  {t("SFTP start folder")}
-                  <input name="folder" placeholder={t("Home folder")} defaultValue={base.folder} />
-                </label>
                 <label>
                   {t("Startup snippet")}
                   <select name="startup" defaultValue={base.startup}>
@@ -541,29 +896,7 @@ function ServerEditor({
                 </small>
               </>
             ) : fileProtocols.has(protocol) ? (
-              <>
-                <label>
-                  {protocol === "smb" ? t("SMB share") : t("File start folder")}
-                  <input
-                    name="folder"
-                    placeholder={protocol === "smb" ? "documents" : "/"}
-                    defaultValue={base.folder}
-                    spellCheck={false}
-                    autoCapitalize="none"
-                  />
-                </label>
-                {protocol === "ftp" && (
-                  <label>
-                    {t("FTP security")}
-                    <select value={ftpSecurity} onChange={(e) => setFtpSecurity(e.target.value as FtpSecurity)}>
-                      <option value="required">{t("FTPS required")}</option>
-                      <option value="preferred">{t("FTPS preferred")}</option>
-                      <option value="plain">{t("Plain FTP")}</option>
-                    </select>
-                  </label>
-                )}
-                <small>{t("File protocols are limited to the Files workspace.")}</small>
-              </>
+              <small>{t("File protocols are limited to the Files workspace.")}</small>
             ) : (
               <small>{t("SSH advanced options are available for SSH servers only.")}</small>
             )}

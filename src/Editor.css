@@ -13,6 +13,23 @@
 .editorSheet > .sheetTitle:has(small) {
   min-height: 68px;
 }
+.editorConfirm {
+  width: min(440px, calc(100vw - 32px));
+  overflow: hidden;
+  background: color-mix(in srgb, var(--panel) 88%, var(--surface));
+  -webkit-backdrop-filter: blur(22px) saturate(1.15);
+  backdrop-filter: blur(22px) saturate(1.15);
+}
+.editorConfirm .sheetTitle {
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+}
+.editorConfirm footer {
+  min-height: 60px;
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+}
+.editorConfirm footer button {
+  min-width: 84px;
+}
 .editorForm {
   --editor-label: 110px;
   --editor-indent: calc(var(--editor-label) + 12px);

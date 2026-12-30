@@ -485,8 +485,9 @@ test("automatic restart requires a capable build and package, a verified manifes
     if (variant !== "noHandler") center.onRestart(() => calls.push("coordinating"))
     await center.check()
     await center.download()
-    assert.equal(calls.includes("coordinating"), variant === "ok", variant)
-    assert.equal(!!center.plannedUpdate(), variant === "ok", variant)
+    const installable = variant === "ok" || variant === "dmg"
+    assert.equal(calls.includes("coordinating"), installable, variant)
+    assert.equal(!!center.plannedUpdate(), installable, variant)
     if (variant === "noHandler") assert.match(center.snapshot().error, /not ready to restart/)
   }
 })

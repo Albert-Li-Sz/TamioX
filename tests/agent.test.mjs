@@ -13,12 +13,11 @@ import {
 
 test("MCP setup quotes shell paths while stdio receives the executable without shell escaping", () => {
   const exe = "/Applications/Dev's $Lab/TamioX.app/Contents/MacOS/tamiox"
-  const setup = mcpConfig(exe, "claude")
+  const setup = mcpConfig(exe, "antigravity")
   const quoted = "'/Applications/Dev'\\''s $Lab/TamioX.app/Contents/MacOS/tamiox'"
   assert.equal(setup.windows, false)
-  assert.equal(setup.claude, "claude mcp add tamiox -- " + quoted + " --mcp")
-  assert.equal(setup.command, quoted + " --install-skill claude")
-  assert.equal(setup.skill, "~/.claude/skills/tamiox/SKILL.md")
+  assert.equal(setup.command, quoted + " --install-skill antigravity")
+  assert.equal(setup.skill, "~/.gemini/config/skills/tamiox/SKILL.md")
   assert.deepEqual(JSON.parse(setup.config), { command: exe, args: ["--mcp"] })
 })
 
@@ -26,7 +25,6 @@ test("MCP setup preserves Windows paths for PowerShell, TOML and JSON clients", 
   const exe = "C:\\Program Files\\Demo's TamioX\\tamiox.exe"
   const setup = mcpConfig(exe, "codex")
   assert.equal(setup.windows, true)
-  assert.equal(setup.claude, "claude mcp add tamiox -- 'C:\\Program Files\\Demo''s TamioX\\tamiox.exe' --mcp")
   assert.equal(setup.command, "& 'C:\\Program Files\\Demo''s TamioX\\tamiox.exe' --install-skill codex")
   assert.equal(setup.skill, "~/.codex/skills/tamiox/SKILL.md")
   assert.deepEqual(setup.codex.split("\n"), [

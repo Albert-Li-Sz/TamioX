@@ -136,7 +136,7 @@ test("supported packages show three choices, a preselected quit option and opt-i
   }
 })
 
-test("a verified DMG without Developer ID keeps manual instructions and deferral", async () => {
+test("an unsupported DMG keeps manual instructions and deferral", async () => {
   const { settings, dialog } = await readyUpdate("dmg")
   assert.doesNotMatch(settings, /Default installation option|Apply the selected option automatically/)
   assert.match(dialog, /Open disk image/)

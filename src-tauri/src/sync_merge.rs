@@ -385,6 +385,20 @@ fn server(host: &Host) -> Host {
         copy.auth = Auth::Pending;
     }
     copy.identity.clear();
+    // Connection profiles carry the same local authentication references as
+    // the legacy top-level fields. Share their endpoint settings, while
+    // requiring each receiving device to choose and approve credentials.
+    for connection in &mut copy.connections {
+        if connection.auth.as_ref().is_some_and(|auth| {
+            matches!(
+                auth,
+                Auth::Agent | Auth::Auto | Auth::Password | Auth::Key | Auth::Identity
+            )
+        }) {
+            connection.auth = Some(Auth::Pending);
+            connection.identity = None;
+        }
+    }
     copy
 }
 

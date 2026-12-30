@@ -1,12 +1,26 @@
 import type { JobEvent } from "./api"
 import type { Catalog, Host, Metric } from "./model"
 
+function hasSshCapability(host: Host) {
+  const values = host.protocols?.length ? host.protocols : [host.protocol ?? "ssh"]
+  return values.includes("ssh") || host.protocol === "ssh"
+}
+
+function sshRoute(host: Host): Host {
+  const connection = host.connections?.find((item) => item.protocol === "ssh")
+  return {
+    ...host,
+    protocol: "ssh",
+    port: connection?.port || (host.protocol === "ssh" ? host.port : 22),
+    folder: connection?.folder ?? (host.protocol === "ssh" ? host.folder : ""),
+    username: connection?.username ?? (host.protocol === "ssh" ? host.username : ""),
+    auth: connection?.auth ?? (host.protocol === "ssh" ? host.auth : "password"),
+    identity: connection?.identity ?? (host.protocol === "ssh" ? host.identity : ""),
+  }
+}
+
 type Targets = Map<string, { host: Host; signature: string }>
 export type MetricSample = { reading: Metric; signature: string }
-
-function defaultProtocol(host: Host) {
-  return host.protocol ?? host.protocols?.[0] ?? "ssh"
-}
 
 export interface MetricWatch {
   signature: string
@@ -37,27 +51,28 @@ export function metricTargets(
     ? catalog.automaticIdentities.map((id) => identities.get(id)).filter(Boolean)
     : catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
   for (const host of catalog.hosts) {
-    if (defaultProtocol(host) !== "ssh") continue
+    if (!hasSshCapability(host)) continue
+    const sshHost = sshRoute(host)
     if (!overview && !host.pinned) continue
-    const address = endpoint(host)
+    const address = endpoint(sshHost)
     const fingerprint = catalog.known[address]
-    if (!fingerprint || host.auth === "pending") continue
-    if (host.auth === "identity" && !identities.has(host.identity)) continue
-    if (host.auth === "auto" && !automatic.length) continue
+    if (!fingerprint || sshHost.auth === "pending") continue
+    if (sshHost.auth === "identity" && !identities.has(sshHost.identity)) continue
+    if (sshHost.auth === "auto" && !automatic.length) continue
 
     // Recording a connection also reloads the catalog. Exclude timestamps,
     // banners, labels and other edits that do not affect the connection.
     const signature = JSON.stringify([
       address,
       fingerprint,
-      host.username,
-      host.auth,
-      host.agentSocket,
-      host.agentKey,
-      host.proxy,
-      host.auth === "auto" ? automatic : identities.get(host.identity),
+      sshHost.username,
+      sshHost.auth,
+      sshHost.agentSocket,
+      sshHost.agentKey,
+      sshHost.proxy,
+      sshHost.auth === "auto" ? automatic : identities.get(sshHost.identity),
     ])
-    desired.set(host.id, { host, signature })
+    desired.set(host.id, { host: sshHost, signature })
   }
   return desired
 }

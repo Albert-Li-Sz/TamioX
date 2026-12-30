@@ -1,6 +1,6 @@
 [package]
 name = "tamiox"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license-file = "../LICENSE"
 default-run = "tamiox"
@@ -34,7 +34,14 @@ tauri-plugin-window-state = "2"
 ssh-key = { version = "0.6.7", features = ["ed25519", "encryption"] }
 openssl = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 remotefs = "1.2"
+quick-xml = "0.42"
+serialport = "4.10.1"
+vnc = "0.4"
+ironrdp = { version = "0.19.0", default-features = false, features = ["client", "pdu", "rustls"] }
+ironrdp-tls = { version = "0.3.2", default-features = false, features = ["rustls"] }
+smb2 = { version = "0.46.1", default-features = false, features = ["tokio"] }
 remotefs-ftp = { version = "1.2", features = ["rustls-ring"] }
 remotefs-webdav = { version = "1.2", features = ["tokio"] }
 nfs = "0.1"

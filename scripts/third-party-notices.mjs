@@ -41,6 +41,7 @@ Based on Rayon
 
 See the separate Tamio, terminal theme and menu bar animation notices in About.`,
 )
+add("Tamio v0.3.3 · MIT license", read("src/licenses/Tamio-LICENSE.txt"))
 
 const npm = JSON.parse(read("package-lock.json")).packages
 for (const [path, pkg] of Object.entries(npm)) {

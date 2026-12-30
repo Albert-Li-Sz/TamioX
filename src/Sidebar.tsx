@@ -5,6 +5,7 @@ import {
   Folder,
   House,
   LockKeyhole,
+  Monitor,
   PanelLeft,
   Plus,
   RotateCw,
@@ -17,7 +18,7 @@ import { t } from "./api"
 import { icons, labels } from "./Management"
 import { useMenu, type MenuAction } from "./ManagementControls"
 import { selectedRange } from "./managementModel"
-import { type Catalog, countryFlag, type Kind } from "./model"
+import { categoriesFor, protocolLabel, protocolsForCategory, type Catalog, countryFlag, type Kind, type Protocol } from "./model"
 import { displayName, usePreferences } from "./preferences"
 import {
   kindsMap,
@@ -42,7 +43,7 @@ interface Props {
   states: Record<string, SessionState>
   canReconnect?: (shell: Shell) => boolean
   toggle: () => void
-  selectTool: (owner: Owner, tool: "terminal" | "files" | "monitor") => void
+  selectTool: (owner: Owner, tool: "terminal" | "files" | "desktop" | "monitor", protocol?: Protocol) => void
   close: (ids: string[], selectedRows?: number) => void
   duplicate: (owner: Owner, route?: string) => void
   local: () => void
@@ -122,11 +123,18 @@ export function Sidebar({
         })
       }
       if (!route && owner.host) {
-        actions.push(
-          { label: t("Terminal"), icon: SquareTerminal, run: () => selectTool(owner, "terminal") },
-          { label: t("Files"), icon: Folder, run: () => selectTool(owner, "files") },
-          { label: t("Monitor"), icon: Activity, run: () => selectTool(owner, "monitor") },
-        )
+        for (const category of categoriesFor(owner.host)) {
+          const choices = protocolsForCategory(owner.host, category)
+          const icon = category === "terminal" ? SquareTerminal : category === "files" ? Folder : category === "desktop" ? Monitor : Activity
+          const label = category === "terminal" ? "Terminal" : category === "files" ? "Files" : category === "desktop" ? "Desktop" : "Monitor"
+          for (const protocol of choices) {
+            actions.push({
+              label: choices.length > 1 ? `${t(label)} · ${protocolLabel(protocol, category)}` : t(label),
+              icon,
+              run: () => selectTool(owner, category, protocol),
+            })
+          }
+        }
       }
       for (const entry of route ? [route] : owner.routes) {
         const { shell, id } = entry
@@ -145,6 +153,8 @@ export function Sidebar({
           ? t("Close Terminal") + number
           : entry.tool === "files"
             ? t("Close Files")
+            : entry.tool === "desktop"
+              ? t("Close Desktop")
             : t("Close Monitor")
         actions.push({ label, icon: X, run: () => close([id]) })
       }
@@ -177,9 +187,14 @@ export function Sidebar({
   }
   function sessionTitle(owner: Owner, id: string) {
     const terms = owner.routes.filter((r) => r.shell)
-    const shell = terms.find((r) => r.id === id)?.shell
-    const tool = shell?.container?.mode === "logs" ? t("Logs") : t("Terminal")
-    return tool + " " + (terms.findIndex((r) => r.id === id) + 1)
+    const route = owner.routes.find((r) => r.id === id)
+    if (!route) return t("Server unavailable")
+    if (route.shell) {
+      const tool = route.shell.container?.mode === "logs" ? t("Logs") : t("Terminal")
+      return tool + " " + (terms.findIndex((r) => r.id === id) + 1)
+    }
+    const label = t(route.tool === "files" ? "Files" : route.tool === "desktop" ? "Desktop" : "Monitor")
+    return route.protocol ? `${label} · ${t(protocolLabel(route.protocol, route.tool))}` : label
   }
   return (
     <nav inert={collapsed} className="appSidebar" aria-label={t("Navigation")}>
@@ -245,7 +260,15 @@ export function Sidebar({
           const tools = Array.from(
             new Set(
               owner.routes.map(({ tool }) =>
-                t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : "Monitor"),
+                t(
+                  tool === "terminal"
+                    ? "Terminal"
+                    : tool === "files"
+                      ? "Files"
+                      : tool === "desktop"
+                        ? "Desktop"
+                        : "Monitor",
+                ),
               ),
             ),
           )
@@ -280,6 +303,7 @@ export function Sidebar({
                   <span className="tools">
                     {owner.routes.some((r) => r.shell) && <SquareTerminal aria-label={t("Terminal")} />}
                     {owner.routes.some((r) => r.tool === "files") && <Folder aria-label={t("Files")} />}
+                    {owner.routes.some((r) => r.tool === "desktop") && <Monitor aria-label={t("Desktop")} />}
                     {owner.routes.some((r) => r.tool === "monitor") && <Activity aria-label={t("Monitor")} />}
                   </span>
                 )}

@@ -15,14 +15,14 @@
       <a class="brand" href="#top" aria-label="TamioX home"><img src="assets/tamiox-icon.png" alt="" /><span>TamioX</span></a>
       <nav class="pill-nav" aria-label="Primary navigation">
         <a href="#capabilities" data-i18n="navCapabilities">能力</a>
-        <a href="#quickstart" data-i18n="navQuickstart">快速开始</a>
-        <a href="#download" data-i18n="navDownload">下载</a>
+        <a href="guide.html" data-i18n="navQuickstart">使用指南</a>
+        <a href="download.html" data-i18n="navDownload">下载</a>
         <a href="https://github.com/Albert-Li-Sz/TamioX" data-i18n="navGithub">GitHub</a>
         <span class="nav-divider"></span>
         <button class="language active" type="button" data-language="zh">简</button>
         <button class="language" type="button" data-language="en">EN</button>
       </nav>
-      <a class="top-cta" href="https://github.com/Albert-Li-Sz/TamioX/releases" data-i18n="navGet">获取 TamioX</a>
+      <a class="top-cta" href="https://github.com/Albert-Li-Sz/TamioX" data-i18n="navGet">GitHub</a>
     </header>
 
     <main id="main">
@@ -31,8 +31,8 @@
           <p class="breadcrumb">TamioX <span>·</span> <span data-i18n="heroKicker">跨平台服务器工作台</span></p>
           <h1 data-i18n="heroTitle">连接服务器，<br /><em>工作从这里开始。</em></h1>
           <p class="hero-lead" data-i18n="heroLead">终端、文件、监控、转发和 MCP 审计，放进一个清晰的桌面工作区。为长期运维而做，跨平台运行。</p>
-          <div class="hero-actions"><a class="button button-primary" href="https://github.com/Albert-Li-Sz/TamioX/releases" data-i18n="heroPrimary">下载 TamioX</a><a class="button button-text" href="https://github.com/Albert-Li-Sz/TamioX/blob/main/docs/guide.zh-CN.md" data-i18n="heroSecondary">查看使用指南</a></div>
-          <p class="hero-note"><span class="status-dot"></span><span data-i18n="heroNote">当前版本 v0.7.0 · MITNC-1.1 · Tauri 2 / Rust / React</span></p>
+          <div class="hero-actions"><a class="button button-primary" href="download.html" data-i18n="heroPrimary">下载 TamioX</a><a class="button button-text" href="guide.html" data-i18n="heroSecondary">查看使用指南</a></div>
+          <p class="hero-note"><span class="status-dot"></span><span data-i18n="heroNote">当前版本 v0.7.1 · MITNC-1.1 · Tauri 2 / Rust / React</span></p>
         </div>
         <div class="hero-art reveal" aria-hidden="true">
           <div class="art-orbit orbit-one"></div><div class="art-orbit orbit-two"></div><div class="art-orbit orbit-three"></div>
@@ -41,9 +41,6 @@
         </div>
       </section>
 
-      <section class="index-card shell reveal" aria-label="Quick start command">
-        <div class="index-icon">⌘</div><div class="index-content"><strong data-i18n="indexTitle">从源码启动工作台</strong><code>npm ci && npm run desktop</code></div><button class="copy-button" type="button" data-copy="npm ci && npm run desktop" data-i18n="copy">复制命令</button>
-      </section>
       <p class="index-status shell"><span class="status-dot"></span><span data-i18n="indexStatus">统一代码库 · 三个平台 · 本地加密保险库</span></p>
 
       <section class="shell tutorial-section" id="quickstart">
@@ -58,18 +55,20 @@
       <section class="directory-section" id="capabilities">
         <div class="shell">
           <div class="section-title reveal"><span class="section-number">02</span><div><h2 data-i18n="directoryTitle">一张清晰的服务器地图</h2><p data-i18n="directoryLead">连接按协议组织，权限按证据记录。</p></div></div>
-          <div class="directory-toolbar reveal"><strong data-i18n="directoryLabel">连接目录</strong><span class="count-pill">9 protocols</span><div class="toolbar-rule"></div><span data-i18n="directoryHint">已接入与规划能力清晰分开</span></div>
+          <div class="directory-toolbar reveal"><strong data-i18n="directoryLabel">连接目录</strong><span class="count-pill">10 protocols</span><div class="toolbar-rule"></div><span data-i18n="directoryHint">已接入能力与当前边界清晰分开</span></div>
           <div class="protocol-cards">
-            <article class="protocol-card reveal"><span class="protocol-icon">⌁</span><h3>SSH</h3><p data-i18n="sshBody">终端、主机监控、代码片段、端口转发和 SFTP 文件传输。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
-            <article class="protocol-card reveal"><span class="protocol-icon">↔</span><h3>Telnet</h3><p data-i18n="telnetBody">为交换机、路由器和旧设备保留的轻量终端连接。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
-            <article class="protocol-card reveal"><span class="protocol-icon">▧</span><h3>FTP / WebDAV / NFS</h3><p data-i18n="filesBody">统一文件连接模型，支持目录浏览和基础目录操作。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
-            <article class="protocol-card protocol-muted reveal"><span class="protocol-icon">＋</span><h3>SMB / VNC / RDP</h3><p data-i18n="plannedBody">已进入跨平台目录，原生适配器接入后开放连接能力。</p><span class="protocol-state planned" data-i18n="planned">规划中</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">⌁</span><h3>SSH / SFTP</h3><p data-i18n="sshBody">终端、主机监控、代码片段、端口转发和 SFTP 文件传输。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">↔</span><h3>Telnet / serial</h3><p data-i18n="telnetBody">为交换机、路由器、旧设备和本地串口设备提供终端连接。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">▧</span><h3>FTP / WebDAV / NFS</h3><p data-i18n="filesBody">统一文件连接模型，支持目录浏览、读写、传输和基础目录操作。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">◫</span><h3>SMB</h3><p data-i18n="smbBody">纯 Rust SMB2/3 文件后端，支持共享目录、工作组和文件读写。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">▣</span><h3>VNC</h3><p data-i18n="vncBody">桌面画布支持鼠标键盘输入、剪贴板、全屏和重连。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
+            <article class="protocol-card reveal"><span class="protocol-icon">＋</span><h3>RDP</h3><p data-i18n="rdpBody">桌面帧、键鼠输入、窗口尺寸事件、全屏和重连，使用系统证书信任，剪贴板桥接仍待补齐。</p><span class="protocol-state ready" data-i18n="ready">已接入</span></article>
           </div>
         </div>
       </section>
 
       <section class="shell showcase-section">
-        <div class="showcase-copy reveal"><p class="eyebrow" data-i18n="showcaseEyebrow">WORKSPACE / PIXEL SCALE</p><h2 data-i18n="showcaseTitle">把复杂连接保持在一张桌面上</h2><p data-i18n="showcaseLead">保留 Tamio 的信息密度，重新为 Windows、macOS 和 Linux 组织交互。主机、会话、文件与设置有稳定的位置。</p><ul class="check-list"><li data-i18n="showcaseItem1">多主机会话按任务归集</li><li data-i18n="showcaseItem2">文件传输队列可暂停、重试与恢复</li><li data-i18n="showcaseItem3">授权支持一次、设置时间和永久</li></ul><a class="button button-outline" href="https://github.com/Albert-Li-Sz/TamioX/blob/main/docs/parity.md" data-i18n="showcaseButton">查看功能对照</a></div>
+          <div class="showcase-copy reveal"><p class="eyebrow" data-i18n="showcaseEyebrow">WORKSPACE / PIXEL SCALE</p><h2 data-i18n="showcaseTitle">把复杂连接保持在一张桌面上</h2><p data-i18n="showcaseLead">保留 Tamio 的信息密度，重新为 Windows、macOS 和 Linux 组织交互。主机、会话、文件与设置有稳定的位置。</p><ul class="check-list"><li data-i18n="showcaseItem1">多主机会话按任务归集</li><li data-i18n="showcaseItem2">文件传输队列可暂停、重试与恢复</li><li data-i18n="showcaseItem3">授权支持一次、设置时间和永久</li></ul><a class="button button-outline" href="guide.html" data-i18n="showcaseButton">查看使用指南</a></div>
         <div class="showcase-frame reveal"><div class="frame-toolbar"><span class="frame-dots"><i></i><i></i><i></i></span><span>tamiox.app</span><span>● live</span></div><img src="assets/workspace-zh-dark.png" alt="TamioX 工作区界面" loading="lazy" /><span class="frame-caption" data-i18n="showcaseCaption">服务器 · 会话 · 文件 · 审计</span></div>
       </section>
 
@@ -81,7 +80,7 @@
       </section>
 
       <section class="shell download-section" id="download">
-        <div class="download-panel reveal"><div><p class="eyebrow" data-i18n="downloadEyebrow">READY WHEN YOU ARE</p><h2 data-i18n="downloadTitle">把工作台带到你的系统</h2><p data-i18n="downloadLead">Windows MSI、macOS DMG、Linux AppImage 和 DEB。正式发布清单会附 SHA-256 与独立 Ed25519 签名。</p></div><a class="button button-primary" href="https://github.com/Albert-Li-Sz/TamioX/releases" data-i18n="downloadButton">前往 Releases</a></div>
+        <div class="download-panel reveal"><div><p class="eyebrow" data-i18n="downloadEyebrow">READY WHEN YOU ARE</p><h2 data-i18n="downloadTitle">把工作台带到你的系统</h2><p data-i18n="downloadLead">Windows MSI、macOS DMG、Linux AppImage 和 DEB。正式发布清单会附 SHA-256 与独立 Ed25519 签名。</p></div><a class="button button-primary" href="download.html" data-i18n="downloadButton">打开下载页</a></div>
         <div class="platform-row reveal"><span>Windows <small>.msi</small></span><span>macOS <small>.dmg</small></span><span>Linux <small>.AppImage</small></span><span>Debian <small>.deb</small></span></div>
       </section>
 
@@ -90,12 +89,12 @@
         <div class="faq-list reveal">
           <details open><summary data-i18n="faq1Q">TamioX 和原版 Tamio 是什么关系？</summary><p data-i18n="faq1A">TamioX 基于 Tamio 0.3.3 独立移植，保留原版的核心交互方向，并使用 Tauri、Rust 和 React 面向三大桌面平台维护。</p></details>
           <details><summary data-i18n="faq2Q">MCP 审计记录保存在哪里？</summary><p data-i18n="faq2A">记录保存在本机加密保险库中。审计页可按对话 ID、标题、任务和时间读取脱敏记录，导出与备份需要单独确认。</p></details>
-          <details><summary data-i18n="faq3Q">SMB、VNC 和 RDP 现在可以连接吗？</summary><p data-i18n="faq3A">当前发行构建会显示明确的未提供适配器提示。它们已经进入跨平台配置目录，原生适配器完成后再开放连接。</p></details>
+          <details><summary data-i18n="faq3Q">SMB、VNC 和 RDP 现在的状态是什么？</summary><p data-i18n="faq3A">SMB 已提供共享目录文件工作区，VNC 和 RDP 已提供桌面工作区。RDP 使用系统证书信任，剪贴板桥接和证书指纹审批仍待补齐。</p></details>
         </div>
       </section>
     </main>
 
-    <footer class="site-footer"><div class="shell footer-inner"><div class="footer-brand"><img src="assets/tamiox-icon.png" alt="" /><strong>TamioX</strong><span data-i18n="footerTagline">跨平台服务器工作台</span></div><div class="footer-links"><a href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a><a href="https://github.com/Albert-Li-Sz/TamioX/blob/main/docs/guide.zh-CN.md" data-i18n="footerDocs">使用指南</a><a href="https://github.com/Albert-Li-Sz/TamioX/blob/main/LICENSE">MITNC-1.1</a></div><p data-i18n="footerNote">独立开源项目，面向长期运维。</p></div></footer>
+    <footer class="site-footer"><div class="shell footer-inner"><div class="footer-brand"><img src="assets/tamiox-icon.png" alt="" /><strong>TamioX</strong><span data-i18n="footerTagline">跨平台服务器工作台</span></div><div class="footer-links"><a href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a><a href="guide.html" data-i18n="footerDocs">使用指南</a><a href="download.html" data-i18n="navDownload">下载</a><a href="https://github.com/Albert-Li-Sz/TamioX/blob/main/LICENSE">MITNC-1.1</a></div><p data-i18n="footerNote">独立开源项目，面向长期运维。</p></div></footer>
     <script src="app.js"></script>
   </body>
 </html>

@@ -1,5 +1,22 @@
 export type Auth = "agent" | "auto" | "password" | "key" | "identity" | "none" | "pending"
-export type Protocol = "ssh" | "telnet" | "vnc" | "rdp" | "ftp" | "smb" | "webdav" | "nfs"
+export type Protocol = "ssh" | "telnet" | "serial" | "vnc" | "rdp" | "ftp" | "smb" | "webdav" | "nfs"
+export type SessionCategory = "terminal" | "files" | "desktop" | "monitor"
+export interface ProtocolConnection {
+  protocol: Protocol
+  port?: number
+  folder?: string
+  username?: string
+  auth?: Auth
+  identity?: string
+  webdavScheme?: "http" | "https"
+  device?: string
+  baudRate?: number
+  dataBits?: 5 | 6 | 7 | 8
+  parity?: "none" | "odd" | "even" | "mark" | "space"
+  stopBits?: 1 | 1.5 | 2
+  flowControl?: "none" | "software" | "hardware"
+  workgroup?: string
+}
 export type DevicePreset = "server" | "switch" | "nas" | "router" | "custom"
 export type FtpSecurity = "required" | "preferred" | "plain"
 export interface Host {
@@ -12,6 +29,8 @@ export interface Host {
   protocol?: Protocol
   /** Enabled connection capabilities. `protocol` remains the default route for legacy sessions. */
   protocols?: Protocol[]
+  /** Per-protocol endpoint settings. Legacy hosts derive these from port/folder. */
+  connections?: ProtocolConnection[]
   preset?: DevicePreset
   ftpSecurity?: FtpSecurity
   region?: string
@@ -126,6 +145,7 @@ export const newHost = (): Host => ({
 export const protocolPorts: Record<Protocol, number> = {
   ssh: 22,
   telnet: 23,
+  serial: 0,
   vnc: 5900,
   rdp: 3389,
   ftp: 21,
@@ -134,9 +154,24 @@ export const protocolPorts: Record<Protocol, number> = {
   nfs: 2049,
 }
 
-export const protocolChoices: Protocol[] = ["ssh", "telnet", "vnc", "rdp", "ftp", "smb", "webdav", "nfs"]
+export const protocolChoices: Protocol[] = ["ssh", "telnet", "serial", "vnc", "rdp", "ftp", "smb", "webdav", "nfs"]
 
 export const fileProtocols = new Set<Protocol>(["ssh", "ftp", "smb", "webdav", "nfs"])
+export const terminalProtocols = new Set<Protocol>(["ssh", "telnet", "serial"])
+export const desktopProtocols = new Set<Protocol>(["vnc", "rdp"])
+export const monitorProtocols = new Set<Protocol>(["ssh"])
+
+export const protocolCategory: Record<Protocol, SessionCategory> = {
+  ssh: "terminal",
+  telnet: "terminal",
+  serial: "terminal",
+  vnc: "desktop",
+  rdp: "desktop",
+  ftp: "files",
+  smb: "files",
+  webdav: "files",
+  nfs: "files",
+}
 
 export const presetDefaults: Record<DevicePreset, { protocols: Protocol[]; protocol: Protocol; port: number }> = {
   // SSH includes the SFTP workspace, so a Linux server starts with the two
@@ -145,7 +180,7 @@ export const presetDefaults: Record<DevicePreset, { protocols: Protocol[]; proto
   switch: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
   nas: { protocols: ["smb", "webdav", "nfs", "ftp", "ssh"], protocol: "smb", port: 445 },
   router: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
-  custom: { protocols: ["ssh", "telnet", "ftp", "smb", "webdav", "nfs", "vnc", "rdp"], protocol: "ssh", port: 22 },
+  custom: { protocols: ["ssh", "telnet", "serial", "ftp", "smb", "webdav", "nfs", "vnc", "rdp"], protocol: "ssh", port: 22 },
 }
 
 /** Return the enabled capabilities while keeping legacy single-protocol hosts valid. */
@@ -159,12 +194,81 @@ export function enabledProtocols(host: Pick<Host, "protocol" | "protocols">): Pr
 export const protocolNames: Record<Protocol, string> = {
   ssh: "SSH + SFTP",
   telnet: "Telnet",
+  serial: "Serial",
   vnc: "VNC",
   rdp: "RDP",
   ftp: "FTP",
   smb: "SMB",
   webdav: "WebDAV",
   nfs: "NFS",
+}
+
+export const categoryNames: Record<SessionCategory, string> = {
+  terminal: "Terminal",
+  files: "Files",
+  desktop: "Desktop",
+  monitor: "Monitor",
+}
+
+export const categoryProtocols: Record<SessionCategory, Protocol[]> = {
+  terminal: ["ssh", "telnet", "serial"],
+  files: ["ssh", "ftp", "smb", "nfs", "webdav"],
+  desktop: ["vnc", "rdp"],
+  monitor: ["ssh"],
+}
+
+export function protocolLabel(protocol: Protocol, category: SessionCategory) {
+  if (category === "files" && protocol === "ssh") return "SFTP"
+  return protocolNames[protocol]
+}
+
+export function connectionsFor(host: Pick<Host, "protocol" | "protocols" | "connections">) {
+  const enabled = enabledProtocols(host)
+  const configured = new Map((host.connections ?? []).map((connection) => [connection.protocol, connection]))
+  return enabled.map((protocol) => configured.get(protocol) ?? { protocol, port: protocolPorts[protocol] })
+}
+
+export function connectionFor(host: Pick<Host, "protocol" | "protocols" | "connections">, protocol: Protocol) {
+  return connectionsFor(host).find((connection) => connection.protocol === protocol) ?? {
+    protocol,
+    port: protocolPorts[protocol],
+  }
+}
+
+export function hostForProtocol(host: Host, protocol: Protocol): Host {
+  const connection = connectionFor(host, protocol)
+  return {
+    ...host,
+    protocol,
+    port: connection.port || protocolPorts[protocol],
+    folder: connection.folder ?? (protocol === host.protocol ? host.folder : ""),
+    username: connection.username ?? (protocol === host.protocol ? host.username : ""),
+    auth: connection.auth ?? (protocol === host.protocol ? host.auth : protocol === "serial" ? "none" : "password"),
+    identity: connection.identity ?? (protocol === host.protocol ? host.identity : ""),
+  }
+}
+
+export function protocolsForCategory(
+  host: Pick<Host, "protocol" | "protocols" | "connections">,
+  category: SessionCategory,
+) {
+  const enabled = new Set(enabledProtocols(host))
+  return categoryProtocols[category].filter((protocol) => enabled.has(protocol))
+}
+
+export function categoriesFor(host: Pick<Host, "protocol" | "protocols" | "connections">) {
+  return (["terminal", "files", "desktop", "monitor"] as SessionCategory[]).filter(
+    (category) => protocolsForCategory(host, category).length > 0,
+  )
+}
+
+export function defaultProtocolForCategory(
+  host: Pick<Host, "protocol" | "protocols" | "connections">,
+  category: SessionCategory,
+) {
+  const available = protocolsForCategory(host, category)
+  const primary = host.protocol ?? "ssh"
+  return available.includes(primary) ? primary : available[0]
 }
 export interface Metric {
   error?: string

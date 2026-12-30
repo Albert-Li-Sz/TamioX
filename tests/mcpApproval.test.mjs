@@ -11,10 +11,10 @@ test("MCP approval counts down from the native deadline without renewing the nex
 })
 
 test("an uninstalled skill is readable from the selected executable on each platform", () => {
-  const unix = mcpConfig("/Applications/Dev's App/tamiox", "claude")
+  const unix = mcpConfig("/Applications/Dev's App/tamiox", "antigravity")
   assert.equal(unix.guide, "'/Applications/Dev'\\''s App/tamiox' --print-skill")
   const windows = mcpConfig("C:\\Apps\\Dev's App\\tamiox.exe", "codex")
   assert.equal(windows.guide, "& 'C:\\Apps\\Dev''s App\\tamiox.exe' --print-skill")
   assert.equal(windows.skill, "~/.codex/skills/tamiox/SKILL.md")
-  assert.equal(mcpConfig("", "claude").skill, "~/.claude/skills/tamiox/SKILL.md")
+  assert.equal(mcpConfig("", "antigravity").skill, "~/.gemini/config/skills/tamiox/SKILL.md")
 })

@@ -17,6 +17,7 @@ fn protocol_binding(host: &Host) -> String {
     match host.protocol {
         Protocol::Ssh => String::new(),
         Protocol::Telnet => "protocol:telnet".into(),
+        Protocol::Serial => "protocol:serial".into(),
         Protocol::Vnc => "protocol:vnc".into(),
         Protocol::Rdp => "protocol:rdp".into(),
         Protocol::Ftp => "protocol:ftp".into(),
@@ -35,6 +36,8 @@ pub(super) struct Binding {
     session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
 }
 
 impl Binding {
@@ -119,13 +122,24 @@ impl Browsers {
             return;
         }
         pool.generation = pool.generation.wrapping_add(1);
-        let super::Pool { idle, targets, .. } = &mut *pool;
+        let super::Pool {
+            idle,
+            generic,
+            targets,
+            ..
+        } = &mut *pool;
         let stale: Vec<_> = idle
             .extract_if(.., |item| !targets.contains_key(&item.host))
             .collect();
+        let stale_generic: Vec<_> = generic
+            .extract_if(.., |item| !targets.contains_key(&item.host.id))
+            .collect();
         drop(pool);
-        if !stale.is_empty() {
-            std::thread::spawn(move || drop(stale));
+        if !stale.is_empty() || !stale_generic.is_empty() {
+            std::thread::spawn(move || {
+                drop(stale);
+                drop(stale_generic);
+            });
         }
     }
 
@@ -157,13 +171,21 @@ impl Browsers {
         };
         let vault = vault.context(CHANGED)?;
         let binding = location.binding.as_ref().context(CHANGED)?;
-        let host = vault.host(id).map_err(|_| anyhow::anyhow!(CHANGED))?;
-        ensure!(binding.matches(host, &vault.catalog), CHANGED);
+        let base = vault.host(id).map_err(|_| anyhow::anyhow!(CHANGED))?;
+        let selected = location
+            .protocol
+            .map(|protocol| base.for_protocol(protocol))
+            .unwrap_or_else(|| base.clone());
+        let selected_protocol = selected.protocol;
+        ensure!(binding.matches(&selected, &vault.catalog), CHANGED);
         let account = if initial_read && binding.session.is_none() {
             // A terminal may request its own account when opening Files.
             // This can only narrow the candidates used by connect_as.
             if let Some(required) = &binding.account {
-                ensure!(account_available(host, required, &vault.catalog), CHANGED);
+                ensure!(
+                    account_available(&selected, required, &vault.catalog),
+                    CHANGED
+                );
             }
             binding.account.clone()
         } else {
@@ -175,12 +197,26 @@ impl Browsers {
             );
             target.binding.account.clone()
         };
-        let login = vault.login(id)?;
+        let mut login = vault.login_for_protocol(id, selected_protocol)?;
+        // Login resolution may replace an identity reference with the actual
+        // authentication method and account. Apply the selected protocol's
+        // endpoint without discarding those resolved credentials.
+        let resolved = login.host;
+        let mut configured = selected;
+        configured.auth = resolved.auth;
+        configured.username = resolved.username;
+        configured.identity = resolved.identity;
+        configured.agent_socket = resolved.agent_socket;
+        configured.agent_key = resolved.agent_key;
+        login.host = configured;
         ensure!(login.host.id == id, CHANGED);
-        if host.protocol == Protocol::Ssh {
+        if selected_protocol == Protocol::Ssh {
             ensure!(login.pin.as_ref() == Some(&binding.fingerprint), CHANGED);
         } else {
-            ensure!(binding.fingerprint == protocol_binding(host), CHANGED);
+            ensure!(
+                binding.fingerprint == protocol_binding(&login.host),
+                CHANGED
+            );
         }
         if let Some(user) = &account {
             ensure!(
@@ -201,6 +237,7 @@ impl Browsers {
         account: &str,
     ) -> Result<Binding> {
         let mut binding = location.binding.clone().context(CHANGED)?;
+        binding.protocol = (host.protocol != Protocol::Ssh).then_some(host.protocol);
         ensure!(
             location.host.as_deref() == Some(&host.id)
                 && binding.matches(host, catalog)

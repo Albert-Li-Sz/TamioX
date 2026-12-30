@@ -2,7 +2,7 @@ Terminal settings and color themes in TamioX
 
 The 633 bundled color themes and selected terminal setting defaults are
 adapted from Tamio v0.3.3, Foundation/TamioTerminal, Configuration/Resources/
-catalog.json (https://github.com/missuo/tamio). See LICENSE-Tamio.
+catalog.json (https://github.com/missuo/tamio). See ../Tamio-LICENSE.txt.
 
 The upstream registry, navigation, theme metadata and keybinding definitions
 originate from https://github.com/zerebos/ghostty-config

@@ -21,7 +21,7 @@ import type { AuditHost, AuditPage, AuditPolicy, AuditQuery, AuditRecord } from 
 import { useNativeEvent } from "./desktopHooks"
 import { Modal } from "./EditorFrame"
 import { formatPlan } from "./mcpPlan"
-import { bytes } from "./model"
+import { bytes, protocolNames, type Protocol } from "./model"
 import { usePreferences } from "./preferences"
 import "./audit.css"
 
@@ -70,6 +70,11 @@ function date(value: number) {
 
 function duration(ms: number) {
   return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"
+}
+
+function protocolName(value: string) {
+  const name = protocolNames[value as Protocol]
+  return name ? t(name) : value
 }
 
 function storageSize(size: number) {
@@ -252,6 +257,7 @@ function HostList({ record, name }: { record: AuditRecord; name: (h: AuditHost) 
             <strong>
               <bdi>{name(host)}</bdi>
             </strong>
+            {host.protocol && <small className="auditProtocol">{protocolName(host.protocol)}</small>}
             <span className="auditStatus" data-state={host.status}>
               {status(host.status)}
             </span>

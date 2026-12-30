@@ -61,7 +61,8 @@ export const edit = (
   data: unknown,
   secret?: { value: string; passphrase: string },
   trustProxy = false,
-) => call<Catalog>("edit", { edit: { kind, data }, secret, trustProxy })
+  credentialProtocol?: import("./model").Protocol,
+) => call<Catalog>("edit", { edit: { kind, data }, secret, trustProxy, credentialProtocol })
 export const stop = (id: string) => call("input", { id }).catch(() => {})
 
 type PickerOptions = { title?: string; defaultPath?: string }

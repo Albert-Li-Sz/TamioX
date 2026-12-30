@@ -94,6 +94,110 @@ fn names_modes_and_special_files() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn generic_browse_reuses_a_connection_and_rejects_a_changed_secret() -> Result<()> {
+    use crate::store::{Auth, Credential, Edit, Host, Protocol, Vault};
+    use std::{cell::Cell, sync::Arc};
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let host = Host {
+        id,
+        address: "127.0.0.1".into(),
+        port: 21,
+        protocol: Protocol::Ftp,
+        protocols: vec![Protocol::Ftp],
+        username: "bench".into(),
+        auth: Auth::Password,
+        ..Host::default()
+    };
+    let mut vault = Vault::default();
+    vault.edit_protocol(
+        Edit::Host(host),
+        Some(Credential {
+            value: "first-secret".into(),
+            passphrase: String::new(),
+        }),
+        false,
+        Protocol::Ftp,
+    )?;
+    let host = vault.catalog.hosts[0].clone();
+    let login = vault.login_for_protocol(&host.id, Protocol::Ftp)?;
+    let browsers = Browsers::default();
+    let remote = || Remote {
+        login: login.clone(),
+        account: Some("bench".into()),
+    };
+    let empty = |client: file_backends::Shared, _account: &str| -> Result<Listing> {
+        assert!(client.list(Path::new("/"))?.is_empty());
+        Ok(Listing {
+            path: "/".into(),
+            parent: None,
+            entries: Vec::new(),
+            case_sensitive: None,
+            binding: None,
+        })
+    };
+
+    let connects = Cell::new(0);
+    browsers.browse_generic_with(
+        remote(),
+        true,
+        |_| {
+            connects.set(connects.get() + 1);
+            Ok((file_backends::test_client(), "bench".into()))
+        },
+        empty,
+    )?;
+    assert_eq!(connects.get(), 1);
+    let first_ptr = {
+        let pool = browsers.0.lock().unwrap();
+        Arc::as_ptr(&pool.generic[0].client)
+    };
+
+    let reconnects = Cell::new(0);
+    for _ in 0..100 {
+        browsers.browse_generic_with(
+            remote(),
+            true,
+            |_| {
+                reconnects.set(reconnects.get() + 1);
+                Ok((file_backends::test_client(), "bench".into()))
+            },
+            |client, account| {
+                assert_eq!(account, "bench");
+                assert_eq!(Arc::as_ptr(&client), first_ptr);
+                Ok(Listing {
+                    path: "/".into(),
+                    parent: None,
+                    entries: Vec::new(),
+                    case_sensitive: None,
+                    binding: None,
+                })
+            },
+        )?;
+    }
+    assert_eq!(reconnects.get(), 0);
+
+    let mut changed = login;
+    changed.secret.value = "changed-secret".into();
+    let changed = Remote {
+        login: changed,
+        account: Some("bench".into()),
+    };
+    let reconnects = Cell::new(0);
+    browsers.browse_generic_with(
+        changed,
+        true,
+        |_| {
+            reconnects.set(reconnects.get() + 1);
+            Ok((file_backends::test_client(), "bench".into()))
+        },
+        empty,
+    )?;
+    assert_eq!(reconnects.get(), 1);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_names_and_modes_round_trip_and_unsupported_rows_stay_visible() -> Result<()> {
@@ -1340,6 +1444,7 @@ fn deleted_replaced_or_untrusted_hosts_invalidate_old_listing_and_queued_jobs() 
     let local = Location {
         host: None,
         path: String::new(),
+        protocol: None,
         binding: None,
     };
     for mutation in [

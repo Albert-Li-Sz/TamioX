@@ -14,7 +14,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Auth {
     #[default]
@@ -35,12 +35,57 @@ pub enum Protocol {
     #[default]
     Ssh,
     Telnet,
+    Serial,
     Vnc,
     Rdp,
     Ftp,
     Smb,
     Webdav,
     Nfs,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum WebdavScheme {
+    Http,
+    #[default]
+    Https,
+}
+
+fn protocol_port(protocol: Protocol) -> u16 {
+    match protocol {
+        Protocol::Ssh => 22,
+        Protocol::Telnet => 23,
+        Protocol::Serial => 0,
+        Protocol::Vnc => 5900,
+        Protocol::Rdp => 3389,
+        Protocol::Ftp => 21,
+        Protocol::Smb => 445,
+        Protocol::Webdav => 443,
+        Protocol::Nfs => 2049,
+    }
+}
+
+/// Settings that belong to one enabled connection rather than to the host as
+/// a whole. Legacy hosts keep using `port` and `folder` when this list is empty.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HostConnection {
+    pub protocol: Protocol,
+    pub port: u16,
+    pub folder: String,
+    pub username: Option<String>,
+    pub auth: Option<Auth>,
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub webdav_scheme: WebdavScheme,
+    pub device: String,
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub parity: String,
+    pub stop_bits: String,
+    pub flow_control: String,
+    pub workgroup: String,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
@@ -78,6 +123,8 @@ pub struct Host {
     /// record and is interpreted as the single `protocol` route.
     #[serde(default)]
     pub protocols: Vec<Protocol>,
+    #[serde(default)]
+    pub connections: Vec<HostConnection>,
     #[serde(default)]
     pub preset: DevicePreset,
     #[serde(default)]
@@ -121,6 +168,119 @@ impl Host {
             protocols.insert(0, self.protocol);
         }
         protocols
+    }
+
+    /// Fill missing per-protocol profiles while preserving values already
+    /// entered for a capability. This is also used when a host is first saved,
+    /// so backups and in-memory edits have the same canonical shape.
+    pub fn normalize_connections(&mut self) {
+        // Older drafts accepted a complete WebDAV URL in the address field.
+        // Keep those records usable while storing the scheme and path in the
+        // same independent profile used by newly edited hosts.
+        let legacy_webdav_scheme = if self.protocol == Protocol::Webdav {
+            reqwest::Url::parse(self.address.trim())
+                .ok()
+                .and_then(|url| match url.scheme() {
+                    "http" => Some(WebdavScheme::Http),
+                    "https" => Some(WebdavScheme::Https),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        if self.protocol == Protocol::Webdav {
+            if let Ok(url) = reqwest::Url::parse(self.address.trim()) {
+                if matches!(url.scheme(), "http" | "https") {
+                    if let Some(host) = url.host_str() {
+                        self.address = host.to_owned();
+                    }
+                    if let Some(port) = url.port() {
+                        self.port = port;
+                    }
+                    if self.folder.trim().is_empty() && url.path() != "/" {
+                        self.folder = url.path().to_owned();
+                    }
+                }
+            }
+        }
+        let enabled = self.enabled_protocols();
+        self.protocols = enabled.clone();
+        for protocol in enabled {
+            if self
+                .connections
+                .iter()
+                .all(|connection| connection.protocol != protocol)
+            {
+                self.connections.push(HostConnection {
+                    protocol,
+                    port: if protocol == self.protocol {
+                        self.port
+                    } else {
+                        protocol_port(protocol)
+                    },
+                    folder: if protocol == self.protocol {
+                        self.folder.clone()
+                    } else {
+                        String::new()
+                    },
+                    username: Some(self.username.clone()),
+                    auth: Some(self.auth.clone()),
+                    identity: (!self.identity.is_empty()).then(|| self.identity.clone()),
+                    webdav_scheme: if protocol == Protocol::Webdav {
+                        legacy_webdav_scheme.unwrap_or_default()
+                    } else {
+                        WebdavScheme::Https
+                    },
+                    ..HostConnection::default()
+                });
+            }
+        }
+        if let Some(scheme) = legacy_webdav_scheme {
+            if let Some(connection) = self
+                .connections
+                .iter_mut()
+                .find(|connection| connection.protocol == Protocol::Webdav)
+            {
+                connection.webdav_scheme = scheme;
+            }
+        }
+        if let Some(connection) = self
+            .connections
+            .iter_mut()
+            .find(|connection| connection.protocol == self.protocol)
+        {
+            connection.username = Some(self.username.clone());
+            connection.auth = Some(self.auth.clone());
+            connection.identity = (!self.identity.is_empty()).then(|| self.identity.clone());
+        }
+    }
+
+    /// Apply one connection profile without mutating the saved host. The
+    /// resulting value is passed to a single session or file operation.
+    pub fn for_protocol(&self, protocol: Protocol) -> Self {
+        let mut host = self.clone();
+        host.protocol = protocol;
+        if let Some(connection) = self
+            .connections
+            .iter()
+            .find(|connection| connection.protocol == protocol)
+        {
+            if connection.port > 0 {
+                host.port = connection.port;
+            }
+            host.folder.clone_from(&connection.folder);
+            if let Some(username) = &connection.username {
+                host.username.clone_from(username);
+            }
+            if let Some(auth) = &connection.auth {
+                host.auth = auth.clone();
+                host.identity = connection.identity.clone().unwrap_or_default();
+                if host.auth != Auth::Identity {
+                    host.identity.clear();
+                }
+            }
+        }
+        host
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -370,6 +530,9 @@ pub struct RemovalHost {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "lowercase")]
+// Host carries the complete encrypted connection configuration. Keeping the
+// edit payload by value preserves the existing Tauri wire format.
+#[allow(clippy::large_enum_variant)]
 pub enum Edit {
     Host(Host),
     Identity(Identity),
@@ -437,6 +600,15 @@ fn valid_address(value: &str) -> bool {
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+fn valid_host_address(host: &Host) -> bool {
+    if host.protocol == Protocol::Serial {
+        return !host.address.trim().is_empty()
+            && !host.address.chars().any(char::is_control)
+            && !host.address.contains('\0');
+    }
+    valid_address(&host.address)
+}
+
 pub(crate) fn valid_fingerprint(key: &str) -> bool {
     key.strip_prefix("SHA256:").is_some_and(|fp| {
         fp.len() == 43
@@ -486,6 +658,10 @@ impl Vault {
         crate::ssh::Login::from_vault(self, id)
     }
 
+    pub fn login_for_protocol(&self, id: &str, protocol: Protocol) -> Result<crate::ssh::Login> {
+        crate::ssh::Login::from_vault_protocol(self, id, protocol)
+    }
+
     fn permissions(&self, id: &str) -> Result<LocalPermissions> {
         if let Ok(host) = self.host(id) {
             Ok(LocalPermissions {
@@ -520,6 +696,8 @@ impl Vault {
 
     pub(crate) fn clear_record_data(&mut self, id: &str) {
         self.credentials.remove(id);
+        let prefix = format!("{id}::protocol:");
+        self.credentials.retain(|key, _| !key.starts_with(&prefix));
         for kind in ["proxy", "socket", "auto", "openssh"] {
             self.local.remove(&format!("{kind}:{id}"));
         }
@@ -602,6 +780,10 @@ impl Vault {
             Ok(None)
         }
     }
+    fn protocol_credential_key(id: &str, protocol: Protocol) -> String {
+        format!("{id}::protocol::{protocol:?}")
+    }
+
     fn credential(
         &mut self,
         id: &str,
@@ -627,6 +809,27 @@ impl Vault {
             );
         }
         Ok(())
+    }
+
+    fn credential_key(id: &str, protocol: Option<Protocol>) -> String {
+        protocol
+            .map(|value| Self::protocol_credential_key(id, value))
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    pub(crate) fn edit_protocol(
+        &mut self,
+        edit: Edit,
+        secret: Option<Credential>,
+        approved: bool,
+        protocol: Protocol,
+    ) -> Result<()> {
+        self.apply_scoped(
+            edit,
+            secret,
+            approved,
+            (protocol != Protocol::Ssh).then_some(protocol),
+        )
     }
     pub fn edit(&mut self, edit: Edit, secret: Option<Credential>) -> Result<()> {
         self.apply(edit, secret, false)
@@ -813,6 +1016,16 @@ impl Vault {
     }
 
     fn apply(&mut self, edit: Edit, secret: Option<Credential>, approved: bool) -> Result<()> {
+        self.apply_scoped(edit, secret, approved, None)
+    }
+
+    fn apply_scoped(
+        &mut self,
+        edit: Edit,
+        secret: Option<Credential>,
+        approved: bool,
+        credential_protocol: Option<Protocol>,
+    ) -> Result<()> {
         let forward_draft = matches!(&edit, Edit::ForwardDraft(_));
         let update_key_hints = matches!(
             &edit,
@@ -828,12 +1041,14 @@ impl Vault {
                 check_id(&id)?;
                 // Normalize capability lists at the vault boundary so legacy
                 // records and MCP edits share one canonical representation.
-                h.protocols = h.enabled_protocols();
+                h.normalize_connections();
                 ensure!(
-                    valid_address(&h.address)
-                        && h.port > 0
+                    valid_host_address(&h)
+                        && (h.protocol == Protocol::Serial || h.port > 0)
                         && !h.username.chars().any(char::is_control)
-                        && (h.auth == Auth::Auto || !h.username.trim().is_empty()),
+                        && (matches!(h.protocol, Protocol::Serial)
+                            || h.auth == Auth::Auto
+                            || !h.username.trim().is_empty()),
                     "Check the address, port and username"
                 );
                 ensure!(
@@ -873,7 +1088,8 @@ impl Vault {
                 let keep_auto =
                     same_route && old.is_some_and(|v| v.auth == Auth::Auto && h.auth == Auth::Auto);
                 let previous_auth = old.map(|v| v.auth.clone());
-                self.credential(&id, &h.auth, previous_auth, secret)?;
+                let credential_id = Self::credential_key(&id, credential_protocol);
+                self.credential(&credential_id, &h.auth, previous_auth, secret)?;
                 if !same_route {
                     self.local.remove(&format!("proxy:{id}"));
                 }
@@ -1370,10 +1586,17 @@ impl Store {
             .optional()?)
     }
     fn decrypt(&self, data: Option<&[u8]>) -> Result<Vault> {
-        match data {
+        let mut vault = match data {
             Some(bytes) => decode(&self.key, bytes),
             None => Ok(Vault::default()),
+        }?;
+        // Normalize records as they enter the process. This keeps old vaults
+        // usable immediately and makes the next write persist independent
+        // protocol profiles without changing their SSH route.
+        for host in &mut vault.catalog.hosts {
+            host.normalize_connections();
         }
+        Ok(vault)
     }
     fn read(&self, db: &Connection) -> Result<Vault> {
         self.decrypt(Self::encrypted(db)?.as_deref())
@@ -1502,6 +1725,19 @@ impl Store {
             }
             _ => self.update(|vault| vault.edit_manual(edit, secret, trust_proxy)),
         }
+    }
+
+    pub(crate) fn edit_manual_protocol(
+        &self,
+        edit: Edit,
+        secret: Option<Credential>,
+        trust_proxy: bool,
+        protocol: Protocol,
+    ) -> Result<Catalog> {
+        if protocol == Protocol::Ssh {
+            return self.edit_manual(edit, secret, trust_proxy);
+        }
+        self.update(|vault| vault.edit_protocol(edit, secret, trust_proxy, protocol))
     }
 
     pub fn update(&self, apply: impl FnOnce(&mut Vault) -> Result<()>) -> Result<Catalog> {
@@ -1701,6 +1937,90 @@ mod tests {
             ..host("multi")
         };
         assert_eq!(host.enabled_protocols(), vec![Protocol::Ftp, Protocol::Ssh]);
+    }
+
+    #[test]
+    fn protocol_profiles_apply_their_own_endpoint_and_login_fields() {
+        let mut host = host("profiles");
+        host.protocols = vec![Protocol::Ssh, Protocol::Telnet];
+        host.connections = vec![
+            HostConnection {
+                protocol: Protocol::Ssh,
+                port: 2222,
+                folder: "/srv".into(),
+                username: Some("ssh-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            },
+            HostConnection {
+                protocol: Protocol::Telnet,
+                port: 2323,
+                username: Some("telnet-user".into()),
+                auth: Some(Auth::None),
+                ..Default::default()
+            },
+        ];
+        let ssh = host.for_protocol(Protocol::Ssh);
+        assert_eq!(
+            (ssh.port, ssh.username, ssh.folder),
+            (2222, "ssh-user".into(), "/srv".into())
+        );
+        let telnet = host.for_protocol(Protocol::Telnet);
+        assert_eq!(
+            (telnet.port, telnet.username, telnet.auth),
+            (2323, "telnet-user".into(), Auth::None)
+        );
+    }
+
+    #[test]
+    fn legacy_webdav_urls_migrate_to_address_scheme_port_and_folder() {
+        let mut host = Host {
+            address: "http://dav.example:5005/test".into(),
+            port: 443,
+            protocol: Protocol::Webdav,
+            protocols: vec![Protocol::Webdav],
+            ..host("dav")
+        };
+        host.normalize_connections();
+        assert_eq!(host.address, "dav.example");
+        assert_eq!(host.port, 5005);
+        assert_eq!(host.folder, "/test");
+        assert_eq!(
+            host.connections
+                .iter()
+                .find(|connection| connection.protocol == Protocol::Webdav)
+                .map(|connection| connection.webdav_scheme),
+            Some(WebdavScheme::Http)
+        );
+    }
+
+    #[test]
+    fn non_ssh_passwords_are_scoped_to_the_protocol_profile() -> Result<()> {
+        let mut vault = Vault::default();
+        let mut host = host("ftp");
+        host.protocol = Protocol::Ftp;
+        host.protocols = vec![Protocol::Ftp];
+        host.port = 1145;
+        host.auth = Auth::Password;
+        let id = host.id.clone();
+        vault.edit_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "password".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+        assert!(!vault.credentials.contains_key(&id));
+        assert!(vault
+            .credentials
+            .contains_key(&Vault::protocol_credential_key(&id, Protocol::Ftp)));
+        assert_eq!(
+            vault.login_for_protocol(&id, Protocol::Ftp)?.secret.value,
+            "password"
+        );
+        Ok(())
     }
 
     fn secret() -> Credential {

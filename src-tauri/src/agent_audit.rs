@@ -243,6 +243,10 @@ pub(super) fn pending(step: &Step, request: &Request, secrets: &Secrets<'_>) -> 
                 .map(|(i, id)| Host {
                     id: id.clone(),
                     name: step.host_names.get(i).cloned().unwrap_or_default(),
+                    // MCP command and metric tools currently execute through
+                    // the SSH transport. Keep the protocol in every new audit
+                    // host so later non-SSH tools can extend this field.
+                    protocol: "ssh".into(),
                     status: "pending".into(),
                     ..Default::default()
                 })

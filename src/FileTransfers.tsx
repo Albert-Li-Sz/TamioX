@@ -66,7 +66,10 @@ export function refreshFolder(folder: FileLocation, origin?: string) {
 
 export function fileError(message: string) {
   const [first, ...details] = message.split("\n")
-  return [t(first), ...details].join("\n")
+  const translated = /^Protocol error: STATUS_LOGON_FAILURE(?: during SessionSetup)?$/i.test(first)
+    ? t("SMB login failed. Check the username, password, workgroup and share permissions.")
+    : t(first)
+  return [translated, ...details].join("\n")
 }
 
 export const transfers = new TransferQueue(

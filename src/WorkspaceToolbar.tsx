@@ -1,3 +1,4 @@
+import { useState } from "react"
 import {
   Activity,
   KeyRound,
@@ -20,7 +21,16 @@ import { t } from "./api"
 import { kinds } from "./Editor"
 import { ForwardToolbar, ServerToolbar, SlidingSegments, labels } from "./Home"
 import type { MenuAction, ServerActions, useMenu } from "./ManagementControls"
-import type { Catalog, Forward, Host, Kind } from "./model"
+import {
+  categoriesFor,
+  protocolLabel,
+  protocolsForCategory,
+  type Catalog,
+  type Forward,
+  type Host,
+  type Kind,
+  type Protocol,
+} from "./model"
 import { displayName } from "./preferences"
 import type { Owner, RouteKind } from "./sessionModel"
 
@@ -38,7 +48,7 @@ interface Props {
   catalog: Catalog
   owner?: Owner
   canDuplicate: boolean
-  selectTool: (owner: Owner, tool: RouteKind) => void
+  selectTool: (owner: Owner, tool: RouteKind, protocol?: Protocol) => void
   duplicate: (owner: Owner, route?: string) => void
   close: (id: string) => void
   pin: (host: Host) => void
@@ -82,6 +92,16 @@ export function WorkspaceToolbar({
 }: Props) {
   const route = owner?.routes.find((r) => r.id === page)
   const host = owner?.host
+  const [chooser, setChooser] = useState<RouteKind>()
+  const [recentProtocols, setRecentProtocols] = useState<Record<string, Protocol>>({})
+  const chooseProtocol = (tool: RouteKind, protocol: Protocol) => {
+    if (!owner) return
+    const key = `${owner.host?.id ?? owner.id}:${tool}`
+    setRecentProtocols((old) => ({ ...old, [key]: protocol }))
+    localStorage.setItem(`recent-protocol:${key}`, protocol)
+    setChooser(undefined)
+    selectTool(owner, tool, protocol)
+  }
   return (
     <header data-tauri-drag-region="" className="workspaceToolbar">
       {!sidebar && (
@@ -130,18 +150,39 @@ export function WorkspaceToolbar({
           </strong>
           {host && (
             <div className="segments">
-              {(["terminal", "files", "monitor"] as const).map((tool) => (
-                <button
-                  key={tool}
-                  title={t(
-                    tool === "terminal" ? "Terminal" : tool === "files" ? "Open Files" : "Open Monitor",
-                  )}
-                  className={route?.tool === tool ? "active" : ""}
-                  onClick={() => selectTool(owner, tool)}
-                >
-                  {t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : "Monitor")}
-                </button>
-              ))}
+              {categoriesFor(host).map((tool) => {
+                const choices = protocolsForCategory(host, tool)
+                const key = `${owner.host?.id ?? owner.id}:${tool}`
+                const remembered = recentProtocols[key] ?? (localStorage.getItem(`recent-protocol:${key}`) as Protocol | null)
+                return (
+                  <div className="protocolChooser" key={tool}>
+                    <button
+                      title={t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
+                      className={route?.tool === tool ? "active" : ""}
+                      onClick={() => {
+                        if (choices.length <= 1) chooseProtocol(tool, choices[0])
+                        else setChooser((old) => (old === tool ? undefined : tool))
+                      }}
+                    >
+                      {t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
+                    </button>
+                    {chooser === tool && choices.length > 1 && (
+                      <div className="protocolMenu" role="menu">
+                        {choices.map((protocol) => (
+                          <button
+                            key={protocol}
+                            role="menuitem"
+                            className={remembered === protocol ? "chosen" : ""}
+                            onClick={() => chooseProtocol(tool, protocol)}
+                          >
+                            {t(protocolLabel(protocol, tool))}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           )}
           <span className="grow" data-tauri-drag-region="" />

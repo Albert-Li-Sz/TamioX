@@ -9,7 +9,7 @@ import {
 } from "react"
 import { AlertTriangle, Copy, Folder, LoaderCircle, Move, X } from "lucide-react"
 import { call, choosePath, choosePaths, t } from "./api"
-import { endpoint, type Catalog } from "./model"
+import { endpoint, hostForProtocol, type Catalog } from "./model"
 import { Modal } from "./EditorFrame"
 import { clipboardFiles, createExportFolder, listenFileDrop } from "./fileNative"
 import { FilePane, type PaneView, type FilesProps, type TransferIntent } from "./FilePane"
@@ -239,8 +239,19 @@ function isMove(sources: FileSource[], target: Drop | undefined, copy: boolean) 
 }
 
 export function Files(props: FilesProps) {
-  const { host, hosts, known, identities, active, directories } = props
-  const targets = useMemo(() => fileTargets(hosts, known, endpoint, identities), [hosts, known, identities])
+  const { host, protocol, hosts, known, identities, active, directories } = props
+  const routedHosts = useMemo(
+    () =>
+      hosts.map((item) => {
+        if (item.id !== host || !protocol) return item
+        return hostForProtocol(item, protocol)
+      }),
+    [hosts, host, protocol],
+  )
+  const targets = useMemo(
+    () => fileTargets(routedHosts, known, endpoint, identities),
+    [routedHosts, known, identities],
+  )
   const latest = useRef(targets)
   const [views, setViews] = useState<PaneView[]>([{ host: null }, { host }])
   const [prompt, ask] = useState<Prompt>()
@@ -542,6 +553,7 @@ export function Files(props: FilesProps) {
           <FilePane
             key={index}
             {...props}
+            hosts={routedHosts}
             targets={targets}
             abortTransfer={abortTransfer}
             index={index}

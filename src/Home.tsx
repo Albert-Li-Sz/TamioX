@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef, type ReactNode } from "react"
+import { memo, useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef, type ReactNode } from "react"
 import { gsap } from "gsap"
 import {
   Activity as ActivityIcon,
@@ -6,6 +6,7 @@ import {
   Folder,
   KeyRound,
   LoaderCircle,
+  Monitor as MonitorIcon,
   Pin,
   Search,
   ShieldCheck,
@@ -14,8 +15,23 @@ import {
   X,
 } from "lucide-react"
 import { Activity } from "./Agent"
-import { language, stream, t } from "./api"
-import { countryFlag, osLogo, metric, endpoint, type Catalog, type Host, type Metric } from "./model"
+import { call, language, stream, t } from "./api"
+import {
+  countryFlag,
+  desktopProtocols,
+  enabledProtocols,
+  fileProtocols,
+  hostForProtocol,
+  osLogo,
+  metric,
+  endpoint,
+  protocolNames,
+  protocolsForCategory,
+  type Catalog,
+  type Host,
+  type Metric,
+  type Protocol,
+} from "./model"
 import { displayName, usePreferences } from "./preferences"
 import { MonitorPanel, useDedicatedMetrics } from "./Monitor"
 import { metricBytes, recordTrend } from "./monitorModel"
@@ -114,13 +130,98 @@ export function useMetrics(
     // A removed identity has no stream to report the error to its card.
     if (poll && !background) {
       for (const host of catalog.hosts) {
-        if (!targets.has(host.id) && host.auth !== "pending" && catalog.known[endpoint(host)]) {
+        const sshHost = hostForProtocol(host, "ssh")
+        if (!targets.has(host.id) && sshHost.auth !== "pending" && catalog.known[endpoint(sshHost)]) {
           visible[host.id] = { error: t("Set up login") }
         }
       }
     }
     return visible
   }, [targets, data, catalog, poll, background, language])
+}
+
+type FileSpaceSample = { capacity: number; used: number; error?: string }
+const fileSpaceKey = (host: string, protocol: Protocol) => `${host}:${protocol}`
+
+function useFileSpaces(hosts: Host[]) {
+  const [spaces, setSpaces] = useState<Record<string, FileSpaceSample>>({})
+  const requests = useRef(new Map<string, string>())
+  const targets = useMemo(
+    () =>
+      hosts.flatMap((host) =>
+        enabledProtocols(host)
+          .filter((protocol) => fileProtocols.has(protocol) && protocol !== "ssh")
+          .map((protocol) => {
+            const selected = hostForProtocol(host, protocol)
+            return {
+              key: fileSpaceKey(host.id, protocol),
+              id: host.id,
+              protocol,
+              address: selected.address,
+              port: selected.port,
+              folder: selected.folder,
+              webdavScheme: selected.connections?.find((connection) => connection.protocol === "webdav")?.webdavScheme,
+            }
+          }),
+      ),
+    [hosts],
+  )
+  useEffect(() => {
+    const active = new Set(targets.map((target) => target.key))
+    setSpaces((current) => {
+      const next = Object.fromEntries(Object.entries(current).filter(([key]) => active.has(key)))
+      return Object.keys(next).length === Object.keys(current).length ? current : next
+    })
+    for (const target of targets) {
+      const signature = JSON.stringify(target)
+      if (requests.current.get(target.key) === signature) continue
+      requests.current.set(target.key, signature)
+      void call<FileSpaceSample>("file_space", { host: target.id, protocol: target.protocol })
+        .then((space) => {
+          if (requests.current.get(target.key) !== signature) return
+          setSpaces((current) => ({ ...current, [target.key]: space }))
+        })
+        .catch((error: unknown) => {
+          if (requests.current.get(target.key) !== signature) return
+          const message = error instanceof Error ? error.message : String(error)
+          setSpaces((current) => ({
+            ...current,
+            [target.key]: { capacity: 0, used: 0, error: message || "File capacity query failed" },
+          }))
+        })
+    }
+    for (const key of requests.current.keys()) {
+      if (!active.has(key)) requests.current.delete(key)
+    }
+  }, [targets])
+  return spaces
+}
+
+function useResolvedRegions(hosts: Host[]) {
+  const [regions, setRegions] = useState<Record<string, string>>({})
+  const requests = useRef(new Map<string, string>())
+  const targets = useMemo(
+    () => hosts.map((host) => ({ id: host.id, address: host.address.trim() })),
+    [hosts],
+  )
+  useEffect(() => {
+    const active = new Set(targets.map((target) => target.id))
+    for (const target of targets) {
+      if (!target.address || requests.current.get(target.id) === target.address) continue
+      requests.current.set(target.id, target.address)
+      void call<string>("resolve_region", { address: target.address })
+        .then((region) => {
+          if (requests.current.get(target.id) === target.address && region) {
+            setRegions((current) => ({ ...current, [target.id]: region }))
+          }
+        })
+        .catch(() => {})
+    }
+    for (const id of requests.current.keys()) {
+      if (!active.has(id)) requests.current.delete(id)
+    }
+  }, [targets])
+  return regions
 }
 
 function SystemBadge({ metric: m }: { metric: Metric }) {
@@ -224,6 +325,36 @@ function LoginButton({ host, act, edit }: { host: Host; act: ServerActions; edit
   )
 }
 
+function fileSpaceMetric(space?: FileSpaceSample): Metric | undefined {
+  if (!space || space.error || !Number.isFinite(space.capacity) || space.capacity <= 0) return undefined
+  const used = Math.max(0, Math.min(space.used, space.capacity))
+  return {
+    disk: (used / space.capacity) * 100,
+    capacity: space.capacity / 1024,
+    diskUsed: used / 1024,
+  }
+}
+
+function FileWorkspaceAction({ host, act, fileSpace }: { host: Host; act: ServerActions; fileSpace?: FileSpaceSample }) {
+  if (fileSpace?.error) {
+    return (
+      <div className="managementStatus fileWorkspaceError" title={fileSpace.error}>
+        <TriangleAlert className="danger" />
+        <span>
+          <strong>{t("Capacity unavailable")}</strong>
+          <small>{t(fileSpace.error)}</small>
+        </span>
+      </div>
+    )
+  }
+  return (
+    <button className="border cardWorkspaceAction" onClick={() => act.files(host)}>
+      <Folder />
+      {t("Files")}
+    </button>
+  )
+}
+
 function Inspector({
   host,
   close,
@@ -232,6 +363,8 @@ function Inspector({
   poll,
   edit,
   stat,
+  fileSpace,
+  region,
 }: {
   host: Host
   close: () => void
@@ -240,13 +373,22 @@ function Inspector({
   poll: boolean
   edit: (host: Host) => void
   stat?: Metric
+  fileSpace?: FileSpaceSample
+  region?: string
 }) {
   const [tab, setTab] = useState<Tab>(homePosition.tab)
   const { redact } = usePreferences()
   const name = displayName(host, redact)
-  const flag = redact === "none" && countryFlag(host.region ?? "")
-  const verified = host.auth !== "pending" && !!catalog.known[endpoint(host)]
+  const flag = redact === "none" && countryFlag(region ?? host.region ?? "")
+  const displayProtocol = host.protocol ?? "ssh"
+  const verified =
+    host.auth !== "pending" &&
+    (displayProtocol !== "ssh" || !!catalog.known[endpoint(host)])
   const missing = loginMissing(host, catalog.identities)
+  const fileStat =
+    fileProtocols.has(displayProtocol) && displayProtocol !== "ssh"
+      ? fileSpaceMetric(fileSpace) || (fileSpace?.error ? { error: "File capacity query failed" } : undefined)
+      : stat
   return (
     <aside className="inspector">
       <div className="inline managementInspectorHead">
@@ -275,12 +417,29 @@ function Inspector({
       </SlidingSegments>
       <div
         className="inspectBody"
-        key={JSON.stringify([tab, host.id, endpoint(host), catalog.known[endpoint(host)]])}
+        key={JSON.stringify([tab, host.id, displayProtocol, endpoint(host), catalog.known[endpoint(host)]])}
       >
         {tab === "Activity" ? (
           <Activity host={host.id} catalog={catalog} />
         ) : !verified || missing ? (
           <LoginButton host={host} act={act} edit={missing ? edit : undefined} />
+        ) : desktopProtocols.has(displayProtocol) ? (
+          <button className="border cardWorkspaceAction" onClick={() => act.desktop(host)}>
+            <MonitorIcon />
+            {t("Enter desktop")}
+          </button>
+        ) : fileProtocols.has(displayProtocol) && displayProtocol !== "ssh" ? (
+          fileStat?.disk != null ? (
+            <Ring
+              value={fileStat.disk}
+              title="DISK"
+              hint={usageHint(fileStat.capacity, fileStat.diskUsed, 1024, metricBytes)}
+            />
+          ) : (
+            <FileWorkspaceAction host={host} act={act} fileSpace={fileSpace} />
+          )
+        ) : displayProtocol !== "ssh" ? (
+          <p className="managementStatus muted">{t("This host has no source data for the selected protocol.")}</p>
         ) : poll ? (
           <MonitorPanel host={host} tab={tab} onContainer={act.container} background={stat} />
         ) : (
@@ -292,6 +451,12 @@ function Inspector({
           <Folder />
           {t("Files")}
         </button>
+        {protocolsForCategory(host, "desktop").length > 0 && (
+          <button className="border" onClick={() => act.desktop(host)}>
+            <MonitorIcon />
+            {t("Desktop")}
+          </button>
+        )}
         <button className="border" onClick={() => act.monitor(host)}>
           <ActivityIcon />
           {t("Monitor")}
@@ -307,22 +472,48 @@ function Inspector({
 
 function LiveCard({
   host,
+  protocol,
   act,
   stat,
   verified,
   poll,
   offline,
   edit,
+  fileSpace,
 }: {
   host: Host
+  protocol: Protocol
   act: ServerActions
   stat?: Metric
   verified: boolean
   poll: boolean
   offline?: string
   edit?: (host: Host) => void
+  fileSpace?: FileSpaceSample
 }) {
   if (!verified || edit) return <LoginButton host={host} act={act} edit={edit} />
+  if (desktopProtocols.has(protocol)) {
+    return (
+      <button className="border cardWorkspaceAction" onClick={() => act.desktop(host)}>
+        <MonitorIcon />
+        {t("Enter desktop")}
+      </button>
+    )
+  }
+  if (fileProtocols.has(protocol) && protocol !== "ssh") {
+    const fileStat = fileSpaceMetric(fileSpace)
+    if (fileStat?.disk != null)
+      return (
+        <Ring
+          value={fileStat.disk}
+          title="DISK"
+          hint={usageHint(fileStat.capacity, fileStat.diskUsed, 1024, metricBytes)}
+        />
+      )
+    return <FileWorkspaceAction host={host} act={act} fileSpace={fileSpace} />
+  }
+  if (protocol !== "ssh")
+    return <div className="managementStatus muted">{t("This host has no source data for the selected protocol.")}</div>
   if (!poll)
     return (
       <div className="managementStatus">
@@ -362,6 +553,19 @@ function LiveCard({
     </>
   )
 }
+
+// Metric streams update one host at a time. Keeping the card memoized avoids
+// repainting all other gauges when a single stream reports a new sample.
+const MemoLiveCard = memo(LiveCard, (previous, next) =>
+  previous.stat === next.stat &&
+  previous.protocol === next.protocol &&
+  previous.verified === next.verified &&
+  previous.poll === next.poll &&
+  previous.offline === next.offline &&
+  previous.fileSpace === next.fileSpace &&
+  previous.edit === next.edit &&
+  previous.act === next.act,
+)
 
 interface HomeProps extends HostSelection {
   hosts: Host[]
@@ -451,29 +655,40 @@ export function Home(props: HomeProps) {
   const { redact } = usePreferences()
   const { pick, context, selection, strip, overlay } = useHostSelection(hosts, props)
   const dedicated = useDedicatedMetrics(catalog.hosts, catalog.known)
+  const fileSpaces = useFileSpaces(hosts)
+  const regions = useResolvedRegions(hosts)
   const chosen = hosts.filter((h) => selection.has(h.id))
   const inspector = chosen.length === 1 ? chosen[0] : undefined
   const view = useCardWindow(hosts.length)
+  const animatedCards = useRef(new Set<string>())
+  const animation = useRef<gsap.core.Tween | undefined>(undefined)
   useLayoutEffect(() => {
     const grid = view.ref.current
     if (!grid || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
-    const cards = Array.from(grid.querySelectorAll<HTMLElement>(".server"))
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>(".server")).filter((card) => {
+      const id = card.dataset.host
+      return !!id && !animatedCards.current.has(id)
+    })
     if (!cards.length) return
-    const context = gsap.context(() => {
-      gsap.fromTo(
-        cards,
-        { autoAlpha: 0, y: 8 },
-        {
-          autoAlpha: 1,
-          y: 0,
-          duration: 0.28,
-          stagger: 0.018,
-          ease: "power2.out",
-          overwrite: "auto",
-        },
-      )
-    }, grid)
-    return () => context.revert()
+    cards.forEach((card) => {
+      if (card.dataset.host) animatedCards.current.add(card.dataset.host)
+    })
+    animation.current?.kill()
+    animation.current = gsap.fromTo(
+      cards,
+      { autoAlpha: 0, y: 8 },
+      {
+        autoAlpha: 1,
+        y: 0,
+        duration: 0.28,
+        stagger: 0.018,
+        ease: "power2.out",
+        overwrite: "auto",
+      },
+    )
+    return () => {
+      animation.current?.kill()
+    }
   }, [view.ref, view.start, view.end])
   useLayoutEffect(() => {
     if (!inspector) homePosition.tab = "Overview"
@@ -492,12 +707,27 @@ export function Home(props: HomeProps) {
             {hosts.slice(view.start, view.end).map((h, i) => {
               const label = displayName(h, redact)
               const name = label.toUpperCase()
-              const flag = redact !== "all" && countryFlag(h.region ?? "")
-              const verified = h.auth !== "pending" && !!catalog.known[endpoint(h)]
+              const region = h.region ?? regions[h.id] ?? ""
+              const flag = redact !== "all" && countryFlag(region)
+              const displayProtocol = h.protocol ?? "ssh"
+              const verified =
+                h.auth !== "pending" &&
+                (displayProtocol !== "ssh" || !!catalog.known[endpoint(h)])
               const missing = loginMissing(h, catalog.identities)
-              const live = poll || dedicated.has(h.id)
-              const m = verified && !missing && live ? (dedicated.get(h.id) ?? metrics[h.id]) : undefined
-              const state = cardState(verified && !missing && live, m)
+              const live = enabledProtocols(h).includes("ssh") && (poll || dedicated.has(h.id))
+              const fileSpace = fileSpaces[fileSpaceKey(h.id, displayProtocol)]
+              const fileMetric =
+                fileSpaceMetric(fileSpace) ||
+                (fileSpace?.error ? { error: "File capacity query failed" } : undefined)
+              const m = verified && !missing
+                ? (fileProtocols.has(displayProtocol) && displayProtocol !== "ssh"
+                    ? fileMetric
+                    : live
+                      ? (dedicated.get(h.id) ?? metrics[h.id])
+                      : undefined)
+                : undefined
+              const fileActive = fileProtocols.has(displayProtocol) && displayProtocol !== "ssh" && verified && !missing
+              const state = cardState(verified && !missing && (live || fileActive), m)
               const reason = m?.error && cardError(m.error, redact)
               const offline =
                 state === "bad" ? [t("Offline"), reason && t(reason)].filter(Boolean).join(" · ") : undefined
@@ -505,6 +735,7 @@ export function Home(props: HomeProps) {
                 <article
                   key={h.id}
                   data-index={view.start + i}
+                  data-host={h.id}
                   tabIndex={0}
                   aria-label={name}
                   aria-current={selection.has(h.id)}
@@ -527,12 +758,17 @@ export function Home(props: HomeProps) {
                   }}
                 >
                   <div className="cardHead">
+                    {flag && <span className="flag">{flag}</span>}
+                    <strong title={name}>{name}</strong>
+                    {displayProtocol !== "ssh" && (
+                      <span className="managementTag" title={t("Display protocol")}>
+                        {t(protocolNames[displayProtocol])}
+                      </span>
+                    )}
                     <i
                       className={"dot " + state}
                       title={offline || (state && t(state === "good" ? "Live" : "Connecting…"))}
                     />
-                    {flag && <span className="flag">{flag}</span>}
-                    <strong title={name}>{name}</strong>
                     {h.pinned && (
                       <span className="managementPin" title={pinStatus()}>
                         <Pin />
@@ -540,17 +776,43 @@ export function Home(props: HomeProps) {
                     )}
                     {m?.os && <SystemBadge metric={m} />}
                     <span className="grow" />
-                    <button
-                      className="icon"
-                      title={t("Open Terminal")}
-                      aria-label={t("Terminal")}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        act.open(h)
-                      }}
-                    >
-                      <Terminal />
-                    </button>
+                    {displayProtocol === "ssh" ? (
+                      <button
+                        className="icon"
+                        title={t("Open Terminal")}
+                        aria-label={t("Terminal")}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          act.open(h)
+                        }}
+                      >
+                        <Terminal />
+                      </button>
+                    ) : desktopProtocols.has(displayProtocol) ? (
+                      <button
+                        className="icon"
+                        title={t("Enter desktop")}
+                        aria-label={t("Desktop")}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          act.desktop(h)
+                        }}
+                      >
+                        <MonitorIcon />
+                      </button>
+                    ) : fileProtocols.has(displayProtocol) ? (
+                      <button
+                        className="icon"
+                        title={t("Files")}
+                        aria-label={t("Files")}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          act.files(h)
+                        }}
+                      >
+                        <Folder />
+                      </button>
+                    ) : null}
                     <button
                       className="icon"
                       title={t("Actions")}
@@ -565,14 +827,16 @@ export function Home(props: HomeProps) {
                     </button>
                   </div>
                   <div className="gauges" title={offline}>
-                    <LiveCard
+                    <MemoLiveCard
                       host={h}
+                      protocol={displayProtocol}
                       stat={m}
                       verified={verified}
                       act={act}
                       poll={live}
                       offline={offline}
                       edit={missing ? edit : undefined}
+                      fileSpace={fileSpace}
                     />
                   </div>
                 </article>
@@ -591,6 +855,8 @@ export function Home(props: HomeProps) {
           catalog={catalog}
           poll={poll || dedicated.has(inspector.id)}
           stat={dedicated.get(inspector.id) ?? metrics[inspector.id]}
+          fileSpace={fileSpaces[fileSpaceKey(inspector.id, inspector.protocol ?? "ssh")]}
+          region={inspector.region ?? regions[inspector.id]}
           close={() => select([])}
         />
       )}

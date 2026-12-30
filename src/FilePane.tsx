@@ -42,7 +42,7 @@ import { call, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { afterReadError, toggleHiddenShortcut, type DirectoryView } from "./filePaneModel"
 import { hostPort, matchesHost } from "./managementModel"
-import { countryFlag, endpoint, type Host, type Identity } from "./model"
+import { countryFlag, endpoint, type Host, type Identity, type Protocol } from "./model"
 import { displayName, setPreference, usePreferences } from "./preferences"
 import { copyFilePaths, openLocal, revealLocal } from "./fileNative"
 import {
@@ -50,6 +50,7 @@ import {
   child,
   crumbs,
   emptyHistory,
+  initialRemoteFolder,
   listedFolder,
   loginOptions,
   sameFolder,
@@ -82,6 +83,7 @@ import {
 
 export type FilesProps = {
   host: string
+  protocol?: Protocol
   hosts: Host[]
   identities: Identity[]
   known: Record<string, string>
@@ -240,12 +242,19 @@ function SourcePicker({
 
 export function FilePane(props: Props) {
   const { host, index, targets, hosts, enable } = props
+  const startPath = useCallback(
+    (id: string) => {
+      const target = hosts.find((item) => item.id === id)
+      return target ? initialRemoteFolder(target) : ""
+    },
+    [hosts],
+  )
   const table = useTableLayout()
   const [generation, restart] = useState(0)
   const [connection, setConnection] = useState<FileLocation | undefined>(() => {
     if (!index) return { host: null, path: "" }
     const binding = targets.get(host)
-    return binding ? { host, path: "", binding } : undefined
+    return binding ? { host, path: startPath(host), binding, protocol: binding.protocol } : undefined
   })
   const [warning, setWarning] = useState(index && !connection ? serverChanged : "")
   const [approved, setApproved] = useState<{
@@ -281,7 +290,7 @@ export function FilePane(props: Props) {
       reject()
       return
     }
-    setConnection({ host: approved.id, path: "", binding })
+    setConnection({ host: approved.id, path: startPath(approved.id), binding, protocol: binding.protocol })
     setApproved(undefined)
   }, [approved, invalid, hosts, targets, reject])
   useLayoutEffect(
@@ -316,6 +325,7 @@ export function FilePane(props: Props) {
       username: target.username,
       pin: targets.get(id)?.fingerprint,
       login: loginOptions(target),
+      protocol: target.protocol,
     }
     enable(target, () => {
       if (request === attempt.current) setApproved(choice)
@@ -663,7 +673,7 @@ function FileBrowser({
     if (folder) {
       const path = item ? child(folder, item.name) : folder.path
       if (!source) add("Show in file manager", <FolderOpen />, () => void revealLocal(path).catch(report))
-      else if (server && (!item || (item.dir && !item.link)))
+      else if (server?.protocol === "ssh" && (!item || (item.dir && !item.link)))
         add("Open Terminal Here", <SquareTerminal />, () => {
           if (/\p{Cc}/u.test(path)) report(t("This path contains control characters."))
           else openTerminal(server, path, folder.binding?.account)

@@ -24,7 +24,7 @@ fn definitions() -> &'static [Value] {
         });
         let protocol = json!({
             "type":"string",
-            "enum":["ssh","telnet","vnc","rdp","ftp","smb","webdav","nfs"],
+            "enum":["ssh","telnet","serial","vnc","rdp","ftp","smb","webdav","nfs"],
             "default":"ssh",
             "description":"Default route used when opening a terminal or Files workspace. SSH includes SFTP."
         });

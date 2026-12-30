@@ -3,6 +3,7 @@
 export type AuditHost = {
   id: string
   name: string
+  protocol?: string
   status: string
   exitCode: number | null
   elapsedMs: number

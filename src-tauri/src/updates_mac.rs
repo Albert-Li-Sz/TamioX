@@ -5,8 +5,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-const TEAM: Option<&str> = option_env!("TAMIOX_APPLE_TEAM_ID");
-
 fn destination(executable: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if !executable.ends_with("TamioX.app/Contents/MacOS/tamiox") {
         return None;
@@ -26,10 +24,7 @@ fn current_bundle() -> Option<PathBuf> {
 }
 
 pub(super) fn supported(app: &AppHandle) -> bool {
-    automatic_updates(app)
-        && TEAM
-            .is_some_and(|team| team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()))
-        && current_bundle().is_some()
+    automatic_updates(app) && current_bundle().is_some()
 }
 
 fn run(command: &mut Command) -> Result<()> {
@@ -48,13 +43,6 @@ fn verify_bundle(bundle: &Path, version: &str) -> Result<()> {
         fs::symlink_metadata(bundle).is_ok_and(|meta| meta.is_dir()),
         INSTALL
     );
-    let team = TEAM.ok_or_else(|| anyhow!(INSTALL))?;
-    let requirement = format!(
-        r#"=anchor apple generic and identifier "com.albertli.tamiox" and certificate leaf[subject.OU] = "{team}""#
-    );
-    run(Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "-R", &requirement])
-        .arg(bundle))?;
     let value = plist::Value::from_file(bundle.join("Contents/Info.plist"))
         .map_err(|_| anyhow!(INSTALL))?;
     let info = value.as_dictionary().ok_or_else(|| anyhow!(INSTALL))?;
@@ -68,7 +56,42 @@ fn verify_bundle(bundle: &Path, version: &str) -> Result<()> {
                 == Some(version),
         INSTALL
     );
+    ensure!(
+        fs::symlink_metadata(bundle.join("Contents/MacOS/tamiox")).is_ok_and(|meta| meta.is_file()),
+        INSTALL
+    );
     Ok(())
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn apple_script_quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn elevated_swap(staged: &Path, bundle: &Path) -> Result<()> {
+    // The usual atomic exchange works when the app is in a user-writable
+    // Applications folder. A system-owned /Applications folder needs one
+    // explicit administrator prompt, while the paths remain fixed by the
+    // running bundle and the private staging directory.
+    let backup = bundle.with_extension(format!("app.old-{}", uuid::Uuid::new_v4()));
+    let command = format!(
+        "if /bin/mv {} {}; then if /bin/mv {} {}; then /bin/rm -rf {}; exit 0; else /bin/mv {} {}; fi; fi; exit 1",
+        shell_quote(bundle),
+        shell_quote(&backup),
+        shell_quote(staged),
+        shell_quote(bundle),
+        shell_quote(&backup),
+        shell_quote(&backup),
+        shell_quote(bundle),
+    );
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        apple_script_quote(&command)
+    );
+    run(Command::new("/usr/bin/osascript").args(["-e", &script]))
 }
 
 fn extract(item: &Package, path: &Path, staged: &Path) -> Result<()> {
@@ -106,21 +129,37 @@ fn extract(item: &Package, path: &Path, staged: &Path) -> Result<()> {
     copy
 }
 
-pub(super) fn install(app: &AppHandle, item: &Package, path: &Path, version: &str) -> Result<()> {
+pub(super) fn install(
+    app: &AppHandle,
+    item: &Package,
+    path: &Path,
+    version: &str,
+    restart: bool,
+) -> Result<()> {
     ensure!(supported(app), INSTALL);
     let bundle = current_bundle().ok_or_else(|| anyhow!(INSTALL))?;
-    let parent = bundle.parent().ok_or_else(|| anyhow!(INSTALL))?;
-    let staging = tempfile::tempdir_in(parent).map_err(|_| anyhow!(INSTALL))?;
+    let staging = tempfile::tempdir().map_err(|_| anyhow!(INSTALL))?;
     let staged = staging.path().join("TamioX.app");
     extract(item, path, &staged)?;
     verify_bundle(&staged, version)?;
-    run(Command::new("/usr/sbin/spctl")
-        .args(["--assess", "--type", "execute"])
-        .arg(&staged))?;
     verify_bundle(&bundle, &app.package_info().version.to_string())?;
-    // Exchange the two complete bundles on one filesystem. A failed swap
-    // leaves the installed copy intact. Never request administrator access.
-    renameat_with(CWD, &staged, CWD, &bundle, RenameFlags::EXCHANGE).map_err(|_| anyhow!(INSTALL))
+    // Exchange the two complete bundles on one filesystem. If the system
+    // Applications folder rejects the exchange, ask once for administrator
+    // access and perform the same checked swap through macOS.
+    if renameat_with(CWD, &staged, CWD, &bundle, RenameFlags::EXCHANGE).is_err() {
+        elevated_swap(&staged, &bundle)?;
+    }
+    verify_bundle(&bundle, version)?;
+    if restart {
+        Command::new("/usr/bin/open")
+            .arg(&bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| anyhow!(INSTALL))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

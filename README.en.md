@@ -1,75 +1,61 @@
-# TamioX
+<div align="center">
+  <img src="src-tauri/icons/128x128.png" width="112" alt="TamioX">
+  <h1>TamioX</h1>
+  <p>One cross-platform workspace for remote connections</p>
+  <p>
+    <a href="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml"><img src="https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml/badge.svg" alt="Desktop build"></a>
+    <a href="https://github.com/Albert-Li-Sz/TamioX/releases"><img src="https://img.shields.io/github/v/tag/Albert-Li-Sz/TamioX?sort=semver" alt="Latest tag"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-7cf7c5" alt="License"></a>
+  </p>
+  <p><a href="https://albert-li-sz.github.io/TamioX/">Website</a> · <a href="https://albert-li-sz.github.io/TamioX/download.html">Downloads</a> · <a href="https://albert-li-sz.github.io/TamioX/guide.html">User guide</a> · <a href="README.md">简体中文</a></p>
+</div>
 
-![TamioX](src-tauri/icons/128x128.png)
-
-A cross-platform server workspace. Connect, observe and audit servers on macOS, Windows and Linux from one Tauri 2, Rust and React codebase.
-
-[![Desktop](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml/badge.svg)](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml)
-[![Latest tag](https://img.shields.io/github/v/tag/Albert-Li-Sz/TamioX?sort=semver)](https://github.com/Albert-Li-Sz/TamioX/tags)
-[![License](https://img.shields.io/badge/license-MITNC--1.1-7cf7c5)](LICENSE)
-
-**[Website](https://albert-li-sz.github.io/TamioX/)** · **[Downloads](https://github.com/Albert-Li-Sz/TamioX/releases)** · **[User guide](docs/guide.en.md)** · **[简体中文](README.md)**
-
-## Why TamioX
-
-TamioX brings terminals, files, monitoring, port forwarding and MCP audit into one desktop workspace. It is an independent cross-platform port based on [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3), preserving Tamio's information density and pixel scale while keeping one maintainable codebase.
+TamioX puts terminals, files, desktops, monitoring, port forwarding and MCP audit into one desktop workspace built with Tauri 2, Rust and React for macOS, Windows and Linux.
 
 ## Capabilities
 
-- **Connections** Per-host capabilities for SSH + SFTP, Telnet, VNC, RDP, FTP, SMB, WebDAV and NFS. SSH remains the Linux server default
-- **Workspace** terminals, host metrics, process and container views, two-pane transfers, snippets and port forwarding
-- **Automation** MCP tools, explicit approvals, once / timed / permanent grants and revocation
-- **Audit** encrypted local records, conversation identity, redacted output, authorization traceability and chain verification
-- **Migration** import from Tamio, OpenSSH configuration or encrypted sync files
-- **Platforms** Windows MSI, macOS DMG, Linux AppImage and DEB
+- **Terminal** SSH, Telnet and serial. SSH and SFTP share one host profile.
+- **Files** SFTP, FTP, SMB, WebDAV and NFS. File sessions open only the file manager.
+- **Desktop** VNC and RDP. Desktop sessions open only the desktop window.
+- **Monitoring** SSH system information with CPU, memory and disk status on host cards.
+- **Host profiles** Reuse one address while keeping each enabled protocol’s port, folder, credentials and protocol fields independent. Device presets are tags. The default protocol controls the card connection button.
+- **MCP and audit** Codex and Google Antigravity skill setup, explicit authorization, redacted output, encrypted local storage and audit integrity checks.
 
-The server editor lets you change enabled connection methods at any time. The default method controls which route opens from terminal or Files actions, while the capability list stays with the host for future workspace adapters. Current release builds report adapter status for SMB, VNC and RDP instead of pretending to connect.
+## Direct downloads
 
-## Install
+These links point to the v0.7.1 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
 
-Choose a package from [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases). Official release manifests include SHA-256 checksums and an independent Ed25519 signature.
+| Platform | Package |
+| --- | --- |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_amd64.deb) |
 
-| Platform | Package | Install |
-| --- | --- | --- |
-| Windows | `.msi` | Run the installer |
-| macOS | `.dmg` | Drag TamioX to Applications |
-| Linux | `.AppImage` | `chmod +x TamioX_*.AppImage && ./TamioX_*.AppImage` |
-| Debian / Ubuntu | `.deb` | `sudo apt install ./TamioX_*.deb` |
-
-## Develop
+## Development, testing and packaging
 
 Requirements are Node.js 24, npm and stable Rust.
 
 ```sh
 npm ci
-npm run build
-npm run desktop
-```
-
-Run the complete verification suite before submitting a change.
-
-```sh
 npm test
 node scripts/check-i18n.mjs
 node scripts/third-party-notices.mjs --check
+npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-## Documentation
+Desktop development and packaging are documented in [`docs/desktop.md`](docs/desktop.md). Run `python3 scripts/test-loopback.py` for the SSH/SFTP loopback check. GitHub Actions builds Windows MSI, macOS DMG, Linux AppImage and Linux DEB release artifacts.
 
-- [User guide](docs/guide.en.md)
-- [使用指南](docs/guide.zh-CN.md)
-- [Desktop development and packaging](docs/desktop.md)
-- [Feature parity](docs/parity.md)
-- [Product design](docs/product-design.md)
-- [Changelog](CHANGELOG.md)
+## Security
 
-## Security boundary
+Credentials and audit records live in a local encrypted vault. TamioX verifies host fingerprints before sending credentials, requires explicit MCP approval by default and records the protocol and authorization source. The updater verifies release signatures and file hashes before installation. There is no iCloud-specific sync entry. Cross-platform encrypted sync uses a folder chosen by the user.
 
-Credentials and audit records live in a local encrypted vault. TamioX verifies host fingerprints before sending credentials, requires explicit approval for MCP tools by default, and redacts audit output. Export an encrypted backup before upgrading and verify release manifests in production.
+## Changelog
+
+See [`CHANGELOG.md`](CHANGELOG.md) and the [Pages release notes](https://github.com/Albert-Li-Sz/TamioX/releases).
 
 ## License
 
-New TamioX code is released under [MITNC-1.1](LICENSE). Tamio material keeps its original license in [LICENSE-Tamio](LICENSE-Tamio). Third-party notices and resources are listed in [src/licenses](src/licenses).
+New TamioX code uses [MITNC-1.1](LICENSE). Original Tamio and third-party licenses are collected under [`src/licenses`](src/licenses), including [`Tamio-LICENSE.txt`](src/licenses/Tamio-LICENSE.txt) and [`third-party.txt`](src/licenses/third-party.txt).

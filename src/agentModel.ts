@@ -5,7 +5,7 @@ export type Step = NonNullable<Catalog["activity"]>[number] & {
   taskTime?: number
   priorHosts?: [string, string][]
 }
-export type SkillClient = "claude" | "codex"
+export type SkillClient = "codex" | "antigravity"
 
 export function approvalSeconds(deadline: number, now: number) {
   return Math.max(0, Math.ceil((deadline - now) / 1000))
@@ -15,13 +15,19 @@ export function mcpConfig(executable: string, client: SkillClient) {
   const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(executable)
   // PowerShell and POSIX shells escape a literal single quote differently.
   const quoted = "'" + executable.replaceAll("'", windows ? "''" : "'\\''") + "'"
-  const claude = "claude mcp add tamiox -- " + quoted + " --mcp"
   const codex = "[mcp_servers.tamiox]\ncommand = " + JSON.stringify(executable) + '\nargs = ["--mcp"]'
+  const antigravity = JSON.stringify(
+    { mcpServers: { tamiox: { command: executable, args: ["--mcp"] } } },
+    null,
+    2,
+  )
   const command = (windows ? "& " : "") + quoted + " --install-skill " + client
   const guide = (windows ? "& " : "") + quoted + " --print-skill"
-  const skill = "~/." + client + "/skills/tamiox/SKILL.md"
+  const skill = client === "antigravity"
+    ? "~/.gemini/config/skills/tamiox/SKILL.md"
+    : "~/.codex/skills/tamiox/SKILL.md"
   const config = JSON.stringify({ command: executable, args: ["--mcp"] }, null, 2)
-  return { windows, claude, codex, command, guide, skill, config }
+  return { windows, codex, antigravity, command, guide, skill, config }
 }
 
 // Render control characters literally so client-supplied labels and commands

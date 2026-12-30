@@ -2,9 +2,10 @@
 fn layered_icon() {
     use std::{env, fs, path::Path, process::Command};
 
-    // Tamio's Icon Composer layers are covered by LICENSE-Tamio. Keep the
+    // Tamio's Icon Composer layers are covered by src/licenses/Tamio-LICENSE.txt. Keep the
     // ordinary ICNS in the bundle for older macOS and command-line-only builds.
     println!("cargo:rerun-if-changed=icons/TamioX.icon");
+    println!("cargo:rerun-if-changed=../src/licenses/Tamio-LICENSE.txt");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     let resources = Path::new("target/layered-icon");
     fs::create_dir_all(resources).expect("create the macOS icon resource directory");

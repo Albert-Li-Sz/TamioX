@@ -1,4 +1,4 @@
-import type { Host, Identity } from "./model"
+import type { Host, Identity, Protocol } from "./model"
 
 const fileProtocols = new Set(["ssh", "ftp", "smb", "webdav", "nfs"])
 
@@ -16,15 +16,30 @@ const connectionOptions = Symbol("connectionOptions")
 const eligibleAccounts = Symbol("eligibleAccounts")
 export function loginOptions(host: Host) {
   const protocol = defaultProtocol(host)
+  const profile = host.connections?.find((connection) => connection.protocol === protocol)
   return JSON.stringify([
     protocol,
     host.address,
+    profile?.port,
+    profile?.folder,
+    profile?.webdavScheme,
+    profile?.workgroup,
     host.auth,
     host.identity,
     host.proxy,
     host.agentSocket,
     host.agentKey,
   ])
+}
+
+// Generic file servers expose the configured start folder as a virtual path.
+// SMB and NFS already map their configured share/export to "/" on the client.
+export function initialRemoteFolder(host: Host) {
+  const protocol = defaultProtocol(host)
+  if (protocol !== "ftp" && protocol !== "webdav") return ""
+  const folder = host.folder?.trim() ?? ""
+  if (!folder || folder === "/") return ""
+  return folder.startsWith("/") ? folder : `/${folder}`
 }
 
 // A server username overrides the identity's default. Otherwise each enabled
@@ -53,6 +68,7 @@ export type Binding = {
   fingerprint: string
   session?: string
   account?: string
+  protocol?: Protocol
 }
 export type TerminalDirectory = { path: string; serial: number; account?: string }
 export type FileLocation =
@@ -61,6 +77,7 @@ export type FileLocation =
       host: string
       path: string
       binding: Binding
+      protocol?: Protocol
     }
 export type VerifiedTargets = ReadonlyMap<string, Binding>
 
@@ -82,14 +99,16 @@ export function fileTargets(
     if (!fingerprint) continue
     const accounts = loginAccounts(host, identities)
     if (!accounts.size) continue
-    targets.set(host.id, {
+    const target: Binding = {
       host: host.id,
       endpoint: key,
       username: host.username,
       fingerprint,
       [connectionOptions]: loginOptions(host),
       [eligibleAccounts]: accounts,
-    })
+    }
+    if (protocol !== "ssh") target.protocol = protocol
+    targets.set(host.id, target)
   }
   return targets
 }
@@ -101,7 +120,8 @@ export function sameServer(a?: Binding, b?: Binding) {
     a.host === b.host &&
     a.endpoint === b.endpoint &&
     a.username === b.username &&
-    a.fingerprint === b.fingerprint
+    a.fingerprint === b.fingerprint &&
+    (a.protocol === b.protocol || (!a.protocol && !b.protocol))
   )
 }
 

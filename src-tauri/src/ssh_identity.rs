@@ -309,6 +309,21 @@ fn credential(vault: &Vault, id: &str, auth: &Auth, socket: &str) -> Result<Cred
         .unwrap_or_default())
 }
 
+fn protocol_credential(
+    vault: &Vault,
+    host: &Host,
+    auth: &Auth,
+    socket: &str,
+) -> Result<Credential> {
+    if host.protocol == crate::store::Protocol::Ssh {
+        return credential(vault, &host.id, auth, socket);
+    }
+    let key = format!("{}::protocol::{:?}", host.id, host.protocol);
+    Ok(available_credential(vault, &key, auth, socket)?
+        .cloned()
+        .unwrap_or_default())
+}
+
 impl Vault {
     // The editor can supply a server username later. It needs the same ordered
     // list and device permissions as login, without copying credentials to IPC.
@@ -383,7 +398,18 @@ impl Login {
     }
 
     pub(crate) fn from_vault(vault: &Vault, id: &str) -> Result<Self> {
-        let mut host = vault.host(id)?.clone();
+        Self::from_host(vault, vault.host(id)?.clone())
+    }
+
+    pub(crate) fn from_vault_protocol(
+        vault: &Vault,
+        id: &str,
+        protocol: crate::store::Protocol,
+    ) -> Result<Self> {
+        Self::from_host(vault, vault.host(id)?.for_protocol(protocol))
+    }
+
+    fn from_host(vault: &Vault, mut host: Host) -> Result<Self> {
         ensure!(
             proxy_permitted(vault, &host),
             "Review and approve the proxy command on this device first."
@@ -422,7 +448,7 @@ impl Login {
                 );
                 Credential::default()
             }
-            _ => credential(vault, id, &host.auth, &host.agent_socket)?,
+            _ => protocol_credential(vault, &host, &host.auth, &host.agent_socket)?,
         };
         let pin = vault.catalog.known.get(&host.endpoint()).cloned();
         if let Some(fp) = &pin {

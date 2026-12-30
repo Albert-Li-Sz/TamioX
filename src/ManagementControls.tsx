@@ -27,6 +27,7 @@ type MenuEvent = MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>
 export interface ServerActions {
   open: (host: Host) => void
   files: (host: Host) => void
+  desktop: (host: Host) => void
   monitor: (host: Host) => void
   container: MonitorProps["onContainer"]
   more: (host: Host, event: MenuEvent) => void

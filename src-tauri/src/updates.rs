@@ -32,7 +32,7 @@ const UPDATE_KEY: Option<&str> = option_env!("TAMIOX_UPDATE_PUBLIC_KEY");
 const SIGNATURE: &str = "The update signature is missing or invalid.";
 #[cfg(target_os = "macos")]
 const INSTALL: &str =
-    "Could not install this update. Open the verified disk image to install it manually.";
+    "Could not install this update. Check the Applications folder permissions and try again.";
 #[cfg(any(target_os = "linux", windows))]
 const PREPARE: &str =
     "Could not prepare this update for installation. Check your permissions and try again.";
@@ -623,7 +623,7 @@ pub async fn update_status(app: AppHandle) -> Reply<Status> {
         let release = center.lock()?.clone();
         let can_install = packages(std::env::consts::OS, std::env::consts::ARCH, false)
             .iter()
-            .any(|(format, _)| *format != Format::Dmg && can_install(&app, *format));
+            .any(|(format, _)| can_install(&app, *format));
         #[cfg(any(windows, target_os = "linux"))]
         let outcome = automatic_updates(&app).then(handoff::take_result).flatten();
         #[cfg(target_os = "macos")]
@@ -667,8 +667,7 @@ pub async fn check_for_updates(app: AppHandle) -> Reply<Option<Update>> {
             }
             let dir = cache_dir(&app)?;
             for item in &mut update.packages {
-                item.can_install =
-                    item.format != Format::Dmg && update.signed && can_install(&app, item.format);
+                item.can_install = update.signed && can_install(&app, item.format);
                 item.ready = item.verified(&dir.join(&item.name)).is_ok();
             }
         }
@@ -776,11 +775,9 @@ pub async fn install_update_on_quit(
         }
         #[cfg(target_os = "macos")]
         {
-            ensure!(
-                update.can_install_on_quit && !restart.unwrap_or(false),
-                MANUAL
-            );
-            let result = mac_install::install(&app, item, &path, &update.version);
+            ensure!(update.can_install_on_quit, MANUAL);
+            let result =
+                mac_install::install(&app, item, &path, &update.version, restart.unwrap_or(false));
             if result.is_err() {
                 let ready = item.verified(&path).is_ok();
                 package(&mut active, &name)?.1.ready = ready;
