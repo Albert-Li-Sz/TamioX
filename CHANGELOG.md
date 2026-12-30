@@ -5,6 +5,8 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
 
 - **Choose when to install an update.** Eligible Windows and Linux installations can update and restart, install on quit or remind you later. Automatic execution requires a separate opt-in, even if background downloads are already enabled.

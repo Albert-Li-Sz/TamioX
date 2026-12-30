@@ -17,9 +17,9 @@
 
 TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的独立桌面移植版。单击「概览」卡片查看进程和容器，双击打开 SSH 终端，切到「文件」即可通过 SFTP 传输目录。三个平台共用 Tauri 2、Rust 和 React 代码。
 
-> **[下载 TamioX v0.4.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.4.0)**　新增 SSH 配置变更对比、加密库恢复和 Kitty 终端图像。关闭文件页后传输可在后台继续。
+> **[下载 TamioX v0.5.0](https://github.com/Albert-Li-Sz/TamioX/releases/tag/v0.5.0)**　新增 MCP 审计页和更新签名验证。Windows 和 Linux 用户可选择安装时机。
 
-**升级前请导出加密备份，并检查服务器启动片段。** v0.4.0 每次成功重连 SSH 都会再次执行已启用的片段，包括自动重连。只应运行一次的命令请先解除关联。
+**升级前请导出加密备份，并检查服务器启动片段。** 从 v0.4.0 及更早版本升级需手动安装一次。每次成功重连 SSH 都会再次执行已启用的片段，包括自动重连。只应运行一次的命令请先解除关联。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/zh-dark.png">
@@ -30,7 +30,7 @@ TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的�
 
 ## 下载与安装
 
-- **正式版**　从 [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest) 的 **Assets** 下载安装包，可用同页的 `SHA256SUMS` 核对文件。
+- **正式版**　从 [GitHub Releases](https://github.com/Albert-Li-Sz/TamioX/releases/latest) 的 **Assets** 下载安装包，可用同页的 `SHA256SUMS` 核对文件。项目使用 Ed25519 为这份清单签名，签名文件为 `SHA256SUMS.sig`。
 - **未发布版**　在 [Desktop](https://github.com/Albert-Li-Sz/TamioX/actions/workflows/desktop.yml?query=branch%3Amain) 中打开 `main` 上对应提交的成功构建，在 **Artifacts** 下载。构建包可能沿用正式版版本号，请按提交区分。默认使用同一系统账户下的 TamioX 保险库，试用前请导出加密备份。
 
 | 平台 | 格式 | 安装方式 |
@@ -40,7 +40,7 @@ TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的�
 | Linux x64 | AppImage | 在下载目录执行 `chmod +x TamioX_*.AppImage`，然后打开文件。 |
 | Debian / Ubuntu x64 | DEB | 在下载目录执行 `sudo apt install ./TamioX_*.deb`。 |
 
-**macOS 首次打开**　v0.2.0 修复了 v0.1.0 的签名不完整问题。若旧版提示「已损坏」，请从新 DMG 替换「应用程序」中的旧副本。v0.4.0 使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先核对文件和来源，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 使用「系统设置 → 隐私与安全性 → 仍要打开」。如果新副本仍提示已损坏，请停止使用。
+**macOS 首次打开**　v0.2.0 修复了 v0.1.0 的签名不完整问题。若旧版提示「已损坏」，请从新 DMG 替换「应用程序」中的旧副本。v0.5.0 使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先核对文件和来源，再按 [Apple 指引](https://support.apple.com/zh-cn/102445) 使用「系统设置 → 隐私与安全性 → 仍要打开」。如果新副本仍提示已损坏，请停止使用。
 
 ## 连接或迁移服务器
 
@@ -60,9 +60,9 @@ TamioX 是基于 [Tamio 0.3.3](https://github.com/missuo/tamio/tree/v0.3.3) 的�
 | 双栏 SFTP | 两栏均可连接本地或远端，支持服务器间复制、目录跟随、冲突处理、传输进度、取消和重试。涉及远端的同名目录复制选「替换」会保留目标独有的文件，纯本地目录替换会移除原内容。拖出远端文件前先「准备拖出到本地」。本地删除移入废纸篓，远端删除无法撤销。 |
 | 监控与托盘 | 通过 SSH 查看 Linux 和 macOS 主机的 CPU、内存、磁盘、负载与流量。确认后可终止进程或启停 Docker 容器。支持查看日志、进入容器终端、固定服务器到菜单栏或托盘。关闭实时状态后，已固定的服务器和独立监控页仍会采样。 |
 | 端口转发 | 建立本地或远程 TCP 转发，监听回环地址。支持自动分配端口和重试。关闭终端不影响转发，删除服务器后保留停用的规则，重新指定服务器即可再次启动。 |
-| 更新 | 在「设置 → 关于」检查 GitHub 正式版。新装发行构建默认每日检查，后台下载可选。v0.4.0 核验 SHA-256 后仍需手动安装。 |
+| 更新 | 在「设置 → 关于」检查 GitHub 正式版。新装发行构建默认每日检查，后台下载可选。v0.5.0 起，正式版会验证更新清单签名并核对安装包的 SHA-256。 |
 
-### 开发版新增功能（尚未发布）
+### v0.5.0 新增功能
 
 - **[选择更新安装时机](docs/guide.zh-CN.md#检查更新)**　带项目更新公钥的 Windows 和 Linux 构建可在验证签名后选择立即更新并重启、退出时安装或稍后提醒。自动执行默认关闭。更新前会等待传输和命令结束，断开会话或转发前会请你确认。macOS 继续手动安装 DMG。
 - **[追溯 MCP 操作与授权](docs/guide.zh-CN.md#mcp-审计)**　按任务和服务器核对命令、授权依据及脱敏结果，筛选后导出。审计记录在本机加密保存，可单独选择加密备份。默认保留输出 90 天、操作与授权记录 365 天，容量上限为 1 GiB，均可调整。

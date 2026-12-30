@@ -1,9 +1,8 @@
 # TamioX updates and MCP audit
 
-This guide covers the development build. The installation preferences and
-MCP audit page are **unreleased**. See the [installation guide](../README.en.md#download-and-install)
-for the current release or the [Chinese desktop guide](guide.zh-CN.md) for
-the full set of desktop features.
+This guide covers TamioX v0.5.0. See the [installation guide](../README.en.md#download-and-install)
+for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
+for the full set of desktop features.
 
 ## Install updates
 

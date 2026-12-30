@@ -1,8 +1,8 @@
 # TamioX 桌面使用指南
 
-本指南跟随开发版更新。独立的 MCP 审计页和新的更新安装选项尚未发布。正式版用户可查阅 [v0.4.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/guide.zh-CN.md)或 [v0.3.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/docs/guide.zh-CN.md)。各平台的安装方法见[下载与安装](../README.md#下载与安装)。如果你使用 v0.2.0，请先在旧版「设置 → 加密备份」导出备份，再安装新版本。
+本指南适用于 TamioX v0.5.0。旧版用户可查阅 [v0.4.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/guide.zh-CN.md)或 [v0.3.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/docs/guide.zh-CN.md)。各平台的安装方法见[下载与安装](../README.md#下载与安装)。如果你使用 v0.2.0，请先在旧版「设置 → 加密备份」导出备份，再安装新版本。
 
-> **先检查启动片段。** 在 v0.4.0 中，SSH 每次成功重连都会再次执行已启用的启动片段。进入容器或查看容器日志前，宿主机也会执行它。对只能执行一次的命令，请在服务器的「高级 → 启动时执行片段」里取消关联。
+> **先检查启动片段。** SSH 每次成功重连都会再次执行已启用的启动片段。进入容器或查看容器日志前，宿主机也会执行它。对只能执行一次的命令，请在服务器的「高级 → 启动时执行片段」里取消关联。
 
 在「设置 → 通用 → 语言」切换到简体中文，或用「搜索设置」查找选项。与原版 Tamio 0.3.3 的差异见[桌面功能对照](parity.md)。
 
