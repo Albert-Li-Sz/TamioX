@@ -23,13 +23,13 @@ TamioX puts terminals, files, desktops, monitoring, port forwarding and MCP audi
 
 ## Direct downloads
 
-These links point to the v0.7.1 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
+These links point to the v0.7.2 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
 
 | Platform | Package |
 | --- | --- |
-| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_x64_en-US.msi) |
-| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_aarch64.dmg) |
-| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.1/TamioX_0.7.1_amd64.deb) |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.2/TamioX_0.7.2_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.2/TamioX_0.7.2_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.2/TamioX_0.7.2_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.7.2/TamioX_0.7.2_amd64.deb) |
 
 ## Development, testing and packaging
 

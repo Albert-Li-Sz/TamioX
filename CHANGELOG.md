@@ -6,6 +6,20 @@
 
 暂无计划外变更。
 
+## 0.7.2 — 2026-12-31
+
+### Added
+
+- **Linux 分发验证** 将串口依赖纳入 Ubuntu 构建环境，覆盖 Linux 的 Rust 测试和安装包验证。
+
+### Changed
+
+- **发布包链接** README、Pages 和桌面文档统一指向 v0.7.2。
+
+### Fixed
+
+- **Ubuntu 串口依赖** 安装 `libudev-dev`，修复 `libudev-sys` 在 GitHub Actions 中找不到 `libudev.pc` 导致的构建失败。
+
 ## 0.7.1 — 2026-12-31
 
 ### Added
