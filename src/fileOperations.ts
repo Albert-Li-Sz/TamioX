@@ -10,7 +10,15 @@ export function sessionRejected(error: unknown) {
 const connectionOptions = Symbol("connectionOptions")
 const eligibleAccounts = Symbol("eligibleAccounts")
 export function loginOptions(host: Host) {
-  return JSON.stringify([host.address, host.auth, host.identity, host.proxy, host.agentSocket, host.agentKey])
+  return JSON.stringify([
+    host.protocol ?? "ssh",
+    host.address,
+    host.auth,
+    host.identity,
+    host.proxy,
+    host.agentSocket,
+    host.agentKey,
+  ])
 }
 
 // A server username overrides the identity's default. Otherwise each enabled

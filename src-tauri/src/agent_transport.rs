@@ -228,13 +228,11 @@ fn origin(pid: u32) -> Result<Origin> {
     let Some(source) = path.to_str().filter(|s| super::label(s)) else {
         return Ok(Origin::default());
     };
-    // A generic interpreter can execute unrelated scripts. Its executable
-    // alone does not identify a client well enough to remember a grant.
-    let fingerprint = if reusable(&path) {
-        fingerprint(&path).ok()
-    } else {
-        None
-    };
+    // Generic interpreters cannot provide a binary fingerprint for the script
+    // that launched them. They still receive an explicit, path-scoped grant so
+    // the user can choose once, one hour or permanent access. A later client
+    // version with a real executable fingerprint supersedes this weaker grant.
+    let fingerprint = grant_fingerprint(&path, source);
     Ok(Origin {
         source: display_path(source),
         fingerprint,
@@ -282,6 +280,14 @@ fn reusable(path: &Path) -> bool {
                 | "init"
         )
         && !name.starts_with("python")
+}
+
+fn grant_fingerprint(path: &Path, source: &str) -> Option<String> {
+    if reusable(path) {
+        fingerprint(path).ok()
+    } else {
+        Some(format!("path:{}", digest(source.as_bytes())))
+    }
 }
 
 fn display_path(path: &str) -> String {
@@ -611,7 +617,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generic_programs_cannot_identify_a_persistent_client() {
+    fn generic_programs_use_path_scoped_grants() {
         for path in [
             "bash",
             "cmd.exe",
@@ -621,6 +627,9 @@ mod tests {
             "env",
         ] {
             assert!(!reusable(Path::new(path)));
+            let fingerprint = grant_fingerprint(Path::new(path), &format!("/usr/bin/{path}"));
+            assert!(fingerprint.is_some());
+            assert!(fingerprint.unwrap().starts_with("path:"));
         }
         assert!(reusable(Path::new("client.exe")));
     }

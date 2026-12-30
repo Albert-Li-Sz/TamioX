@@ -334,7 +334,11 @@ function App() {
       ? target
       : undefined
   }
+  function protocol(h: Host) {
+    return h.protocol ?? "ssh"
+  }
   async function verify(h: Host) {
+    if (protocol(h) !== "ssh") return true
     const key = endpoint(h)
     const target = currentHost(h)
     if (!target) {
@@ -382,6 +386,10 @@ function App() {
   }
   function enable(h: Host, fn: () => void) {
     setMenu(undefined)
+    if (protocol(h) !== "ssh") {
+      fn()
+      return
+    }
     void ensureVerified(h).then((ok) => {
       if (ok) fn()
     })
@@ -402,11 +410,12 @@ function App() {
           host: h.id,
           endpoint: endpoint(h),
           username: h.username,
-          pin: current.current.known[endpoint(h)],
+          pin: current.current.known[endpoint(h)] || "",
+          protocol: protocol(h),
           account,
         }
       : undefined
-    if (h && (!currentHost(h) || !binding?.pin)) return report("Server changed.")
+    if (h && (!currentHost(h) || (protocol(h) === "ssh" && !binding?.pin))) return report("Server changed.")
     const next: Shell = {
       id,
       binding,
@@ -420,12 +429,14 @@ function App() {
     if (!h || force || getPreferences().openSession) go(id)
   }
   function showFiles(h: Host) {
+    if (protocol(h) !== "ssh") return report("File browsing is available for SSH servers only.")
     enable(h, () => {
       setFiles((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
       go(fileRoute(h.id))
     })
   }
   function monitor(h: Host) {
+    if (protocol(h) !== "ssh") return report("Monitoring is available for SSH servers only.")
     enable(h, () => {
       setMonitors((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
       go(monitorRoute(h.id))
@@ -467,9 +478,10 @@ function App() {
       s.loginOptions === loginOptions(host) &&
       host.auth !== "pending" &&
       host.username === prior.username &&
+      (host.protocol ?? "ssh") === (prior.protocol ?? "ssh") &&
       (!prior.account || loginAccounts(host, current.current.identities).has(prior.account)) &&
       endpoint(host) === prior.endpoint &&
-      current.current.known[prior.endpoint] === prior.pin
+      ((host.protocol ?? "ssh") !== "ssh" || current.current.known[prior.endpoint] === prior.pin)
     )
   }
   function terminalLabel(s: Shell) {
@@ -487,7 +499,7 @@ function App() {
         ),
       )
     const h = current.current.hosts.find((h) => h.id === s.host)
-    if (h) touch(h, banner)
+    if (h && protocol(h) === "ssh") touch(h, banner)
   }
   function touch(h: Host, banner?: string) {
     void editBackground("touch", { id: h.id, endpoint: endpoint(h), banner }).catch(report)

@@ -5,6 +5,17 @@ TamioX follows its own version sequence, starting at 0.1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Choose MCP authorization duration.** Approvals now support one request, one hour or permanent access when the client identity can be bound to its executable path. Hourly and permanent grants remain revocable and are recorded with their approval history.
+- **Verify the local MCP audit chain.** The audit page can validate encrypted records and show the current chain head without exporting command output.
+- **Configure cross-platform connection protocols.** Hosts can select SSH, Telnet, VNC or RDP, with Telnet providing a basic terminal transport and SSH-only options clearly scoped in the editor.
+
+### Changed
+
+- **Keep terminal output responsive.** High-frequency output is coalesced per animation frame before it reaches xterm, while connection diagnostics keep their original ordering.
+- **Track catalog load timing in memory.** A bounded performance sample window is available for session diagnostics and never writes timing data to the vault or audit records.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

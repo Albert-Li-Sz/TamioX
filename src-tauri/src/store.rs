@@ -27,6 +27,18 @@ pub enum Auth {
     Pending,
 }
 
+/// The transport used by a saved server. Older vaults omit this field and
+/// deserialize as SSH so existing records keep their original behaviour.
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    Telnet,
+    Vnc,
+    Rdp,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Host {
@@ -36,6 +48,8 @@ pub struct Host {
     pub tags: String,
     pub address: String,
     pub port: u16,
+    #[serde(default)]
+    pub protocol: Protocol,
     pub username: String,
     pub auth: Auth,
     pub identity: String,

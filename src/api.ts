@@ -3,6 +3,7 @@ import { open, save } from "@tauri-apps/plugin-dialog"
 import { openUrl as launch } from "@tauri-apps/plugin-opener"
 import { empty, type Catalog } from "./model"
 import { translateSshDiagnostic } from "./sshDiagnostics"
+import { measurePerformance } from "./performance"
 import zh from "./zh.json"
 export const desktop = isTauri()
 const dictionaries = import.meta.glob<Record<string, string>>("./i18n/*.json", {
@@ -53,7 +54,8 @@ export function stream(
     void started.then(() => call("input", { id })).catch(() => {})
   }
 }
-export const load = () => (desktop ? call<Catalog>("catalog") : Promise.resolve(empty))
+export const load = () =>
+  measurePerformance("catalog-load", () => (desktop ? call<Catalog>("catalog") : Promise.resolve(empty)))
 export const edit = (
   kind: string,
   data: unknown,

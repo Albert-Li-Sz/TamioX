@@ -11,6 +11,7 @@ import {
   type Identity,
   type Item,
   type Kind,
+  type Protocol,
   type Snippet,
 } from "./model"
 import { CommentField, multiline, GroupField, readText, useEditorAction } from "./EditorControls"
@@ -90,10 +91,14 @@ function ServerEditor({
   const [identityCatalog, setIdentityCatalog] = useState<Catalog>()
   const identities = (identityCatalog ?? catalog).identities
   const firstKey = identities.find((i) => i.auth === "key" || i.auth === "agent")
+  const initialAuth = original?.auth ?? initial?.auth ?? (firstKey ? "identity" : "password")
   const [auth, setAuth] = useState<Auth>(
-    original?.auth ?? initial?.auth ?? (firstKey ? "identity" : "password"),
+    base.protocol !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(initialAuth)
+      ? "password"
+      : initialAuth,
   )
   const [identityId, setIdentityId] = useState(base.identity || firstKey?.id || "")
+  const [protocol, setProtocol] = useState<Protocol>(base.protocol ?? "ssh")
   const [keyValid, setKeyValid] = useState(original?.auth === "key")
   const [newIdentity, setNewIdentity] = useState(false)
   const [address, setAddress] = useState(base.address)
@@ -177,13 +182,14 @@ function ServerEditor({
       tags: serverTags(readText(data, "tags")),
       username: loginName,
       port: quickEntry?.port ?? Number(port),
+      protocol,
       auth: method,
       identity: identity?.id ?? "",
-      folder: readText(data, "folder"),
+      folder: protocol === "ssh" ? readText(data, "folder") : "",
       comment: multiline(data, "comment", base.comment),
-      startup: readText(data, "startup"),
-      proxy: readText(data, "proxy"),
-      integration: data.has("integration"),
+      startup: protocol === "ssh" ? readText(data, "startup") : "",
+      proxy: protocol === "ssh" ? readText(data, "proxy") : "",
+      integration: protocol === "ssh" && data.has("integration"),
       agentSocket: readText(data, "agentSocket"),
       agentKey: readText(data, "agentKey"),
     }
@@ -202,6 +208,15 @@ function ServerEditor({
       return
     const trustProxy = await authorize(action, host, original, !!secret)
     if (trustProxy === null) return
+    if (protocol !== "ssh") {
+      if (intent !== "connect") {
+        done(await edit("host", host, secret, false))
+      } else {
+        const saved = await edit("host", host, secret, false)
+        done(saved, saved.hosts.find((item) => item.id === host.id))
+      }
+      return
+    }
     if (intent !== "connect") {
       done(await edit("host", host, secret, trustProxy))
       return
@@ -315,6 +330,26 @@ function ServerEditor({
         <fieldset className="serverFields">
           <legend>{t("General")}</legend>
           <label>
+            {t("Protocol")}
+            <select
+              name="protocol"
+              value={protocol}
+              onChange={(e) => {
+                const next = e.target.value as Protocol
+                setProtocol(next)
+                const defaults: Record<Protocol, number> = { ssh: 22, telnet: 23, vnc: 5900, rdp: 3389 }
+                if (!port || Number(port) === defaults[protocol]) setPort(String(defaults[next]))
+                if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(auth))
+                  setAuth("password")
+              }}
+            >
+              <option value="ssh">SSH</option>
+              <option value="telnet">Telnet</option>
+              <option value="vnc">VNC</option>
+              <option value="rdp">RDP</option>
+            </select>
+          </label>
+          <label>
             {t("Label")}
             <input
               name="name"
@@ -329,7 +364,7 @@ function ServerEditor({
           </label>
         </fieldset>
         <fieldset className="serverFields">
-          <legend>SSH</legend>
+          <legend>{protocol.toUpperCase()}</legend>
           <label>
             {t("Username")}
             <input
@@ -377,46 +412,52 @@ function ServerEditor({
             {t("Advanced")}
           </summary>
           <fieldset className="serverFields">
-            <label>
-              {t("SFTP start folder")}
-              <input name="folder" placeholder={t("Home folder")} defaultValue={base.folder} />
-            </label>
-            <label>
-              {t("Startup snippet")}
-              <select name="startup" defaultValue={base.startup}>
-                <option value="">{t("None")}</option>
-                {catalog.snippets.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </label>
             <CommentField value={base.comment} compact />
-            <label>
-              {t("Proxy command")}
-              <input
-                name="proxy"
-                placeholder="cloudflared access ssh --hostname %h"
-                spellCheck={false}
-                autoCapitalize="none"
-                defaultValue={base.proxy}
-              />
-            </label>
-            <small>
-              {t(
-                "This command runs locally. Use %h for the address and %p for the port. Leave blank to connect directly.",
-              )}
-            </small>
-            <label>
-              {t("Shell integration")}
-              <input type="checkbox" role="switch" name="integration" defaultChecked={base.integration} />
-            </label>
-            <small>
-              {t(
-                "Files follows the terminal folder. New terminals ask bash, zsh or fish to report the folder at each prompt.",
-              )}
-            </small>
+            {protocol === "ssh" ? (
+              <>
+                <label>
+                  {t("SFTP start folder")}
+                  <input name="folder" placeholder={t("Home folder")} defaultValue={base.folder} />
+                </label>
+                <label>
+                  {t("Startup snippet")}
+                  <select name="startup" defaultValue={base.startup}>
+                    <option value="">{t("None")}</option>
+                    {catalog.snippets.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  {t("Proxy command")}
+                  <input
+                    name="proxy"
+                    placeholder="cloudflared access ssh --hostname %h"
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    defaultValue={base.proxy}
+                  />
+                </label>
+                <small>
+                  {t(
+                    "This command runs locally. Use %h for the address and %p for the port. Leave blank to connect directly.",
+                  )}
+                </small>
+                <label>
+                  {t("Shell integration")}
+                  <input type="checkbox" role="switch" name="integration" defaultChecked={base.integration} />
+                </label>
+                <small>
+                  {t(
+                    "Files follows the terminal folder. New terminals ask bash, zsh or fish to report the folder at each prompt.",
+                  )}
+                </small>
+              </>
+            ) : (
+              <small>{t("SSH advanced options are available for SSH servers only.")}</small>
+            )}
             {original && (
               <div className="editorControl">
                 <span>{t("Last banner")}</span>

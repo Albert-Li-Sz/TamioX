@@ -632,6 +632,7 @@ export function Audit({
   const [grant, setGrant] = useState<Pick<AuditRecord, "grantId" | "client" | "device">>()
   const [dialog, setDialog] = useState<Action>()
   const [message, setMessage] = useState("")
+  const [verifying, setVerifying] = useState(false)
   const area = useRef<HTMLDivElement>(null)
   const query = useMemo(() => auditQuery(filters, grant?.grantId), [filters, grant])
   const invalid =
@@ -655,6 +656,20 @@ export function Audit({
   }
   function reset() {
     apply(grant ? filters : empty)
+  }
+  async function verifyIntegrity() {
+    if (verifying || !desktop) return
+    setVerifying(true)
+    setMessage("")
+    try {
+      const result = await call<{ records: number; head: string }>("audit_verify")
+      const count = t("Audit integrity verified ({count} records).").replace("{count}", String(result.records))
+      setMessage(result.head ? `${count} · ${result.head.slice(0, 16)}…` : count)
+    } catch (e) {
+      setMessage(t(String(e)))
+    } finally {
+      setVerifying(false)
+    }
   }
   return (
     <>
@@ -753,6 +768,10 @@ export function Audit({
           <button className="border" onClick={() => setDialog("settings")} disabled={!desktop || !page}>
             <Clock3 />
             {t("Retention settings")}
+          </button>
+          <button className="border" onClick={() => void verifyIntegrity()} disabled={!desktop || verifying}>
+            <ShieldCheck />
+            {verifying ? t("Verifying…") : t("Verify integrity")}
           </button>
           <button
             className="primary"

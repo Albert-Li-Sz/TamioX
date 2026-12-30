@@ -3,6 +3,7 @@
 use super::{Entry, Policy, Record};
 use crate::{agent::scrub_audit, blocking, store::Store, Reply};
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::Path};
 use tauri::{AppHandle, Emitter, WebviewWindow};
@@ -34,6 +35,13 @@ pub(crate) struct Page {
     next: u64,
     policy: Policy,
     bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Verification {
+    records: u64,
+    head: String,
 }
 
 fn contains(value: &str, search: &str) -> bool {
@@ -196,6 +204,18 @@ fn local<'a>(app: &'a AppHandle, window: &WebviewWindow) -> Result<&'a Store> {
 #[tauri::command]
 pub(crate) async fn audit_list(app: AppHandle, window: WebviewWindow, query: Query) -> Reply<Page> {
     blocking(move || list(local(&app, &window)?, query)).await
+}
+
+#[tauri::command]
+pub(crate) async fn audit_verify(app: AppHandle, window: WebviewWindow) -> Reply<Verification> {
+    blocking(move || {
+        let (records, head) = super::verify(local(&app, &window)?)?;
+        Ok(Verification {
+            records,
+            head: URL_SAFE_NO_PAD.encode(head),
+        })
+    })
+    .await
 }
 
 #[tauri::command]

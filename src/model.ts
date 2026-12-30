@@ -1,4 +1,5 @@
 export type Auth = "agent" | "auto" | "password" | "key" | "identity" | "none" | "pending"
+export type Protocol = "ssh" | "telnet" | "vnc" | "rdp"
 export interface Host {
   id: string
   name: string
@@ -6,6 +7,7 @@ export interface Host {
   tags: string
   address: string
   port: number
+  protocol?: Protocol
   username: string
   auth: Auth
   identity: string
@@ -99,6 +101,7 @@ export const newHost = (): Host => ({
   id: crypto.randomUUID(),
   address: "",
   port: 22,
+  protocol: "ssh",
   username: "root",
   name: "",
   group: "",

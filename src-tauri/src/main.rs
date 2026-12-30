@@ -15,6 +15,7 @@ mod keys;
 mod menu;
 mod monitor;
 mod openssh;
+mod protocols;
 mod session;
 mod snippet_symbol;
 mod ssh;
@@ -29,7 +30,7 @@ mod tray;
 mod update_workload;
 mod updates;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use session::{Event, Input, Jobs};
 use std::sync::{atomic::Ordering, Mutex, OnceLock};
 use store::{Catalog, Credential, Edit, Store, Vault};
@@ -169,9 +170,14 @@ fn terminal(
     jobs.start(id, events, move |rx, events| {
         if let Some(host) = host {
             let vault = snapshot(&app)?;
-            let login = expected
-                .ok_or_else(|| anyhow::anyhow!("Server changed."))?
-                .bind(vault.login(&host)?)?;
+            let raw_login = vault.login(&host)?;
+            let login = if raw_login.host.protocol == store::Protocol::Ssh {
+                expected
+                    .ok_or_else(|| anyhow::anyhow!("Server changed."))?
+                    .bind(raw_login)?
+            } else {
+                raw_login
+            };
             let startup = vault
                 .catalog
                 .snippets
@@ -180,7 +186,19 @@ fn terminal(
                 .map(|s| s.code.clone())
                 .unwrap_or_default();
             drop(vault);
-            session::remote_with_options(login, startup, directory, cols, rows, rx, events)
+            if login.host.protocol == store::Protocol::Ssh {
+                session::remote_with_options(login, startup, directory, cols, rows, rx, events)
+            } else {
+                ensure!(
+                    startup.is_empty(),
+                    "Startup snippets are available for SSH sessions only."
+                );
+                ensure!(
+                    directory.is_none(),
+                    "Remote folders are available for SSH sessions only."
+                );
+                protocols::terminal(login, cols, rows, rx, events)
+            }
         } else {
             session::local(cols, rows, app.path().home_dir()?, rx, events)
         }
@@ -340,6 +358,7 @@ fn main() {
             agent::agent_revoke,
             agent::agent_clear_activity,
             audit::commands::audit_list,
+            audit::commands::audit_verify,
             audit::commands::audit_outputs,
             audit::commands::audit_set_policy,
             audit::commands::audit_clear,

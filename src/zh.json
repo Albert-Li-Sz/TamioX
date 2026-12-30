@@ -143,6 +143,7 @@
   "Path": "路径",
   "Permanently delete this item?": "永久删除此项目？",
   "Port": "端口",
+  "Protocol": "协议",
   "Port Forward": "端口转发",
   "Private key": "私钥",
   "Processes": "进程",
@@ -215,5 +216,13 @@
   "Acknowledgements": "致谢",
   "Contributors": "贡献者",
   "Based on": "基于",
-  "Paste a private key or enter its file path. TamioX saves an encrypted copy.": "粘贴私钥或输入私钥文件路径。TamioX 将保存加密副本。"
+  "Paste a private key or enter its file path. TamioX saves an encrypted copy.": "粘贴私钥或输入私钥文件路径。TamioX 将保存加密副本。",
+  "File browsing is available for SSH servers only.": "文件浏览仅适用于 SSH 服务器。",
+  "Monitoring is available for SSH servers only.": "监控仅适用于 SSH 服务器。",
+  "Startup snippets are available for SSH sessions only.": "启动片段仅适用于 SSH 会话。",
+  "Remote folders are available for SSH sessions only.": "远程文件夹仅适用于 SSH 会话。",
+  "Audit integrity verified ({count} records).": "审计完整性已验证（{count} 条记录）。",
+  "Verifying…": "验证中…",
+  "Verify integrity": "验证完整性",
+  "SSH advanced options are available for SSH servers only.": "SSH 高级选项仅适用于 SSH 服务器。"
 }

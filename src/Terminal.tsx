@@ -44,7 +44,7 @@ export interface Shell {
   name: string
   initial?: string
   directory?: string
-  binding?: { host: string; endpoint: string; username: string; pin: string; account?: string }
+  binding?: { host: string; endpoint: string; username: string; pin: string; protocol?: string; account?: string }
   loginOptions?: string
   container?: { id: string; mode: "shell" | "logs" }
 }
@@ -296,6 +296,8 @@ export function TerminalPane({
     let banner: string | undefined
     let status = ""
     let resizeTimer: ReturnType<typeof setTimeout> | undefined
+    let outputFrame: number | undefined
+    const outputQueue: Uint8Array[] = []
     const id = shell.id + "-" + attempt.serial
     const pending = handshakeInput()
     if (reusable.current) runtime.reconnect()
@@ -316,6 +318,31 @@ export function TerminalPane({
         send(binary ? { binary: Array.from(data, (ch) => ch.charCodeAt(0)) } : { data })
       } else if (!pending.append(data, binary)) {
         notify(t("Input exceeded 64 KiB while connecting. Nothing was sent."))
+      }
+    }
+    function flushOutput() {
+      if (outputFrame !== undefined) {
+        cancelAnimationFrame(outputFrame)
+        outputFrame = undefined
+      }
+      if (!outputQueue.length) return
+      const size = outputQueue.reduce((total, chunk) => total + chunk.length, 0)
+      const batch = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of outputQueue) {
+        batch.set(chunk, offset)
+        offset += chunk.length
+      }
+      outputQueue.length = 0
+      term.write(batch)
+    }
+    function queueOutput(data: Uint8Array) {
+      outputQueue.push(data)
+      if (outputFrame === undefined) {
+        outputFrame = requestAnimationFrame(() => {
+          outputFrame = undefined
+          flushOutput()
+        })
       }
     }
     const text = term.onData((data) => input(data))
@@ -345,6 +372,7 @@ export function TerminalPane({
       },
       (event) => {
         if (!live || ended) return
+        if (event.type !== "data") flushOutput()
         // A large shell startup command can block while its echo arrives.
         // Never splice local diagnostics into a partial remote escape.
         if (!hasOutput && (event.type === "data" || event.type === "ready")) {
@@ -353,7 +381,7 @@ export function TerminalPane({
         }
         switch (event.type) {
           case "data":
-            term.write(Uint8Array.from(atob(event.value), (c) => c.charCodeAt(0)))
+            queueOutput(Uint8Array.from(atob(event.value), (c) => c.charCodeAt(0)))
             break
           case "banner":
             banner = event.value
@@ -392,6 +420,7 @@ export function TerminalPane({
             break
           }
           case "end": {
+            flushOutput()
             const retry = terminalRetry(!!shell.host, status, connected.current ? 0 : attempt.retries)
             connected.current = false
             ended = true
@@ -422,6 +451,8 @@ export function TerminalPane({
       live = false
       connected.current = false
       clearTimeout(resizeTimer)
+      if (outputFrame !== undefined) cancelAnimationFrame(outputFrame)
+      outputQueue.length = 0
       text.dispose()
       binary.dispose()
       resize.dispose()

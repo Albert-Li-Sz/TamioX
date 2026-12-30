@@ -30,6 +30,22 @@ fn now() -> u64 {
 // are indexed. A NULL deadline reserves an active request against cleanup.
 fn init(db: &Connection) -> Result<()> {
     if db.table_exists(None, "audit_state")? {
+        let columns = db
+            .prepare("PRAGMA table_info(audit_records)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|column| column == "chain_prev") {
+            db.execute(
+                "ALTER TABLE audit_records ADD COLUMN chain_prev BLOB NOT NULL DEFAULT X''",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|column| column == "chain_hash") {
+            db.execute(
+                "ALTER TABLE audit_records ADD COLUMN chain_hash BLOB NOT NULL DEFAULT X''",
+                [],
+            )?;
+        }
         return Ok(());
     }
     db.execute_batch(
@@ -39,7 +55,8 @@ fn init(db: &Connection) -> Result<()> {
         INSERT INTO audit_state(id) VALUES(1);
         CREATE TABLE audit_records (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, tag BLOB NOT NULL UNIQUE,
-            deadline INTEGER, body BLOB NOT NULL, output_size INTEGER NOT NULL
+            deadline INTEGER, body BLOB NOT NULL, output_size INTEGER NOT NULL,
+            chain_prev BLOB NOT NULL DEFAULT X'', chain_hash BLOB NOT NULL DEFAULT X''
         );
         CREATE INDEX audit_expiry ON audit_records(deadline);
         CREATE INDEX audit_output_expiry ON audit_records(deadline) WHERE output_size>0;
@@ -61,6 +78,79 @@ fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn chain_hash(key: &[u8], previous: &[u8], seq: u64, tag: &[u8], body: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"TamioX/audit/chain/v1\0");
+    hash.update(key.len().to_le_bytes());
+    hash.update(key);
+    hash.update(previous.len().to_le_bytes());
+    hash.update(previous);
+    hash.update(seq.to_le_bytes());
+    hash.update(tag);
+    hash.update(body.len().to_le_bytes());
+    hash.update(body);
+    hash.finalize().into()
+}
+
+fn rebuild_chain(db: &Connection, key: &[u8]) -> Result<()> {
+    let rows = {
+        let mut statement = db.prepare("SELECT seq,tag,body FROM audit_records ORDER BY seq")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut previous = Vec::new();
+    for (seq, tag, body) in rows {
+        let hash = chain_hash(key, &previous, seq, &tag, &body);
+        db.execute(
+            "UPDATE audit_records SET chain_prev=?1,chain_hash=?2 WHERE seq=?3",
+            params![previous, hash.as_slice(), seq],
+        )?;
+        previous = hash.to_vec();
+    }
+    Ok(())
+}
+
+fn ensure_chain(db: &Connection, key: &[u8]) -> Result<()> {
+    let missing: u64 = db.query_row(
+        "SELECT COUNT(*) FROM audit_records WHERE length(chain_hash)=0",
+        [],
+        |row| row.get(0),
+    )?;
+    if missing > 0 {
+        rebuild_chain(db, key)?;
+    }
+    Ok(())
+}
+
+fn verify_chain(db: &Connection, key: &[u8]) -> Result<()> {
+    let mut statement =
+        db.prepare("SELECT seq,tag,body,chain_prev,chain_hash FROM audit_records ORDER BY seq")?;
+    let mut rows = statement.query([])?;
+    let mut previous = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(0)?;
+        let tag: Vec<u8> = row.get(1)?;
+        let body: Vec<u8> = row.get(2)?;
+        let stored_previous: Vec<u8> = row.get(3)?;
+        let stored_hash: Vec<u8> = row.get(4)?;
+        let expected = chain_hash(key, &previous, seq, &tag, &body);
+        ensure!(
+            stored_previous == previous && stored_hash == expected,
+            INVALID
+        );
+        previous = expected.to_vec();
+    }
+    Ok(())
+}
+
 fn transaction<T>(
     store: &Store,
     behavior: TransactionBehavior,
@@ -68,6 +158,8 @@ fn transaction<T>(
 ) -> Result<T> {
     store.audit_transaction(behavior, |db, key| {
         init(db)?;
+        ensure_chain(db, key)?;
+        verify_chain(db, key)?;
         run(db, key)
     })
 }
@@ -294,11 +386,14 @@ fn prune(db: &Connection, key: &[u8], p: &Policy, time: u64, limit: u64) -> Resu
 
 pub(crate) fn write_rows(db: &Connection, key: &[u8], entries: &[Entry]) -> Result<()> {
     init(db)?;
+    ensure_chain(db, key)?;
+    verify_chain(db, key)?;
     let p = read_policy(db, key)?;
     for entry in entries {
         save(db, key, &p, &entry.record, &entry.outputs)?;
     }
-    prune(db, key, &p, now(), u64::from(p.limit_mib) * MIB)
+    prune(db, key, &p, now(), u64::from(p.limit_mib) * MIB)?;
+    rebuild_chain(db, key)
 }
 
 pub(crate) fn put(db: &Store, entry: &Entry) -> Result<()> {
@@ -336,6 +431,26 @@ pub(crate) fn policy(db: &Store) -> Result<Policy> {
 pub(crate) fn usage(db: &Store) -> Result<u64> {
     transaction(db, TransactionBehavior::Deferred, |sql, _| bytes(sql))
 }
+
+// Verify the complete local chain in one read transaction. The caller uses
+// the head only as a human-readable reference for an audit export or support
+// report. The chain itself remains local and encrypted with the vault key.
+pub(crate) fn verify(db: &Store) -> Result<(u64, Vec<u8>)> {
+    transaction(db, TransactionBehavior::Deferred, |sql, _| {
+        let records: u64 =
+            sql.query_row("SELECT COUNT(*) FROM audit_records", [], |row| row.get(0))?;
+        let head = sql
+            .query_row(
+                "SELECT chain_hash FROM audit_records ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok((records, head))
+    })
+}
+
 pub(crate) fn set_policy(db: &Store, p: &Policy) -> Result<()> {
     ensure!(
         (1..=3650).contains(&p.output_days)
@@ -354,20 +469,22 @@ pub(crate) fn set_policy(db: &Store, p: &Policy) -> Result<()> {
                 [shift],
             )?;
         }
-        prune(sql, key, p, now(), u64::from(p.limit_mib) * MIB)
+        prune(sql, key, p, now(), u64::from(p.limit_mib) * MIB)?;
+        rebuild_chain(sql, key)
     })
 }
 
 pub(crate) fn maintain(db: &Store) -> Result<()> {
     transaction(db, TransactionBehavior::Immediate, |sql, key| {
         let p = read_policy(sql, key)?;
-        prune(sql, key, &p, now(), u64::from(p.limit_mib) * MIB)
+        prune(sql, key, &p, now(), u64::from(p.limit_mib) * MIB)?;
+        rebuild_chain(sql, key)
     })
 }
 pub(crate) fn clear(db: &Store) -> Result<()> {
-    transaction(db, TransactionBehavior::Immediate, |sql, _| {
+    transaction(db, TransactionBehavior::Immediate, |sql, key| {
         sql.execute("DELETE FROM audit_records WHERE deadline IS NOT NULL", [])?;
-        Ok(())
+        rebuild_chain(sql, key)
     })
 }
 pub(crate) fn interrupt(db: &Store) -> Result<()> {
@@ -387,7 +504,7 @@ pub(crate) fn interrupt(db: &Store) -> Result<()> {
             }
             save(sql, key, &p, &entry.record, &entry.outputs)?;
         }
-        Ok(())
+        rebuild_chain(sql, key)
     })
 }
 
@@ -431,6 +548,8 @@ pub(crate) fn restore_rows(
         return Ok(0);
     }
     init(db)?;
+    ensure_chain(db, key)?;
+    verify_chain(db, key)?;
     let p = read_policy(db, key)?;
     let time = now();
     let origin = uuid::Uuid::new_v4();
@@ -463,6 +582,7 @@ pub(crate) fn restore_rows(
         ensure!(bytes(db)? <= u64::from(p.limit_mib) * MIB, RESTORE_FULL);
         count += 1;
     }
+    rebuild_chain(db, key)?;
     Ok(count)
 }
 
@@ -522,6 +642,21 @@ mod tests {
         })?;
         assert!(get(&db, "second").is_err());
         assert_eq!(scan(&db, 0, 2)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn verification_rejects_a_modified_chain_head() -> Result<()> {
+        let db = Store::memory_store()?;
+        put(&db, &entry("chain", 0, "success"))?;
+        transaction(&db, TransactionBehavior::Immediate, |sql, _| {
+            sql.execute(
+                "UPDATE audit_records SET chain_hash=?1 WHERE seq=(SELECT MAX(seq) FROM audit_records)",
+                [vec![0u8; 32]],
+            )?;
+            Ok(())
+        })?;
+        assert!(verify(&db).is_err());
         Ok(())
     }
 
@@ -587,7 +722,8 @@ mod tests {
         put(&db, &entry("running", 400, "running"))?;
         let limit = usage(&db)? - 1;
         transaction(&db, TransactionBehavior::Immediate, |sql, key| {
-            prune(sql, key, &Policy::default(), now(), limit)
+            prune(sql, key, &Policy::default(), now(), limit)?;
+            rebuild_chain(sql, key)
         })?;
         assert!(usage(&db)? <= limit);
         let mut older = get(&db, "older")?.unwrap();

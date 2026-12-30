@@ -249,6 +249,7 @@ pub(crate) fn same_connection(a: &Host, b: &Host) -> bool {
     a.id == b.id
         && a.address == b.address
         && a.port == b.port
+        && a.protocol == b.protocol
         && a.username == b.username
         && a.proxy == b.proxy
         && a.auth == b.auth
