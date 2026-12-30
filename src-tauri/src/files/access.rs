@@ -2,8 +2,9 @@
 // Reusing a catalog ID must never redirect an old selection or queued job.
 use super::{Browsers, Location};
 use crate::{
+    file_backends,
     ssh::{self, Login},
-    store::{Auth, Catalog, Host, Vault},
+    store::{Auth, Catalog, Host, Protocol, Vault},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,19 @@ use ssh2::Sftp;
 use std::sync::Arc;
 
 const CHANGED: &str = "The server or its trusted key changed. Reconnect before continuing.";
+
+fn protocol_binding(host: &Host) -> String {
+    match host.protocol {
+        Protocol::Ssh => String::new(),
+        Protocol::Telnet => "protocol:telnet".into(),
+        Protocol::Vnc => "protocol:vnc".into(),
+        Protocol::Rdp => "protocol:rdp".into(),
+        Protocol::Ftp => "protocol:ftp".into(),
+        Protocol::Smb => "protocol:smb".into(),
+        Protocol::Webdav => "protocol:webdav".into(),
+        Protocol::Nfs => "protocol:nfs".into(),
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(super) struct Binding {
@@ -29,7 +43,11 @@ impl Binding {
             && self.endpoint == host.endpoint()
             && self.username == host.username
             && !self.fingerprint.is_empty()
-            && catalog.known.get(&self.endpoint) == Some(&self.fingerprint)
+            && if host.protocol == Protocol::Ssh {
+                catalog.known.get(&self.endpoint) == Some(&self.fingerprint)
+            } else {
+                self.fingerprint == protocol_binding(host)
+            }
     }
 }
 
@@ -80,6 +98,15 @@ impl Remote {
     pub(super) fn connect(&self) -> Result<(Arc<Sftp>, String)> {
         let (session, account) = self.login.connect_as(self.account.as_deref())?;
         Ok((Arc::new(session.sftp()?), account))
+    }
+
+    pub(super) fn connect_generic(&self) -> Result<(file_backends::Shared, String)> {
+        let account = self
+            .account
+            .clone()
+            .unwrap_or_else(|| self.login.host.username.clone());
+        let client = file_backends::connect(&self.login.host, &self.login.secret)?;
+        Ok((client, account))
     }
 }
 
@@ -149,10 +176,12 @@ impl Browsers {
             target.binding.account.clone()
         };
         let login = vault.login(id)?;
-        ensure!(
-            login.host.id == id && login.pin.as_ref() == Some(&binding.fingerprint),
-            CHANGED
-        );
+        ensure!(login.host.id == id, CHANGED);
+        if host.protocol == Protocol::Ssh {
+            ensure!(login.pin.as_ref() == Some(&binding.fingerprint), CHANGED);
+        } else {
+            ensure!(binding.fingerprint == protocol_binding(host), CHANGED);
+        }
         if let Some(user) = &account {
             ensure!(
                 login.host.username.is_empty() || login.host.username == *user,

@@ -169,7 +169,7 @@ export function Sidebar({
   useEffect(deselect, [page])
   function title(owner: Owner) {
     if (owner.host)
-      return [redact === "none" ? countryFlag(owner.host.name) : "", displayName(owner.host)]
+      return [redact === "none" ? countryFlag(owner.host.region ?? "") : "", displayName(owner.host)]
         .filter(Boolean)
         .join(" ")
     const shell = owner.routes[0]?.shell

@@ -1,6 +1,6 @@
 //! Parse JSON-RPC before scheduling any work. Notifications can cancel a
 //! request, but can never invoke a tool or change an initialized identity.
-use super::{label, Agent, Call, Origin};
+use super::{label, Agent, Call, Conversation, Origin};
 use crate::agent_tools;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use tokio::{
 
 const MAX_REQUEST: u64 = 1024 * 1024;
 const HOSTS: &str = "tamio://hosts";
-const INSTRUCTIONS: &str = "TamioX manages SSH servers. Read get_activity first. Set task to the same short goal for related steps. Use list_hosts to find servers, get_metrics for live readings, run_command or run_snippet to work on them, and log_activity to report changes made outside TamioX. All tools and server reads require approval. Requests expire after 120 seconds in the approval queue. Keep JSON lines within 1 MiB including the newline, with at most 8 outstanding calls per connection. Prefer generate: true in add_identity and use the returned public key. Do not place credentials in commands, task names or activity.";
+const INSTRUCTIONS: &str = "TamioX manages SSH servers. Read get_activity first and use get_audit for bounded redacted audit records. Set task to the same short goal for related steps. Use list_hosts to find servers, get_metrics for live readings, run_command or run_snippet to work on them, and log_activity to report changes made outside TamioX. All tools and server reads require approval. Requests expire after 120 seconds in the approval queue. Keep JSON lines within 1 MiB including the newline, with at most 8 outstanding calls per connection. Prefer generate: true in add_identity and use the returned public key. Do not place credentials in commands, task names or activity. Conversation ID and title may be supplied in initialize metadata under _meta.tamiox.";
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -39,7 +39,7 @@ fn valid_id(id: &Value) -> bool {
     id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 256)
 }
 
-fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
+fn parse(bytes: &[u8], client: &mut Option<String>, conversation: &mut Conversation) -> Action {
     let Ok(mut message) = serde_json::from_slice::<Value>(bytes) else {
         return Action::Reply(error(&Value::Null, -32700, "Parse error"));
     };
@@ -84,6 +84,33 @@ fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
                 ));
             }
             *client = Some(name.to_owned());
+            let metadata = params["_meta"]["tamiox"].clone();
+            let conversation_id = metadata["conversationId"]
+                .as_str()
+                .or_else(|| params["conversationId"].as_str())
+                .unwrap_or_default();
+            let title = metadata["conversationTitle"]
+                .as_str()
+                .or_else(|| params["conversationTitle"].as_str())
+                .unwrap_or_default();
+            if conversation_id.len() > 256
+                || title.len() > 512
+                || !label(conversation_id)
+                || !label(title)
+            {
+                return invalid();
+            }
+            if (!conversation.id.is_empty() && conversation.id != conversation_id)
+                || (!conversation.title.is_empty() && conversation.title != title)
+            {
+                return Action::Reply(error(
+                    &id,
+                    -32600,
+                    "Conversation identity cannot change after initialization",
+                ));
+            }
+            conversation.id = conversation_id.trim().to_owned();
+            conversation.title = title.trim().to_owned();
             let version = params["protocolVersion"]
                 .as_str()
                 .filter(|v| {
@@ -146,7 +173,12 @@ fn parse(bytes: &[u8], client: &mut Option<String>) -> Action {
 
 // read_until may stop at the byte limit in the middle of an oversized
 // frame. Discard its entire suffix, including anything that looks like RPC.
-fn frame(line: &[u8], discarding: &mut bool, client: &mut Option<String>) -> Action {
+fn frame(
+    line: &[u8],
+    discarding: &mut bool,
+    client: &mut Option<String>,
+    conversation: &mut Conversation,
+) -> Action {
     let oversized = line.len() as u64 > MAX_REQUEST;
     if *discarding || oversized {
         let first = !*discarding;
@@ -163,7 +195,7 @@ fn frame(line: &[u8], discarding: &mut bool, client: &mut Option<String>) -> Act
     if line.iter().all(u8::is_ascii_whitespace) {
         return Action::Ignore;
     }
-    parse(line, client)
+    parse(line, client, conversation)
 }
 
 fn output(id: &Value, resource: bool, result: Result<Value>) -> Value {
@@ -195,6 +227,7 @@ fn output(id: &Value, resource: bool, result: Result<Value>) -> Value {
 struct Session {
     app: AppHandle,
     pending: HashMap<String, Arc<Call>>,
+    conversation: Conversation,
 }
 
 impl Session {
@@ -262,6 +295,7 @@ pub(super) async fn serve(
     let mut session = Session {
         app,
         pending: HashMap::new(),
+        conversation: Conversation::default(),
     };
     let mut client = None;
     let mut jobs = JoinSet::<(String, Value)>::new();
@@ -287,7 +321,7 @@ pub(super) async fn serve(
                     drain = true;
                     continue;
                 }
-                let action = frame(&line, &mut discarding, &mut client);
+                let action = frame(&line, &mut discarding, &mut client, &mut session.conversation);
                 let rejected = match &action {
                     Action::Reply(reply) if reply["error"].is_object() && line.len() as u64 <= MAX_REQUEST =>
                         rejected_method(&line),
@@ -319,9 +353,10 @@ pub(super) async fn serve(
                             let app = session.app.clone();
                             let name = client.clone().context("Missing client")?;
                             let origin = origin.clone();
+                            let conversation = session.conversation.clone();
                             jobs.spawn_blocking(move || {
                                 let _permit = permit;
-                                let result = super::execute(&app, call, &name, &origin, &tool, &args, resource);
+                                let result = super::execute(&app, call, &name, &origin, &conversation, &tool, &args, resource);
                                 (key, output(&id, resource, result))
                             });
                             continue;
@@ -358,7 +393,8 @@ mod tests {
     use super::*;
 
     fn rpc(client: &mut Option<String>, message: Value) -> Action {
-        parse(&message.to_string().into_bytes(), client)
+        let mut conversation = Conversation::default();
+        parse(&message.to_string().into_bytes(), client, &mut conversation)
     }
 
     #[test]
@@ -407,22 +443,23 @@ mod tests {
     fn oversized_frames_report_once_and_resume_at_the_next_complete_line() {
         let mut discarding = false;
         let mut client = None;
+        let mut conversation = Conversation::default();
         let bytes = vec![b'x'; MAX_REQUEST as usize + 1];
         assert!(
-            matches!(frame(&bytes, &mut discarding, &mut client), Action::Reply(v) if v["error"]["code"] == -32600)
+            matches!(frame(&bytes, &mut discarding, &mut client, &mut conversation), Action::Reply(v) if v["error"]["code"] == -32600)
         );
         assert!(matches!(
-            frame(&bytes, &mut discarding, &mut client),
+            frame(&bytes, &mut discarding, &mut client, &mut conversation),
             Action::Ignore
         ));
         let suffix = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
         assert!(matches!(
-            frame(suffix, &mut discarding, &mut client),
+            frame(suffix, &mut discarding, &mut client, &mut conversation),
             Action::Ignore
         ));
         assert!(client.is_none());
         assert!(
-            matches!(frame(suffix, &mut discarding, &mut client), Action::Reply(v) if v["result"].is_object())
+            matches!(frame(suffix, &mut discarding, &mut client, &mut conversation), Action::Reply(v) if v["result"].is_object())
         );
     }
 

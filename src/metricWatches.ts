@@ -33,6 +33,7 @@ export function metricTargets(
     ? catalog.automaticIdentities.map((id) => identities.get(id)).filter(Boolean)
     : catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
   for (const host of catalog.hosts) {
+    if ((host.protocol ?? "ssh") !== "ssh") continue
     if (!overview && !host.pinned) continue
     const address = endpoint(host)
     const fingerprint = catalog.known[address]

@@ -698,7 +698,7 @@ function FileBrowser({
                 const name = displayName(item, redact)
                 return (
                   <option key={item.id} value={item.id}>
-                    {[countryFlag(name), name].filter(Boolean).join(" ")}
+                    {[countryFlag(item.region ?? ""), name].filter(Boolean).join(" ")}
                   </option>
                 )
               })}

@@ -119,6 +119,14 @@
   align-items: stretch;
   padding-block: 12px;
 }
+.mcpDuration {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mcpDuration input {
+  width: 58px;
+}
 
 .mcpDecisions button:first-child {
   justify-self: start;

@@ -53,6 +53,8 @@ fn sanitize(entry: &mut Entry, secrets: &Secrets) {
     for text in [
         &mut record.device,
         &mut record.source,
+        &mut record.conversation_id,
+        &mut record.conversation_title,
         &mut record.client,
         &mut record.task,
         &mut record.summary,
@@ -227,6 +229,8 @@ pub(super) fn pending(step: &Step, request: &Request, secrets: &Secrets<'_>) -> 
             device: step.device.clone(),
             client: step.client.clone(),
             source: request.source.clone(),
+            conversation_id: request.conversation_id.clone(),
+            conversation_title: request.conversation_title.clone(),
             task: step.task.clone(),
             tool: request.tool.clone(),
             summary: step.summary.clone(),

@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef, type ReactNode } from "react"
+import { gsap } from "gsap"
 import {
   Activity as ActivityIcon,
   Ellipsis,
@@ -243,7 +244,7 @@ function Inspector({
   const [tab, setTab] = useState<Tab>(homePosition.tab)
   const { redact } = usePreferences()
   const name = displayName(host, redact)
-  const flag = redact === "none" && countryFlag(host.name)
+  const flag = redact === "none" && countryFlag(host.region ?? "")
   const verified = host.auth !== "pending" && !!catalog.known[endpoint(host)]
   const missing = loginMissing(host, catalog.identities)
   return (
@@ -454,6 +455,27 @@ export function Home(props: HomeProps) {
   const inspector = chosen.length === 1 ? chosen[0] : undefined
   const view = useCardWindow(hosts.length)
   useLayoutEffect(() => {
+    const grid = view.ref.current
+    if (!grid || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>(".server"))
+    if (!cards.length) return
+    const context = gsap.context(() => {
+      gsap.fromTo(
+        cards,
+        { autoAlpha: 0, y: 8 },
+        {
+          autoAlpha: 1,
+          y: 0,
+          duration: 0.28,
+          stagger: 0.018,
+          ease: "power2.out",
+          overwrite: "auto",
+        },
+      )
+    }, grid)
+    return () => context.revert()
+  }, [view.ref, view.start, view.end])
+  useLayoutEffect(() => {
     if (!inspector) homePosition.tab = "Overview"
   }, [inspector])
   return (
@@ -470,7 +492,7 @@ export function Home(props: HomeProps) {
             {hosts.slice(view.start, view.end).map((h, i) => {
               const label = displayName(h, redact)
               const name = label.toUpperCase()
-              const flag = redact !== "all" && label === h.name && countryFlag(label)
+              const flag = redact !== "all" && countryFlag(h.region ?? "")
               const verified = h.auth !== "pending" && !!catalog.known[endpoint(h)]
               const missing = loginMissing(h, catalog.identities)
               const live = poll || dedicated.has(h.id)

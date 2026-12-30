@@ -1,6 +1,6 @@
 # TamioX updates and MCP audit
 
-This guide covers TamioX v0.5.0. See the [installation guide](../README.en.md#download-and-install)
+This guide covers TamioX v0.6.0. See the [installation guide](../README.en.md#download-and-install)
 for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
 for the full set of desktop features.
 

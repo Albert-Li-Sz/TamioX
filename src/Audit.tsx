@@ -55,6 +55,7 @@ const decisions = new Map([
 
 function scope(record: AuditRecord) {
   if (record.scope === "hour") return t("Allow for 1 Hour")
+  if (record.scope === "timed") return t("Set duration")
   if (record.scope === "always") return t("Always Allow")
   return ""
 }

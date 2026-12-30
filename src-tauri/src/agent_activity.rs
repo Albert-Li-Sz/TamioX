@@ -17,6 +17,10 @@ pub struct Step {
     pub time: u64,
     pub device: String,
     pub client: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub conversation_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub conversation_title: String,
     pub task: String,
     // Only the first retained step needs the original task's identity and
     // targets after its older steps have rolled out of the history window.
@@ -119,6 +123,8 @@ impl Step {
             + self.outcome.len()
             + self.device.len()
             + self.client.len()
+            + self.conversation_id.len()
+            + self.conversation_title.len()
             + self
                 .prior_hosts
                 .iter()
@@ -222,6 +228,8 @@ impl<'a> Secrets<'a> {
     fn apply(&self, step: &mut Step) {
         for field in [
             &mut step.client,
+            &mut step.conversation_id,
+            &mut step.conversation_title,
             &mut step.device,
             &mut step.task,
             &mut step.tool,
@@ -362,6 +370,8 @@ impl Log {
             time: millis(),
             device: transport::device(),
             client: request.client.clone(),
+            conversation_id: request.conversation_id.clone(),
+            conversation_title: request.conversation_title.clone(),
             task: request.task.clone(),
             hosts: plan.hosts.clone(),
             host_names: plan.host_names.clone(),
@@ -629,6 +639,8 @@ mod tests {
             targets: plan.targets.clone(),
             detail: plan.detail.clone(),
             summary: plan.summary.clone(),
+            conversation_id: String::new(),
+            conversation_title: String::new(),
         };
         let secrets = Secrets::new(&vault, &args);
         let log = Log::start(&db, &request, &plan, &secrets)?;

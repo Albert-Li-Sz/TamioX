@@ -42,17 +42,30 @@ type Active<'a> = dyn Fn() -> bool + Sync + 'a;
 
 enum Action {
     Hosts,
-    Host { extended: bool },
-    Metrics { extended: bool },
+    Host {
+        extended: bool,
+    },
+    Metrics {
+        extended: bool,
+    },
     Export,
     Run(runner::Command),
     Identities,
     Snippets(String),
     Forwards,
     Activity(usize),
+    Audit {
+        limit: usize,
+        conversation_id: String,
+        conversation_title: String,
+        include_output: bool,
+    },
     Report,
     Change(Box<changes::Change>),
-    Switch { id: String, start: bool },
+    Switch {
+        id: String,
+        start: bool,
+    },
 }
 
 pub(crate) struct Plan {
@@ -207,6 +220,18 @@ impl Plan {
                 self.hosts.first().map(String::as_str),
                 limit,
             )),
+            Action::Audit {
+                limit,
+                conversation_id,
+                conversation_title,
+                include_output,
+            } => crate::audit::read_for_agent(
+                crate::store(app)?,
+                limit,
+                &conversation_id,
+                &conversation_title,
+                include_output,
+            ),
             Action::Report => Ok(json!({"recorded":step_id})),
             Action::Change(_) => unreachable!(),
         }
@@ -368,6 +393,19 @@ pub(crate) fn prepare(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
                 false,
             )
         }
+        "get_audit" => Plan::new(
+            vault,
+            Action::Audit {
+                limit: args["limit"].as_u64().unwrap_or(50) as usize,
+                conversation_id: field(args, "conversation_id").to_owned(),
+                conversation_title: field(args, "conversation_title").to_owned(),
+                include_output: args["include_output"] == true,
+            },
+            &[],
+            "Read MCP audit",
+            "Redacted audit records filtered by conversation metadata",
+            false,
+        ),
         "log_activity" => {
             let hosts = records::targets(vault, args)?;
             let summary = field(args, "summary");

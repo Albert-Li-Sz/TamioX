@@ -75,6 +75,12 @@ struct Origin {
     fingerprint: Option<String>,
 }
 
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct Conversation {
+    pub(crate) id: String,
+    pub(crate) title: String,
+}
+
 #[derive(Clone, Serialize)]
 struct Request {
     id: String,
@@ -86,6 +92,10 @@ struct Request {
     summary: String,
     targets: Vec<String>,
     detail: String,
+    #[serde(rename = "conversationId", skip_serializing_if = "String::is_empty")]
+    conversation_id: String,
+    #[serde(rename = "conversationTitle", skip_serializing_if = "String::is_empty")]
+    conversation_title: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -188,6 +198,13 @@ impl Settings {
                 Instant::now() + Duration::from_secs(3600),
                 millis() + 3_600_000,
             )),
+            Decision::Timed(duration_ms) => {
+                let duration_ms = duration_ms.clamp(60_000, 30 * 24 * 3_600_000);
+                Some((
+                    Instant::now() + Duration::from_millis(duration_ms),
+                    millis() + duration_ms,
+                ))
+            }
             Decision::Always => None,
             _ => anyhow::bail!("Invalid decision"),
         };
@@ -210,12 +227,12 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy)]
 pub enum Decision {
     Deny,
     Once,
     Hour,
+    Timed(u64),
     Always,
 }
 
@@ -388,7 +405,7 @@ impl Live {
         let permit = match decision {
             Decision::Deny => None,
             Decision::Once => Some(Permit::Once),
-            Decision::Hour | Decision::Always => {
+            Decision::Hour | Decision::Timed(_) | Decision::Always => {
                 let mut settings = self.settings.clone().context("MCP disabled")?;
                 let permit = settings.remember(pending, decision)?;
                 settings.save(db, self.settings.as_ref(), trace::End::Superseded)?;
@@ -529,8 +546,21 @@ pub fn agent_status(app: AppHandle) -> Value {
 }
 
 #[tauri::command]
-pub async fn decide(app: AppHandle, id: String, decision: Decision) -> Reply<()> {
+pub async fn decide(
+    app: AppHandle,
+    id: String,
+    decision: String,
+    duration_ms: Option<u64>,
+) -> Reply<()> {
     crate::blocking(move || {
+        let decision = match decision.trim().to_ascii_lowercase().as_str() {
+            "deny" => Decision::Deny,
+            "once" => Decision::Once,
+            "always" => Decision::Always,
+            "hour" => Decision::Hour,
+            "timed" => Decision::Timed(duration_ms.unwrap_or(3_600_000)),
+            _ => anyhow::bail!("Unknown authorization duration"),
+        };
         let result = app
             .state::<Agent>()
             .lock()
@@ -687,10 +717,34 @@ fn approve(
     permit
 }
 
+#[allow(dead_code)]
 fn prepare(
     call: &Call,
     client: &str,
     origin: &Origin,
+    tool: &str,
+    args: &Value,
+    vault: &Vault,
+    secrets: &Secrets<'_>,
+) -> Result<(Request, agent_tools::Plan)> {
+    prepare_with_conversation(
+        call,
+        client,
+        origin,
+        &Conversation::default(),
+        tool,
+        args,
+        vault,
+        secrets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_with_conversation(
+    call: &Call,
+    client: &str,
+    origin: &Origin,
+    conversation: &Conversation,
     tool: &str,
     args: &Value,
     vault: &Vault,
@@ -729,6 +783,8 @@ fn prepare(
             .map(|s| secrets.clean(s.clone()))
             .collect(),
         detail: secrets.clean(plan.detail.clone()),
+        conversation_id: secrets.log(&conversation.id),
+        conversation_title: secrets.log(&conversation.title),
     };
     // An action with obscured text cannot be reviewed reliably.
     ensure!(
@@ -740,11 +796,13 @@ fn prepare(
     Ok((request, plan))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     app: &AppHandle,
     call: Arc<Call>,
     client: &str,
     origin: &Origin,
+    conversation: &Conversation,
     tool: &str,
     args: &Value,
     resource: bool,
@@ -756,7 +814,16 @@ fn execute(
         .snapshot()
         .map_err(|_| anyhow::anyhow!("Vault unavailable"))?;
     let secrets = Secrets::new(&vault, args);
-    let (mut request, plan) = match prepare(&call, client, origin, tool, args, &vault, &secrets) {
+    let (mut request, plan) = match prepare_with_conversation(
+        &call,
+        client,
+        origin,
+        conversation,
+        tool,
+        args,
+        &vault,
+        &secrets,
+    ) {
         Ok(prepared) => prepared,
         Err(err) => {
             trace::reject(db, client, origin, tool, &err.to_string(), &secrets)
@@ -877,6 +944,8 @@ mod tests {
             summary: "List".into(),
             targets: Vec::new(),
             detail: String::new(),
+            conversation_id: String::new(),
+            conversation_title: String::new(),
         };
         let mut call = Call::new(0);
         call.id = id.into();

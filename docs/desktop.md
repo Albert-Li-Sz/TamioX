@@ -3,7 +3,7 @@
 The `main` branch targets macOS, Windows and Linux. The desktop interface uses
 React and TypeScript in Tauri 2. Rust owns SSH, local PTYs, file operations,
 the encrypted vault and MCP. This guide tracks the development branch.
-For released builds, see the [v0.5.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.5.0/docs/desktop.md).
+For released builds, see the [v0.6.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.6.0/docs/desktop.md).
 See the [user guide](guide.zh-CN.md) and [Tamio 0.3.3 comparison](parity.md)
 for the feature inventory and differences from the original Mac client.
 
@@ -114,7 +114,7 @@ Tauri reads the platform configuration in `src-tauri` and writes packages to
 The [Desktop workflow](../.github/workflows/desktop.yml) tests all three
 targets. It opens the MSI database, inspects the DEB and extracts the AppImage.
 Each packaged executable starts with a clean vault on an ephemeral runner.
-Two stdio clients check initialization, the list of 23 tools, the hosts resource
+Two stdio clients check initialization, the list of 24 tools, the hosts resource
 and ping over the platform's transport. These checks use no saved servers.
 Linux uses Xvfb, a private D-Bus session and a temporary keyring.
 Ordinary Mac CI applies an ad hoc signature, mounts the DMG read-only and
@@ -189,7 +189,7 @@ by commit and download stable builds from GitHub Releases.
   Client processes communicate over stdio with a shared desktop host via
   a local Unix socket or Windows named pipe. Requests expire after two
   minutes. Each connection supports cancellation and up to eight pending
-  requests. The [skill](../skills/tamiox/SKILL.md) describes all 23 tools.
+  requests. The [skill](../skills/tamiox/SKILL.md) describes all 24 tools.
   Use the same `task` for related actions. Review sources and target commands
   before approving. A remembered grant covers all servers for that client.
   Saved login secrets are excluded from responses. Terminal output and

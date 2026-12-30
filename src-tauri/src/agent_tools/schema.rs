@@ -87,6 +87,12 @@ fn definitions() -> &'static [Value] {
             add(name, description, json!({"forward":string}), &["forward"], false);
         }
         add("get_activity", "Read recent activity by task, newest first. Filtering by host includes steps and outputs from other servers in the same task. Retains up to 5000 tasks, 100 steps per task, subject to a 16 MiB history limit.", json!({"host":host,"limit":{"type":"integer","minimum":0,"maximum":5000,"default":50}}), &[], true);
+        add("get_audit", "Read bounded, redacted MCP audit records for an auditor. Conversation filters keep one review thread together. Outputs are omitted unless include_output=true.", json!({
+            "conversation_id":{"type":"string","description":"Exact conversation ID from the MCP initialize metadata."},
+            "conversation_title":{"type":"string","description":"Exact conversation title from the MCP initialize metadata."},
+            "limit":{"type":"integer","minimum":1,"maximum":500,"default":50},
+            "include_output":{"type":"boolean","default":false}
+        }), &[], true);
         add("log_activity", "Report work done outside TamioX. Include what changed and why. Never include secrets.", json!({"hosts":hosts,"summary":string,"details":string,"commands":strings}), &["hosts","summary"], false);
         tools
     })

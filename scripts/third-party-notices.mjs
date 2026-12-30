@@ -48,7 +48,13 @@ for (const [path, pkg] of Object.entries(npm)) {
   const { name, version, module } = JSON.parse(read(join(path, "package.json")))
   if (version !== pkg.version) throw new Error(`Run npm ci to install ${name} ${pkg.version}`)
   const label = `npm · ${name} ${version}`
-  collect(path, label)
+  if (name === "gsap") {
+    // GSAP publishes its standard no-charge license as package metadata and a
+    // web document instead of a LICENSE file in the npm tarball.
+    add(`${label} / package.json license`, pkg.license + "\nhttps://gsap.com/standard-license/")
+  } else {
+    collect(path, label)
+  }
   if (name === "@xterm/xterm") {
     // The stylesheet credits the original VT100 implementation separately.
     const css = read(join(path, "css/xterm.css"))
@@ -124,7 +130,13 @@ const bindings = [
 ]
 for (const name of new Set([...runtime, ...bindings].sort())) {
   const { directory, label } = crate(name)
-  collect(directory, label)
+  if (name === "nfs") {
+    // nfs 0.1.0 declares Apache-2.0 in Cargo.toml but does not include a
+    // standalone notice file in the published crate archive.
+    add(`${label} / Cargo.toml license`, "Apache-2.0\nhttps://crates.io/crates/nfs/0.1.0")
+  } else {
+    collect(directory, label)
+  }
 }
 
 // The native sources carry notices distinct from those of their Rust wrappers.

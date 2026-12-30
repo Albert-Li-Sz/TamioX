@@ -45,6 +45,9 @@ pub fn terminal(
         Protocol::Telnet => telnet(login, cols, rows, rx, events),
         Protocol::Vnc => bail!("VNC desktop sessions are not available in this build yet."),
         Protocol::Rdp => bail!("RDP desktop sessions are not available in this build yet."),
+        Protocol::Ftp | Protocol::Smb | Protocol::Webdav | Protocol::Nfs => {
+            bail!("File protocols do not provide terminal sessions.")
+        }
         Protocol::Ssh => bail!("SSH sessions must use the SSH transport."),
     }
 }

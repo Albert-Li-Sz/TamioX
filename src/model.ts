@@ -1,5 +1,7 @@
 export type Auth = "agent" | "auto" | "password" | "key" | "identity" | "none" | "pending"
-export type Protocol = "ssh" | "telnet" | "vnc" | "rdp"
+export type Protocol = "ssh" | "telnet" | "vnc" | "rdp" | "ftp" | "smb" | "webdav" | "nfs"
+export type DevicePreset = "server" | "switch" | "nas" | "router" | "custom"
+export type FtpSecurity = "required" | "preferred" | "plain"
 export interface Host {
   id: string
   name: string
@@ -8,6 +10,9 @@ export interface Host {
   address: string
   port: number
   protocol?: Protocol
+  preset?: DevicePreset
+  ftpSecurity?: FtpSecurity
+  region?: string
   username: string
   auth: Auth
   identity: string
@@ -102,6 +107,8 @@ export const newHost = (): Host => ({
   address: "",
   port: 22,
   protocol: "ssh",
+  preset: "server",
+  ftpSecurity: "required",
   username: "root",
   name: "",
   group: "",
@@ -112,6 +119,27 @@ export const newHost = (): Host => ({
   comment: "",
   startup: "",
 })
+
+export const protocolPorts: Record<Protocol, number> = {
+  ssh: 22,
+  telnet: 23,
+  vnc: 5900,
+  rdp: 3389,
+  ftp: 21,
+  smb: 445,
+  webdav: 443,
+  nfs: 2049,
+}
+
+export const fileProtocols = new Set<Protocol>(["ssh", "ftp", "smb", "webdav", "nfs"])
+
+export const presetDefaults: Record<DevicePreset, { protocols: Protocol[]; protocol: Protocol; port: number }> = {
+  server: { protocols: ["ssh", "ftp", "webdav"], protocol: "ssh", port: 22 },
+  switch: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
+  nas: { protocols: ["smb", "webdav", "nfs", "ftp", "ssh"], protocol: "smb", port: 445 },
+  router: { protocols: ["ssh", "telnet"], protocol: "ssh", port: 22 },
+  custom: { protocols: ["ssh", "telnet", "ftp", "smb", "webdav", "nfs", "vnc", "rdp"], protocol: "ssh", port: 22 },
+}
 export interface Metric {
   error?: string
   history?: import("./monitorModel").TrendPoint[]

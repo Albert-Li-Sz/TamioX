@@ -1,5 +1,6 @@
+use crate::store::Protocol;
 use crate::{
-    blocking,
+    blocking, file_backends,
     session::{self, Event, Jobs},
     snapshot, Reply,
 };
@@ -293,6 +294,107 @@ fn remote_entry(name: &str, m: &FileStat) -> Option<Entry> {
             EntryId::RemoteOwner(m.uid.unwrap_or_default()),
             u64::from(m.gid.unwrap_or_default()),
         ),
+    })
+}
+
+fn generic_entry(item: file_backends::Entry) -> Entry {
+    let mut state = DefaultHasher::new();
+    item.name.hash(&mut state);
+    item.size.hash(&mut state);
+    item.modified.hash(&mut state);
+    item.mode.hash(&mut state);
+    Entry {
+        name: item.name.clone(),
+        dir: item.dir,
+        link: item.link,
+        size: item.size,
+        modified: item.modified,
+        permissions: item
+            .mode
+            .map(|mode| permissions(mode, item.dir, item.link))
+            .unwrap_or_default(),
+        unix_mode: item.mode.map(|mode| mode & 0o777),
+        unavailable: None,
+        hidden: item.name.starts_with('.'),
+        stamp: (EntryId::RemoteOwner(state.finish() as u32), item.size),
+    }
+}
+
+fn generic_path(path: &str) -> Result<PathBuf> {
+    let path = if path.is_empty() { "/" } else { path };
+    ensure!(
+        !path.contains('\0') && !path.contains('\\'),
+        "Unsupported remote filename"
+    );
+    let path = PathBuf::from(path);
+    ensure!(path.is_absolute(), "Enter an absolute remote folder");
+    for component in path.components() {
+        ensure!(
+            !matches!(component, std::path::Component::ParentDir),
+            "Invalid remote folder"
+        );
+    }
+    Ok(path)
+}
+
+fn generic_listing(
+    client: &file_backends::Client,
+    location: &Location,
+    action: Option<&str>,
+    name: Option<&str>,
+    new_name: Option<&str>,
+    names: Option<&[String]>,
+) -> Result<Listing> {
+    let path = generic_path(&location.path)?;
+    if let Some(action) = action {
+        let selected = names
+            .filter(|items| !items.is_empty())
+            .map(|items| items.to_vec())
+            .unwrap_or_else(|| name.map(|value| vec![value.to_owned()]).unwrap_or_default());
+        match action {
+            "remove" => {
+                ensure!(!selected.is_empty(), "Missing filename");
+                for item in selected {
+                    safe_remote_name(&item)?;
+                    let child = path.join(&item);
+                    let entry = client.stat(&child)?;
+                    client.remove(&child, entry.dir)?;
+                }
+            }
+            "mkdir" => {
+                let item = name.context("Missing filename")?;
+                safe_remote_name(item)?;
+                client.mkdir(&path.join(item))?;
+            }
+            "rename" => {
+                let source = name.context("Missing filename")?;
+                let target = new_name.context("Enter a new name")?;
+                safe_remote_name(source)?;
+                safe_remote_name(target)?;
+                if source != target {
+                    client.rename(&path.join(source), &path.join(target))?;
+                }
+            }
+            _ => bail!("Unknown file action"),
+        }
+    }
+    let entries = client
+        .list(&path)?
+        .into_iter()
+        .filter_map(|item| {
+            safe_remote_name(&item.name)
+                .ok()
+                .map(|_| generic_entry(item))
+        })
+        .collect();
+    Ok(Listing {
+        path: path.to_string_lossy().replace('\\', "/"),
+        parent: path
+            .parent()
+            .map(|parent| parent.to_string_lossy().replace('\\', "/")),
+        entries,
+        case_sensitive: None,
+        binding: None,
     })
 }
 
@@ -807,6 +909,21 @@ impl Browsers {
         );
         Ok(listing)
     }
+
+    fn browse_generic(
+        &self,
+        remote: Remote,
+        read_only: bool,
+        run: impl Fn(file_backends::Shared, &str) -> Result<Listing>,
+    ) -> Result<Listing> {
+        let (client, account) = remote.connect_generic()?;
+        let listing = run(client, &account)?;
+        if !read_only {
+            // A write operation has already completed before this method
+            // returns. The caller still rechecks the binding after the call.
+        }
+        Ok(listing)
+    }
 }
 
 #[tauri::command]
@@ -865,6 +982,23 @@ pub async fn browse(
                 .context("Missing server")?;
             let host = vault.host(id)?.clone();
             drop(vault);
+            if host.protocol != Protocol::Ssh {
+                return browsers.browse_generic(remote, action.is_none(), |client, account| {
+                    let current = snapshot(&app)?.catalog;
+                    browsers.reconcile(&current);
+                    let binding = browsers.bind(&host, &current, &location, account)?;
+                    let mut listing = generic_listing(
+                        &client,
+                        &location,
+                        action.as_deref(),
+                        name.as_deref(),
+                        new_name.as_deref(),
+                        names.as_deref(),
+                    )?;
+                    listing.binding = Some(binding);
+                    Ok(listing)
+                });
+            }
             browsers.browse(remote, action.is_none(), |sftp, account| {
                 let current = snapshot(&app)?.catalog;
                 browsers.reconcile(&current);
@@ -975,6 +1109,15 @@ fn transfer_panes(
         .then(|| snapshot(app))
         .transpose()?;
     let (from_login, to_login) = browsers.transfer_logins(vault.as_ref(), from, to)?;
+    ensure!(
+        from_login
+            .as_ref()
+            .is_none_or(|remote| remote.login.host.protocol == Protocol::Ssh)
+            && to_login
+                .as_ref()
+                .is_none_or(|remote| remote.login.host.protocol == Protocol::Ssh),
+        "Transfers for FTP, SMB, WebDAV and NFS are not available in this build"
+    );
     drop(vault);
     let check = || {
         browsers.check(from)?;

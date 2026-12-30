@@ -32,12 +32,12 @@ fn fixture() -> Result<Vault> {
 fn tool_catalog_and_strict_types() {
     let list = tools();
     let definitions = list["tools"].as_array().unwrap();
-    assert_eq!(definitions.len(), 23);
+    assert_eq!(definitions.len(), 24);
     let names: HashSet<_> = definitions
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), 24);
     for t in definitions {
         let schema = &t["inputSchema"];
         assert_eq!(schema["properties"]["task"]["type"], "string");

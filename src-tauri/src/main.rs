@@ -7,6 +7,7 @@ mod audit;
 mod backup;
 mod batch;
 mod desktop;
+mod file_backends;
 mod file_native;
 mod files;
 mod forward;
@@ -32,7 +33,11 @@ mod updates;
 
 use anyhow::{ensure, Result};
 use session::{Event, Input, Jobs};
-use std::sync::{atomic::Ordering, Mutex, OnceLock};
+use std::{
+    net::IpAddr,
+    sync::{atomic::Ordering, Mutex, OnceLock},
+    time::Duration,
+};
 use store::{Catalog, Credential, Edit, Store, Vault};
 use tauri::{ipc::Channel, AppHandle, Manager};
 use tauri_plugin_window_state::StateFlags;
@@ -130,6 +135,37 @@ async fn probe(app: AppHandle, host: String) -> Reply<String> {
 #[tauri::command]
 async fn inspect(app: AppHandle, host: String, view: String) -> Reply<String> {
     blocking(move || ssh::inspect(&snapshot(&app)?.login(&host)?.connect()?, &view)).await
+}
+#[tauri::command]
+async fn resolve_region(address: String) -> Reply<String> {
+    blocking(move || {
+        let Ok(ip) = address.trim().parse::<IpAddr>() else {
+            return Ok(String::new());
+        };
+        if ip.is_loopback() {
+            return Ok("LO".into());
+        }
+        let local = match ip {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        };
+        if local || ip.is_unspecified() {
+            return Ok("LAN".into());
+        }
+        let response = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .get(format!("https://ipapi.co/{ip}/country/"))
+            .send()?;
+        ensure!(response.status().is_success(), "IP region lookup failed");
+        let code = response.text()?.trim().to_ascii_uppercase();
+        ensure!(
+            code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()),
+            "IP region lookup returned an invalid country code"
+        );
+        Ok(code)
+    })
+    .await
 }
 #[tauri::command]
 fn watch(
@@ -310,6 +346,7 @@ fn main() {
             edit,
             probe,
             inspect,
+            resolve_region,
             watch,
             terminal,
             input,

@@ -3,6 +3,9 @@ import { ChevronRight } from "lucide-react"
 import { call, edit, t } from "./api"
 import {
   newHost,
+  presetDefaults,
+  protocolPorts,
+  fileProtocols,
   quick,
   type Auth,
   type Catalog,
@@ -12,6 +15,8 @@ import {
   type Item,
   type Kind,
   type Protocol,
+  type DevicePreset,
+  type FtpSecurity,
   type Snippet,
 } from "./model"
 import { CommentField, multiline, GroupField, readText, useEditorAction } from "./EditorControls"
@@ -99,9 +104,12 @@ function ServerEditor({
   )
   const [identityId, setIdentityId] = useState(base.identity || firstKey?.id || "")
   const [protocol, setProtocol] = useState<Protocol>(base.protocol ?? "ssh")
+  const [preset, setPreset] = useState<DevicePreset>(base.preset ?? "server")
+  const [ftpSecurity, setFtpSecurity] = useState<FtpSecurity>(base.ftpSecurity ?? "required")
   const [keyValid, setKeyValid] = useState(original?.auth === "key")
   const [newIdentity, setNewIdentity] = useState(false)
   const [address, setAddress] = useState(base.address)
+  const [region, setRegion] = useState(base.region ?? "")
   const [username, setUsername] = useState(original?.username ?? initial?.username ?? "")
   const [port, setPort] = useState(String(base.port))
   const [connecting, setConnecting] = useState(false)
@@ -125,6 +133,23 @@ function ServerEditor({
   const loginName = (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser
   const valid = validEndpoint(target) && validPort(Number(port)) && (auth !== "key" || keyValid)
   const disabled = action.busy || !valid
+
+  useEffect(() => {
+    const value = target
+    if (!value) return
+    let live = true
+    const timer = window.setTimeout(() => {
+      void call<string>("resolve_region", { address: value })
+        .then((next) => {
+          if (live && next) setRegion(next)
+        })
+        .catch(() => {})
+    }, 350)
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+    }
+  }, [target])
 
   function parseAddress(value: string) {
     const parsed = quick(value, Number(port))
@@ -185,7 +210,10 @@ function ServerEditor({
       protocol,
       auth: method,
       identity: identity?.id ?? "",
-      folder: protocol === "ssh" ? readText(data, "folder") : "",
+      preset,
+      ftpSecurity,
+      region,
+      folder: protocol === "ssh" || fileProtocols.has(protocol) ? readText(data, "folder") : "",
       comment: multiline(data, "comment", base.comment),
       startup: protocol === "ssh" ? readText(data, "startup") : "",
       proxy: protocol === "ssh" ? readText(data, "proxy") : "",
@@ -337,8 +365,7 @@ function ServerEditor({
               onChange={(e) => {
                 const next = e.target.value as Protocol
                 setProtocol(next)
-                const defaults: Record<Protocol, number> = { ssh: 22, telnet: 23, vnc: 5900, rdp: 3389 }
-                if (!port || Number(port) === defaults[protocol]) setPort(String(defaults[next]))
+                if (!port || Number(port) === protocolPorts[protocol]) setPort(String(protocolPorts[next]))
                 if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending"].includes(auth))
                   setAuth("password")
               }}
@@ -347,6 +374,32 @@ function ServerEditor({
               <option value="telnet">Telnet</option>
               <option value="vnc">VNC</option>
               <option value="rdp">RDP</option>
+            <option value="ftp">FTP</option>
+            <option value="smb">SMB</option>
+            <option value="webdav">WebDAV</option>
+            <option value="nfs">NFS</option>
+            </select>
+          </label>
+          <label>
+            {t("Device preset")}
+            <select
+              name="preset"
+              value={preset}
+              onChange={(e) => {
+                const next = e.target.value as DevicePreset
+                setPreset(next)
+                const defaults = presetDefaults[next]
+                if (!protocol || protocol === presetDefaults[preset].protocol) {
+                  setProtocol(defaults.protocol)
+                  setPort(String(defaults.port))
+                }
+              }}
+            >
+              <option value="server">{t("Server")}</option>
+              <option value="switch">{t("Switch")}</option>
+              <option value="nas">{t("NAS")}</option>
+              <option value="router">{t("Router")}</option>
+              <option value="custom">{t("Custom")}</option>
             </select>
           </label>
           <label>
@@ -454,6 +507,30 @@ function ServerEditor({
                     "Files follows the terminal folder. New terminals ask bash, zsh or fish to report the folder at each prompt.",
                   )}
                 </small>
+              </>
+            ) : fileProtocols.has(protocol) ? (
+              <>
+                <label>
+                  {protocol === "smb" ? t("SMB share") : t("File start folder")}
+                  <input
+                    name="folder"
+                    placeholder={protocol === "smb" ? "documents" : "/"}
+                    defaultValue={base.folder}
+                    spellCheck={false}
+                    autoCapitalize="none"
+                  />
+                </label>
+                {protocol === "ftp" && (
+                  <label>
+                    {t("FTP security")}
+                    <select value={ftpSecurity} onChange={(e) => setFtpSecurity(e.target.value as FtpSecurity)}>
+                      <option value="required">{t("FTPS required")}</option>
+                      <option value="preferred">{t("FTPS preferred")}</option>
+                      <option value="plain">{t("Plain FTP")}</option>
+                    </select>
+                  </label>
+                )}
+                <small>{t("File protocols are limited to the Files workspace.")}</small>
               </>
             ) : (
               <small>{t("SSH advanced options are available for SSH servers only.")}</small>

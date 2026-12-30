@@ -29,7 +29,7 @@ pub enum Auth {
 
 /// The transport used by a saved server. Older vaults omit this field and
 /// deserialize as SSH so existing records keep their original behaviour.
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     #[default]
@@ -37,6 +37,30 @@ pub enum Protocol {
     Telnet,
     Vnc,
     Rdp,
+    Ftp,
+    Smb,
+    Webdav,
+    Nfs,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicePreset {
+    #[default]
+    Server,
+    Switch,
+    Nas,
+    Router,
+    Custom,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum FtpSecurity {
+    #[default]
+    Required,
+    Preferred,
+    Plain,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -50,6 +74,12 @@ pub struct Host {
     pub port: u16,
     #[serde(default)]
     pub protocol: Protocol,
+    #[serde(default)]
+    pub preset: DevicePreset,
+    #[serde(default)]
+    pub ftp_security: FtpSecurity,
+    #[serde(default)]
+    pub region: String,
     pub username: String,
     pub auth: Auth,
     pub identity: String,

@@ -42,7 +42,7 @@ type Request = {
   targets: string[]
   detail: string
 }
-type Decision = "deny" | "once" | "hour" | "always"
+type Decision = "deny" | "once" | "timed" | "always"
 type Grant = { id: string; client: string; source: string; expiresAt: number | null; superseded: boolean }
 type Status = {
   enabled: boolean
@@ -143,6 +143,7 @@ function Approval({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [resolved, setResolved] = useState(false)
+  const [durationHours, setDurationHours] = useState("1")
   const [left, setLeft] = useState(() => approvalSeconds(deadline, performance.now()))
   useEffect(() => {
     let timer: number | undefined
@@ -161,12 +162,12 @@ function Approval({
   )
   if (resolved) return null
   const remember = request.remember && !!request.source
-  const decide = async (decision: Decision) => {
+  const decide = async (decision: Decision, durationMs?: number) => {
     if (busy) return
     if (performance.now() >= deadline) return refresh()
     setBusy(true)
     try {
-      await call("decide", { id: request.id, decision })
+      await call("decide", { id: request.id, decision, durationMs })
       setResolved(true)
     } catch (e) {
       setError(t(String(e)))
@@ -175,6 +176,8 @@ function Approval({
       refresh()
     }
   }
+  const hours = Number(durationHours)
+  const validDuration = Number.isFinite(hours) && hours >= 1 && hours <= 720
   return (
     <Modal
       title={t("Review MCP request")}
@@ -234,7 +237,7 @@ function Approval({
         <p>
           {remember
             ? t(
-                "Allow for 1 Hour and Always Allow cover reads, commands and changes on all servers for this client version. Revoke access in Settings → MCP.",
+                "A timed approval and Always Allow cover future requests for this client version. Revoke access in Settings → MCP.",
               )
             : t("This request requires a separate approval. Only one-time access is available.")}
         </p>
@@ -250,9 +253,25 @@ function Approval({
         </button>
         {remember && (
           <>
-            <button className="border" disabled={busy || !left} onClick={() => void decide("hour")}>
-              {t("Allow for 1 Hour")}
-            </button>
+            <label className="mcpDuration">
+              <span>{t("Hours")}</span>
+              <input
+                type="number"
+                min="1"
+                max="720"
+                step="1"
+                value={durationHours}
+                aria-label={t("Authorization duration in hours")}
+                onChange={(event) => setDurationHours(event.target.value)}
+              />
+              <button
+                className="border"
+                disabled={busy || !left || !validDuration}
+                onClick={() => void decide("timed", Math.round(hours * 3_600_000))}
+              >
+                {t("Set duration")}
+              </button>
+            </label>
             <button className="border" disabled={busy || !left} onClick={() => void decide("always")}>
               {t("Always Allow")}
             </button>
@@ -269,7 +288,7 @@ function Approval({
 const serverDescription =
   "With your approval, agents can read server details, live status and activity, run commands and manage servers, SSH identities, snippets and port forwards. TamioX logs access and never shares saved passwords or private keys."
 const approvalDescription =
-  "Reads and activity reports also require approval. Each request expires after two minutes in the queue. Remembered access applies to one client version on all servers. Some actions always require separate approval. Turning off MCP clears one-hour grants."
+  "Reads and activity reports also require approval. Each request expires after two minutes in the queue. Remembered access applies to one client version on all servers. Some actions always require separate approval. Turning off MCP clears timed grants."
 const skillDescription =
   "Teaches an agent to read server activity first, run commands through TamioX and report changes made by other means."
 const sections = [
@@ -282,7 +301,9 @@ const sections = [
     "Client name",
     "Running",
     "Revoke",
-    "Allow for 1 Hour",
+    "Set duration",
+    "Hours",
+    "Authorization duration in hours",
     "Always Allow",
     "Model Context Protocol",
     "AI",

@@ -263,7 +263,7 @@ function ServerList(props: ManageProps) {
                 const identity = h.auth === "identity" ? identities.get(h.identity) || "—" : authName(h)
                 const last = t(relativeTime(h.lastUsed, now, relative))
                 const lastFull = h.lastUsed && last !== t("Never") ? date.format(h.lastUsed) : last
-                const flag = redact === "none" && countryFlag(h.name)
+                const flag = redact === "none" && countryFlag(h.region ?? "")
                 const network = "↑ " + serverRate(m?.up) + "  ↓ " + serverRate(m?.down)
                 const details = [name, t("Identity") + " · " + identity, t("Last used") + " · " + lastFull]
                 if (m?.os)

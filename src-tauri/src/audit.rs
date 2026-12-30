@@ -4,7 +4,10 @@ pub(crate) mod commands;
 mod storage;
 pub(crate) use storage::*;
 
+use crate::store::Store;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -14,6 +17,8 @@ pub(crate) struct Record {
     pub device: String,
     pub client: String,
     pub source: String,
+    pub conversation_id: String,
+    pub conversation_title: String,
     pub task: String,
     pub task_id: String,
     pub tool: String,
@@ -69,6 +74,66 @@ pub(crate) struct Policy {
     pub output_days: u32,
     pub history_days: u32,
     pub limit_mib: u32,
+}
+
+/// Return a bounded, redacted audit view for an MCP auditor.
+///
+/// The detailed audit remains encrypted at rest. This helper only exposes
+/// records selected by conversation metadata and never returns credentials.
+pub(crate) fn read_for_agent(
+    db: &Store,
+    limit: usize,
+    conversation_id: &str,
+    conversation_title: &str,
+    include_output: bool,
+) -> Result<Value> {
+    maintain(db)?;
+    let vault = db.snapshot()?;
+    let mut records = Vec::new();
+    let requested = limit.clamp(1, 500);
+    let mut before = 0;
+    while records.len() < requested {
+        let page = scan(db, before, 500)?;
+        let exhausted = page.len() < 500;
+        for (sequence, record) in page {
+            before = sequence;
+            if (!conversation_id.is_empty() && record.conversation_id != conversation_id)
+                || (!conversation_title.is_empty()
+                    && record.conversation_title != conversation_title)
+            {
+                continue;
+            }
+            let mut entry = if include_output {
+                get(db, &record.id)?.unwrap_or_else(|| Entry {
+                    record: record.clone(),
+                    ..Entry::default()
+                })
+            } else {
+                Entry {
+                    record: record.clone(),
+                    ..Entry::default()
+                }
+            };
+            crate::agent::scrub_audit(&vault, &mut entry);
+            records.push(json!({
+                "record": entry.record,
+                "outputs": include_output.then_some(entry.outputs),
+            }));
+            if records.len() >= requested {
+                break;
+            }
+        }
+        if exhausted {
+            break;
+        }
+    }
+    let count = records.len();
+    Ok(json!({
+        "records": records,
+        "count": count,
+        "policy": policy(db)?,
+        "outputsIncluded": include_output,
+    }))
 }
 
 impl Default for Policy {

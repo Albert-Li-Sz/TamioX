@@ -29,6 +29,7 @@ import { matchesHost } from "./managementModel"
 import {
   empty,
   endpoint,
+  fileProtocols,
   type Catalog,
   type Forward,
   type Host,
@@ -429,7 +430,7 @@ function App() {
     if (!h || force || getPreferences().openSession) go(id)
   }
   function showFiles(h: Host) {
-    if (protocol(h) !== "ssh") return report("File browsing is available for SSH servers only.")
+    if (!fileProtocols.has(protocol(h))) return report("File browsing is not available for this protocol.")
     enable(h, () => {
       setFiles((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
       go(fileRoute(h.id))

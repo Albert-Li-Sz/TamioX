@@ -1,5 +1,7 @@
 import type { Host, Identity } from "./model"
 
+const fileProtocols = new Set(["ssh", "ftp", "smb", "webdav", "nfs"])
+
 export const serverChanged = "The server or its trusted key changed. Reconnect before continuing."
 export const accountChanged = "The SSH account changed. Reopen the connection."
 export function sessionRejected(error: unknown) {
@@ -67,7 +69,12 @@ export function fileTargets(
   const targets = new Map<string, Binding>()
   for (const host of hosts) {
     const key = endpoint(host)
-    const fingerprint = known[key]
+    const protocol = host.protocol ?? "ssh"
+    const fingerprint = fileProtocols.has(protocol)
+      ? protocol === "ssh"
+        ? known[key]
+        : `protocol:${protocol}`
+      : undefined
     if (!fingerprint) continue
     const accounts = loginAccounts(host, identities)
     if (!accounts.size) continue
