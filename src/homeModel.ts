@@ -18,10 +18,13 @@ export function reflowTop(top: number, height: number, from: number, to: number,
 // Keep whole rows mounted beyond the viewport so Tab and Shift-Tab can
 // reach adjoining cards without a separate keyboard navigation model.
 export function cardWindow(count: number, width: number, height: number, top: number) {
+  if (count <= 0) return { start: 0, end: 0, before: 0, after: 0 }
   const columns = cardColumns(width)
   const rows = Math.ceil(count / columns)
-  const first = Math.max(0, Math.min(rows - 1, Math.floor(top / row)) - 3)
-  const last = Math.min(rows, Math.ceil((top + height) / row) + 3)
+  const maxTop = Math.max(0, rows * row - Math.max(height, row))
+  const safeTop = Math.min(Math.max(0, Number.isFinite(top) ? top : 0), maxTop)
+  const first = Math.max(0, Math.min(rows - 1, Math.floor(safeTop / row)) - 3)
+  const last = Math.min(rows, Math.ceil((safeTop + Math.max(height, row)) / row) + 3)
   return {
     start: first * columns,
     end: Math.min(count, last * columns),

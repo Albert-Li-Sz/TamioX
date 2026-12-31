@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Copy, Eye, EyeOff } from "lucide-react"
 import { t, writeClipboard } from "./api"
+import { SlidingSegments } from "./SlidingSegments"
 
 export function Choices<T extends string>({
   label,
@@ -14,7 +15,7 @@ export function Choices<T extends string>({
   select: (value: T) => void
 }) {
   return (
-    <div className="segments" role="group" aria-label={t(label)}>
+    <SlidingSegments role="group" aria-label={t(label)}>
       {options.map(([value, name]) => (
         <button
           key={value}
@@ -26,7 +27,7 @@ export function Choices<T extends string>({
           {t(name)}
         </button>
       ))}
-    </div>
+    </SlidingSegments>
   )
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react"
-import { CodeXml, Redo2, RotateCcw, Undo2 } from "lucide-react"
+import { CodeXml, Redo2, RotateCcw, Undo2, X } from "lucide-react"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
@@ -157,8 +157,13 @@ function Heading({ section, config }: { section: TerminalSection; config: Termin
         </button>
       </div>
       <dialog ref={reset} className="prompt" aria-label={t("Reset terminal settings?")}>
-        <div className="termResetText">
+        <div className="sheetTitle">
           <strong>{t("Reset terminal settings?")}</strong>
+          <button type="button" className="icon" aria-label={t("Close")} onClick={() => reset.current?.close()}>
+            <X />
+          </button>
+        </div>
+        <div className="sheetBody termResetText">
           <p>
             {t(
               "Restore all seven terminal categories to their defaults. App settings and clipboard permissions stay unchanged.",
@@ -166,9 +171,12 @@ function Heading({ section, config }: { section: TerminalSection; config: Termin
           </p>
         </div>
         <footer>
-          <button onClick={() => reset.current?.close()}>{t("Cancel")}</button>
+          <button type="button" className="border" onClick={() => reset.current?.close()}>
+            {t("Cancel")}
+          </button>
           <button
-            className="destructive"
+            type="button"
+            className="primary destructive"
             onClick={() => {
               reset.current?.close()
               edit({})

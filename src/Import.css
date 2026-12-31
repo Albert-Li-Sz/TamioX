@@ -62,7 +62,7 @@
 .importForm .sshCandidate {
   border: 1px solid var(--line);
   padding: 12px 14px;
-  border-radius: 12px;
+  border-radius: var(--radius-md);
 }
 .importForm .importOptions > * + * {
   margin-top: 10px;
@@ -74,9 +74,6 @@
   display: block;
   width: 100%;
   min-width: 0;
-}
-.importForm .importOptions[open] summary svg {
-  transform: rotate(90deg);
 }
 .importForm .sshCandidates,
 .importForm .sshCandidate:not([hidden]),
@@ -100,7 +97,7 @@
 .importForm .importPath,
 .importForm .sshProxy {
   background: var(--sunken);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 9px 10px;
 }
 .importForm .sshWarning {

@@ -186,7 +186,7 @@ export function EditFiles({
           )}
         </div>
         <footer>
-          <button type="button" onClick={close}>
+          <button type="button" className="border" onClick={close}>
             {t("Cancel")}
           </button>
           <button className={remove ? "primary destructive" : "primary"} disabled={invalid}>

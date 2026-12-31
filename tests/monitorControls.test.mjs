@@ -23,6 +23,7 @@ function compile(file, extra = "") {
 }
 const monitor = compile("Monitor.tsx", "\nexport { Processes, Containers, ConfirmAction, createFeed }")
 const ring = compile("MetricRing.tsx")
+const slidingSegments = compile("SlidingSegments.tsx")
 function controls(id = "", redact = "none") {
   const calls = []
   const menu = { id, render: (entries) => { menu.entries = entries } }
@@ -42,12 +43,14 @@ function controls(id = "", redact = "none") {
       },
     },
     "./MetricRing": {},
+    "./SlidingSegments": {},
   }
   function evaluate(text, exports) {
     new Function("exports", "require", "window", text)(exports, (s) => mocks[s] ?? require(s), { clearTimeout })
   }
   const ui = {}
   evaluate(ring, mocks["./MetricRing"])
+  evaluate(slidingSegments, mocks["./SlidingSegments"])
   evaluate(monitor, ui)
   return { ...ui, calls, menu }
 }

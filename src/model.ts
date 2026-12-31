@@ -79,6 +79,12 @@ export interface Forward {
 }
 export type Item = Host | Identity | Snippet | Forward
 export type Kind = "host" | "identity" | "snippet" | "forward"
+export const kinds: Record<Kind, string> = {
+  host: "Server",
+  identity: "Identity",
+  snippet: "Snippet",
+  forward: "Port Forward",
+}
 export interface Catalog {
   temporary?: boolean
   generation?: number

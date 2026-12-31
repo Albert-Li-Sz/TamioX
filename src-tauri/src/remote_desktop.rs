@@ -199,6 +199,23 @@ fn rgba_pixels(format: vnc::PixelFormat, pixels: &[u8]) -> Result<Vec<u8>> {
         "Incomplete VNC framebuffer update"
     );
     let mut output = Vec::with_capacity(pixels.len() / bytes * 4);
+    // Avoid three integer divisions per pixel for the standard 8-bit true-color layout.
+    if bytes == 4 && format.red_max == 255 && format.green_max == 255 && format.blue_max == 255 {
+        for &chunk in pixels.as_chunks::<4>().0 {
+            let value = if format.big_endian {
+                u32::from_be_bytes(chunk)
+            } else {
+                u32::from_le_bytes(chunk)
+            };
+            output.extend([
+                ((value >> format.red_shift) & 0xff) as u8,
+                ((value >> format.green_shift) & 0xff) as u8,
+                ((value >> format.blue_shift) & 0xff) as u8,
+                255,
+            ]);
+        }
+        return Ok(output);
+    }
     for chunk in pixels.chunks_exact(bytes) {
         let value = if bytes == 2 {
             let mut raw = [0_u8; 2];
@@ -411,7 +428,7 @@ fn rdp(
         .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
         .build()
         .context("Could not prepare the RDP connection")?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Could not start the RDP runtime")?;
@@ -660,6 +677,26 @@ mod tests {
         assert_eq!(
             rgba_pixels(format, &[0xff, 0xff]).unwrap(),
             vec![255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn converts_32bit_true_color_fast_path_pixels() {
+        let format = vnc::PixelFormat {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian: false,
+            true_colour: true,
+            red_max: 255,
+            green_max: 255,
+            blue_max: 255,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        };
+        assert_eq!(
+            rgba_pixels(format, &[0x56, 0x34, 0x12, 0x00]).unwrap(),
+            vec![0x12, 0x34, 0x56, 255]
         );
     }
 

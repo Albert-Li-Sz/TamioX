@@ -26,6 +26,7 @@ function fixture({ redact = "none", expand = false } = {}) {
   const deps = {
     "./api": api,
     "./EditorFrame": { Modal: ({ children }) => children },
+    "./SlidingSegments": { SlidingSegments: ({ children }) => children },
     "./desktopHooks": {},
     "./preferences": { usePreferences: () => ({ redact }) },
     "./mcpPlan": { formatPlan: (_, summary, detail) => ({ summary, detail }) },

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -20,9 +20,9 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { language, t } from "./api"
-import { IdentityForm, kinds, Modal } from "./Editor"
+import { Modal } from "./EditorFrame"
 import { copyablePublicKey } from "./EditorCredentials"
-import type { IdentitySelection } from "./EditorIdentity"
+import { IdentityForm, type IdentitySelection } from "./EditorIdentity"
 import { identityName, identitySource, nextIdentityIndex } from "./identityModel"
 import { SnippetIcon } from "./SnippetIcon"
 import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
@@ -41,6 +41,7 @@ import { forwardLabel } from "./forwardModel"
 import {
   countryFlag,
   enabledProtocols,
+  kinds,
   pct,
   protocolNames,
   type Catalog,
@@ -187,7 +188,7 @@ function ServerAddress({ address }: { address: string }) {
 function ServerList(props: ManageProps) {
   const { act, catalog, metrics, select } = props
   const { redact } = usePreferences()
-  const hosts = [...(props.list as Host[])].sort(sortByName)
+  const hosts = useMemo(() => [...(props.list as Host[])].sort(sortByName), [props.list])
   const { context, pick, strip, overlay, selection } = useHostSelection(hosts, props)
   const table = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
@@ -199,7 +200,7 @@ function ServerList(props: ManageProps) {
     return () => observer.disconnect()
   }, [hasHosts])
   const columns = serverColumns(width)
-  const order = hosts.map((host) => host.id)
+  const order = useMemo(() => hosts.map((host) => host.id), [hosts])
   const [focused, setFocused] = useState("")
   const tabStop = selection.has(focused) && order.includes(focused)
     ? focused
@@ -209,9 +210,15 @@ function ServerList(props: ManageProps) {
     const timer = setInterval(() => setNow(Date.now()), 30000)
     return () => clearInterval(timer)
   }, [])
-  const relative = new Intl.RelativeTimeFormat(language, { numeric: "auto" })
-  const date = new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "medium" })
-  const identities = new Map(catalog.identities.map((i) => [i.id, identityName(i, t)]))
+  const relative = useMemo(() => new Intl.RelativeTimeFormat(language, { numeric: "auto" }), [language])
+  const date = useMemo(
+    () => new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "medium" }),
+    [language],
+  )
+  const identities = useMemo(
+    () => new Map(catalog.identities.map((i) => [i.id, identityName(i, t)])),
+    [catalog.identities, language],
+  )
   return (
     <>
       <div className="managementHeading">
@@ -563,7 +570,7 @@ function SnippetList(props: ManageProps) {
   const menu = useMenu()
   const [invalid, setInvalid] = useState(false)
   const { copy, notice } = useCopy()
-  const list = [...(props.list as Snippet[])].sort(sortByName)
+  const list = useMemo(() => [...(props.list as Snippet[])].sort(sortByName), [props.list])
   function start(snippet: Snippet) {
     if (!snippet.code.trim() || snippet.code.includes("\0")) setInvalid(true)
     else run(snippet)

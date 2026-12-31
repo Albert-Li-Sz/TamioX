@@ -15,7 +15,7 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { call, language, t, writeClipboard } from "./api"
-import { Modal } from "./Editor"
+import { Modal } from "./EditorFrame"
 import { sshCommand, forwardCommand } from "./editorCommands"
 import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
 import { hostPort, matchesHost, selectedRange, toggleVisible } from "./managementModel"

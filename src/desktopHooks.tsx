@@ -104,7 +104,9 @@ export function useQuestions() {
       <Modal key={pending.id} title={question.title} close={() => answer(false)}>
         <p className="message">{question.body}</p>
         <footer className="questionActions">
-          <button onClick={() => answer(false)}>{t("Cancel")}</button>
+          <button type="button" className="border" onClick={() => answer(false)}>
+            {t("Cancel")}
+          </button>
           <button
             className={"primary " + (question.danger ? "destructive" : "")}
             onClick={() => answer(true)}

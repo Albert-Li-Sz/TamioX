@@ -61,33 +61,25 @@
   gap: 8px;
   color: var(--secondary);
 }
+.home .cardWorkspaceAction {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+}
 .home .fileWorkspaceError {
-  align-items: flex-start;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--line));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--danger) 7%, transparent);
-  line-height: 1.35;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  margin: 0 auto;
+  color: var(--danger);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 30%, var(--line));
 }
 .home .fileWorkspaceError > svg {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  margin-top: 1px;
-}
-.home .fileWorkspaceError > span {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  max-height: none;
-}
-.home .fileWorkspaceError strong {
-  color: var(--ink);
-  font-size: 12px;
-}
-.home .fileWorkspaceError small {
-  color: var(--secondary);
-  overflow-wrap: anywhere;
+  width: 15px;
+  height: 15px;
 }
 .managementStatus > span {
   overflow: auto;
@@ -116,13 +108,13 @@
   position: fixed;
   width: max-content;
   z-index: 110;
-  background: var(--surface);
-  padding: 5px;
-  border-radius: 12px;
-  box-shadow:
-    0 6px 28px #0002,
-    0 1px 4px #0001,
-    inset 0 0 0 1px var(--line);
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  padding: 4px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md), var(--glass-highlight);
   min-width: min(178px, 90vw);
   max-width: min(320px, 96vw);
   max-height: calc(100vh - 12px);
@@ -132,8 +124,9 @@
   width: 100%;
   justify-content: flex-start;
   gap: 9px;
-  min-height: 27px;
+  min-height: 28px;
   padding: 4px 8px;
+  border-radius: var(--radius-sm);
   text-align: left;
 }
 .managementMenu button:focus-visible {
@@ -188,11 +181,12 @@
   padding: 8px;
   width: max-content;
   max-width: calc(100% - 24px);
-  background: var(--surface);
-  box-shadow:
-    0 6px 20px #0002,
-    inset 0 0 0 1px var(--line);
-  border-radius: 14px;
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-md), var(--glass-highlight);
+  border-radius: var(--radius-lg);
 }
 .managementPicker {
   display: flex;
@@ -548,6 +542,12 @@
   min-height: 172px;
   min-width: 0;
   gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 172px;
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-xs);
+}
+.managementSnippet:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, var(--line)), var(--shadow-sm);
 }
 .managementSnippet > .inline {
   align-items: flex-start;
@@ -646,26 +646,41 @@
 }
 .managementForwards button.managementToggle {
   display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
   width: 32px;
   flex: none;
   min-height: 18px;
   height: 18px;
   padding: 2px;
-  border-radius: 9px;
-  background: var(--tertiary);
-  justify-content: flex-start;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--ink) 22%, transparent);
 }
-.managementForwards button.managementToggle[aria-checked="true"] {
+.managementForwards button.managementToggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 28%, transparent);
+}
+.managementForwards button.managementToggle[aria-checked="true"],
+.managementForwards button.managementToggle[aria-checked="true"]:hover:not(:disabled) {
   background: var(--solid);
-  justify-content: flex-end;
 }
 .managementForwards .managementToggle::before {
   content: "";
-  background: #fff;
+  background: white;
   height: 14px;
   width: 14px;
   border-radius: 50%;
-  box-shadow: 0 1px 2px #0002;
+  box-shadow: var(--shadow-xs);
+}
+.managementForwards button.managementToggle[aria-checked="true"]::before {
+  transform: translateX(14px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .managementForwards button.managementToggle {
+    transition: background-color var(--motion-fast) var(--ease-standard);
+  }
+  .managementForwards .managementToggle::before {
+    transition: transform var(--motion-fast) var(--ease-standard);
+  }
 }
 .editorSheet:has(.forwardOrientation) {
   width: min(520px, calc(100vw - 32px));

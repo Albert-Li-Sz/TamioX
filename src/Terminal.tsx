@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -92,7 +93,7 @@ function retryMessage(retry: Disconnected["retry"], seconds = retrySeconds) {
     .replace("{limit}", String(retryLimit))
 }
 
-export function TerminalPane({
+function TerminalPaneView({
   shell,
   active,
   snippets,
@@ -619,6 +620,19 @@ export function TerminalPane({
     </section>
   )
 }
+
+// Hidden terminal panes stay mounted to preserve scrollback and PTY state. The
+// shell callbacks are event handlers backed by current refs in the shell, so
+// their identity does not need to invalidate an inactive pane on every metric
+// tick or route change.
+export const TerminalPane = memo(TerminalPaneView, (previous, next) =>
+  previous.shell === next.shell &&
+  previous.active === next.active &&
+  previous.snippets === next.snippets &&
+  previous.label === next.label &&
+  previous.font === next.font &&
+  previous.metric === next.metric,
+)
 
 function DisconnectedBanner({
   remote,

@@ -49,13 +49,7 @@ for (const [path, pkg] of Object.entries(npm)) {
   const { name, version, module } = JSON.parse(read(join(path, "package.json")))
   if (version !== pkg.version) throw new Error(`Run npm ci to install ${name} ${pkg.version}`)
   const label = `npm · ${name} ${version}`
-  if (name === "gsap") {
-    // GSAP publishes its standard no-charge license as package metadata and a
-    // web document instead of a LICENSE file in the npm tarball.
-    add(`${label} / package.json license`, pkg.license + "\nhttps://gsap.com/standard-license/")
-  } else {
-    collect(path, label)
-  }
+  collect(path, label)
   if (name === "@xterm/xterm") {
     // The stylesheet credits the original VT100 implementation separately.
     const css = read(join(path, "css/xterm.css"))

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   Activity,
   KeyRound,
@@ -18,11 +18,11 @@ import {
   X,
 } from "lucide-react"
 import { t } from "./api"
-import { kinds } from "./Editor"
 import { ForwardToolbar, ServerToolbar, SlidingSegments, labels } from "./Home"
 import type { MenuAction, ServerActions, useMenu } from "./ManagementControls"
 import {
   categoriesFor,
+  kinds,
   protocolLabel,
   protocolsForCategory,
   type Catalog,
@@ -94,6 +94,22 @@ export function WorkspaceToolbar({
   const host = owner?.host
   const [chooser, setChooser] = useState<RouteKind>()
   const [recentProtocols, setRecentProtocols] = useState<Record<string, Protocol>>({})
+  const chooserRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!chooser) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!chooserRef.current?.contains(event.target as Node)) setChooser(undefined)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setChooser(undefined)
+    }
+    document.addEventListener("pointerdown", onPointerDown, true)
+    document.addEventListener("keydown", onKeyDown, true)
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true)
+      document.removeEventListener("keydown", onKeyDown, true)
+    }
+  }, [chooser])
   const chooseProtocol = (tool: RouteKind, protocol: Protocol) => {
     if (!owner) return
     const key = `${owner.host?.id ?? owner.id}:${tool}`
@@ -149,7 +165,7 @@ export function WorkspaceToolbar({
             </bdi>
           </strong>
           {host && (
-            <div className="segments">
+            <SlidingSegments containerRef={chooserRef}>
               {categoriesFor(host).map((tool) => {
                 const choices = protocolsForCategory(host, tool)
                 const key = `${owner.host?.id ?? owner.id}:${tool}`
@@ -159,6 +175,8 @@ export function WorkspaceToolbar({
                     <button
                       title={t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
                       className={route?.tool === tool ? "active" : ""}
+                      aria-haspopup={choices.length > 1 ? "menu" : undefined}
+                      aria-expanded={choices.length > 1 ? chooser === tool : undefined}
                       onClick={() => {
                         if (choices.length <= 1) chooseProtocol(tool, choices[0])
                         else setChooser((old) => (old === tool ? undefined : tool))
@@ -183,7 +201,7 @@ export function WorkspaceToolbar({
                   </div>
                 )
               })}
-            </div>
+            </SlidingSegments>
           )}
           <span className="grow" data-tauri-drag-region="" />
           {route?.tool === "terminal" && <span id="terminal-tools" />}

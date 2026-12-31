@@ -22,11 +22,13 @@ import {
   Square,
   Terminal,
   TriangleAlert,
+  X,
 } from "lucide-react"
 import { call, language, stream, t, writeClipboard } from "./api"
 import { endpoint, osLogo, pct, type Host, type Metric } from "./model"
 import { uptime } from "./managementModel"
 import { Ring } from "./MetricRing"
+import { SlidingSegments } from "./SlidingSegments"
 import { useMenu, type MenuAction } from "./ManagementControls"
 import {
   canSignal,
@@ -824,8 +826,11 @@ function ConfirmAction({
     >
       <div className="sheetTitle">
         <strong>{t(actionPrompts[action.kind])}</strong>
+        <button type="button" className="icon" aria-label={t("Close")} onClick={cancel}>
+          <X />
+        </button>
       </div>
-      <div className="monConfirm">
+      <div className="sheetBody monConfirm">
         <p>
           {displayName(host, redact)} · {displayAddress(host, redact)}
         </p>
@@ -1209,7 +1214,7 @@ export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => v
     <div className="page monitorPage">
       <div className="monHeader">
         <h1>{displayName(props.host, redact)}</h1>
-        <div className="segments" aria-label={t("Monitor")}>
+        <SlidingSegments aria-label={t("Monitor")}>
           {tabs.map((name) => (
             <button
               key={name}
@@ -1220,7 +1225,7 @@ export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => v
               {t(name)}
             </button>
           ))}
-        </div>
+        </SlidingSegments>
         {tab === "Overview" && (
           <label>
             {t("Refresh")}

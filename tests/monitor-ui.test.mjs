@@ -52,6 +52,7 @@ function fixture() {
     }
     if (name === "./ManagementControls" || name.endsWith(".css")) return {}
     if (name === "./MetricRing") return component("MetricRing")
+    if (name === "./SlidingSegments") return component("SlidingSegments")
     if (name.startsWith("./")) return require("../src/" + name.slice(2) + ".ts")
     return require(name)
   }

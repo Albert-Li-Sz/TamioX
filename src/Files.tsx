@@ -9,7 +9,7 @@ import {
 } from "react"
 import { AlertTriangle, Copy, Folder, LoaderCircle, Move, X } from "lucide-react"
 import { call, choosePath, choosePaths, t } from "./api"
-import { endpoint, hostForProtocol, type Catalog } from "./model"
+import { endpoint, hostForProtocol } from "./model"
 import { Modal } from "./EditorFrame"
 import { clipboardFiles, createExportFolder, listenFileDrop } from "./fileNative"
 import { FilePane, type PaneView, type FilesProps, type TransferIntent } from "./FilePane"
@@ -43,14 +43,12 @@ import {
 } from "./fileOperations"
 import "./files.css"
 
-export { hasActiveTransfers, cancelTransfers, stopTransfersForQuit } from "./FileTransfers"
-
-// The global queue may still hold retry history after the last tab closes.
-export function reconcileFileTransfers({ hosts, known, identities }: Catalog) {
-  if (!transfers.snapshot().length) return
-  const targets = fileTargets(hosts, known, endpoint, identities)
-  transfers.invalidate((job) => !validTransfer(job, targets))
-}
+export {
+  hasActiveTransfers,
+  cancelTransfers,
+  reconcileFileTransfers,
+  stopTransfersForQuit,
+} from "./FileTransfers"
 
 type Prompt = ReturnType<typeof planTransfers> & {
   target: FileLocation

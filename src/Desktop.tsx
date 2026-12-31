@@ -69,18 +69,23 @@ function decode(data: string) {
 
 export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
+  const contextRef = useRef<CanvasRenderingContext2D | null>(null)
   const session = useRef(crypto.randomUUID())
+  const buttonsRef = useRef(0)
+  const pendingMove = useRef<{ buttons: number; x: number; y: number } | null>(null)
+  const moveFrame = useRef(0)
   const [size, setSize] = useState({ width: 0, height: 0 })
   const [title, setTitle] = useState("")
   const [error, setError] = useState("")
   const [clipboard, setClipboard] = useState("")
-  const [buttons, setButtons] = useState(0)
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     if (!active) return
     const id = session.current
+    let current = true
     const onStatus = (value: string) => {
+      if (!current) return
       let packet: FrameStatus
       try {
         packet = JSON.parse(value) as FrameStatus
@@ -89,7 +94,11 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
       }
       const surface = canvas.current
       if (!surface) return
-      const context = surface.getContext("2d")
+      let context = contextRef.current
+      if (!context || context.canvas !== surface) {
+        context = surface.getContext("2d", { alpha: false })
+        contextRef.current = context
+      }
       if (!context) return
       if (packet.kind === "ready" || packet.kind === "resize") {
         const width = Math.max(1, Math.min(8192, packet.width))
@@ -127,11 +136,18 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
         height: canvas.current?.height || 720,
       },
       (event) => {
+        if (!current) return
         if (event.type === "status") onStatus(event.value)
         if (event.type === "end" && event.value) setError(event.value)
       },
     )
     return () => {
+      current = false
+      if (moveFrame.current) {
+        window.cancelAnimationFrame(moveFrame.current)
+        moveFrame.current = 0
+      }
+      pendingMove.current = null
       cancel()
       void call("desktop_input", { id, input: { kind: "stop" } }).catch(() => {})
     }
@@ -151,9 +167,27 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
     }
   }
 
-  function pointer(event: PointerEvent<HTMLCanvasElement>, nextButtons = buttons) {
+  function pointer(event: PointerEvent<HTMLCanvasElement>, nextButtons = buttonsRef.current, immediate = true) {
     const point = position(event)
-    send({ kind: "pointer", buttons: nextButtons, ...point })
+    if (immediate) {
+      if (moveFrame.current) {
+        window.cancelAnimationFrame(moveFrame.current)
+        moveFrame.current = 0
+      }
+      pendingMove.current = null
+      send({ kind: "pointer", buttons: nextButtons, ...point })
+      return
+    }
+    // Coalesce high-frequency pointer moves to one IPC message per display frame.
+    pendingMove.current = { buttons: nextButtons, ...point }
+    if (!moveFrame.current) {
+      moveFrame.current = window.requestAnimationFrame(() => {
+        moveFrame.current = 0
+        const latest = pendingMove.current
+        pendingMove.current = null
+        if (latest) send({ kind: "pointer", ...latest })
+      })
+    }
   }
 
   async function sendClipboard() {
@@ -198,17 +232,17 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
                 send({ kind: "key", down: false, key })
               }
             }}
-            onPointerMove={(event) => pointer(event)}
+            onPointerMove={(event) => pointer(event, buttonsRef.current, false)}
             onPointerDown={(event) => {
-              const next = buttons | (1 << event.button)
-              setButtons(next)
-              pointer(event, next)
+              const next = buttonsRef.current | (1 << event.button)
+              buttonsRef.current = next
+              pointer(event, next, true)
               event.currentTarget.focus()
             }}
             onPointerUp={(event) => {
-              const next = buttons & ~(1 << event.button)
-              setButtons(next)
-              pointer(event, next)
+              const next = buttonsRef.current & ~(1 << event.button)
+              buttonsRef.current = next
+              pointer(event, next, true)
             }}
             onContextMenu={(event) => event.preventDefault()}
           />

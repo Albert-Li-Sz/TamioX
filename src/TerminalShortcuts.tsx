@@ -105,7 +105,7 @@ function ShortcutEditor({
   return (
     <dialog
       ref={dialog}
-      className="termShortcutDialog"
+      className="sheet termShortcutDialog"
       aria-label={heading}
       onCancel={close}
       onKeyDown={(event) => {
@@ -217,7 +217,9 @@ function ShortcutEditor({
           ))}
       </div>
       <footer>
-        <button onClick={close}>{t("Cancel")}</button>
+        <button type="button" className="border" onClick={close}>
+          {t("Cancel")}
+        </button>
         <button
           className="primary"
           disabled={!!record || !trigger || !!conflict || !valid}
@@ -245,7 +247,7 @@ function ShortcutTextEditor({ value, save, close }: { value: string; save: Chang
   return (
     <dialog
       ref={dialog}
-      className="termShortcutDialog termShortcutText"
+      className="sheet termShortcutDialog termShortcutText"
       aria-label={heading}
       onCancel={close}
     >
@@ -294,7 +296,9 @@ function ShortcutTextEditor({ value, save, close }: { value: string; save: Chang
         </small>
       </div>
       <footer>
-        <button onClick={close}>{t("Cancel")}</button>
+        <button type="button" className="border" onClick={close}>
+          {t("Cancel")}
+        </button>
         <button
           className="primary"
           disabled={!!error}

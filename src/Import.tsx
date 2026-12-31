@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { ChevronRight, CircleCheck, FileInput, LoaderCircle } from "lucide-react"
 import { call, t } from "./api"
-import { Modal } from "./Editor"
+import { Modal } from "./EditorFrame"
+import { SlidingSegments } from "./SlidingSegments"
 import {
   defaultSSHPath,
   scanChoices,
@@ -721,7 +722,7 @@ export function Import({ catalog, close, done, initialSource }: ImportProps) {
             )
           ) : (
             <>
-              <div className="segments" role="group" aria-label={t("Import source")}>
+              <SlidingSegments role="group" aria-label={t("Import source")}>
                 {(Object.keys(sources) as Source[]).map((key) =>
                   key !== "local" || local ? (
                     <button
@@ -742,7 +743,7 @@ export function Import({ catalog, close, done, initialSource }: ImportProps) {
                     </button>
                   ) : null,
                 )}
-              </div>
+              </SlidingSegments>
               {source === "local" ? (
                 <>
                   <p>
@@ -916,13 +917,13 @@ export function Import({ catalog, close, done, initialSource }: ImportProps) {
         </div>
         <footer>
           {!finished && (
-            <button type="button" disabled={busy === "commit"} onClick={close}>
+            <button type="button" className="border" disabled={busy === "commit"} onClick={close}>
               {t("Cancel")}
             </button>
           )}
           <span className="grow" />
           {(counts || scan) && !complete && (
-            <button type="button" disabled={!!busy} onClick={back}>
+            <button type="button" className="border" disabled={!!busy} onClick={back}>
               {t("Back")}
             </button>
           )}

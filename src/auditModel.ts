@@ -20,6 +20,8 @@ export type AuditRecord = {
   device: string
   client: string
   source: string
+  conversationId: string
+  conversationTitle: string
   task: string
   taskId: string
   tool: string
@@ -43,6 +45,8 @@ export type AuditQuery = {
   client: string
   host: string
   tool: string
+  project: string
+  conversation: string
   status: string
   from: number
   to: number
@@ -50,4 +54,18 @@ export type AuditQuery = {
   grantId: string
 }
 
-export type AuditPage = { records: AuditRecord[]; next: number; policy: AuditPolicy; bytes: number }
+export type AuditFacet = { value: string; count: number }
+export type AuditFacets = {
+  client: AuditFacet[]
+  host: AuditFacet[]
+  tool: AuditFacet[]
+  project: AuditFacet[]
+  conversation: AuditFacet[]
+}
+export type AuditPage = {
+  records: AuditRecord[]
+  next: number
+  policy: AuditPolicy
+  bytes: number
+  facets: AuditFacets
+}

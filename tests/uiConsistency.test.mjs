@@ -1,0 +1,126 @@
+import assert from "node:assert/strict"
+import { readdirSync, readFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { test } from "node:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import ts from "typescript"
+
+const require = createRequire(import.meta.url)
+function loadSlidingSegments() {
+  const source = readFileSync(new URL("../src/SlidingSegments.tsx", import.meta.url), "utf8")
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+    },
+  })
+  const mod = {}
+  new Function("exports", "require", outputText)(mod, require)
+  return mod.SlidingSegments
+}
+
+const srcDir = new URL("../src/", import.meta.url)
+const cssFiles = readdirSync(srcDir)
+  .filter((name) => name.endsWith(".css"))
+  .sort()
+const cssContents = cssFiles.map((name) => [name, readFileSync(new URL(name, srcDir), "utf8")])
+
+test("all CSS custom properties referenced across stylesheets are defined", () => {
+  const defined = new Set()
+  for (const [, text] of cssContents) {
+    for (const match of text.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) defined.add(match[1])
+  }
+  const missing = []
+  for (const [name, text] of cssContents) {
+    for (const match of text.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)) {
+      const token = match[1]
+      // --tab-* and --terminal-* are dynamically injected at runtime.
+      if (token.startsWith("--tab-") || token.startsWith("--terminal-")) continue
+      if (!defined.has(token)) missing.push(`${name}: ${token}`)
+    }
+  }
+  assert.deepEqual(missing, [])
+})
+
+test("spinners share a single canonical keyframe and core tokens exist", () => {
+  const styleCss = readFileSync(new URL("style.css", srcDir), "utf8")
+  for (const token of [
+    "--radius-xs",
+    "--radius-sm",
+    "--radius-md",
+    "--radius-lg",
+    "--radius-xl",
+    "--radius-pill",
+    "--shadow-xs",
+    "--shadow-sm",
+    "--shadow-md",
+    "--shadow-lg",
+    "--shadow",
+    "--glass-surface",
+    "--glass-popover",
+    "--glass-dialog",
+    "--glass-border",
+    "--glass-highlight",
+    "--ease-standard",
+    "--ease-out",
+    "--motion-fast",
+    "--motion-normal",
+    "--motion-slow",
+    "--spin-duration",
+  ]) {
+    assert.ok(styleCss.includes(token + ":"), `missing token ${token}`)
+  }
+
+  const spinKeyframes = []
+  for (const [name, text] of cssContents) {
+    for (const match of text.matchAll(/@keyframes\s+([a-zA-Z0-9_-]+)/g)) {
+      if (/spin|rotat/i.test(match[1])) spinKeyframes.push(`${name}:${match[1]}`)
+    }
+  }
+  assert.deepEqual(spinKeyframes, ["style.css:tamio-spin"])
+})
+
+test("UI transitions and animations honor prefers-reduced-motion", () => {
+  for (const [name, text] of cssContents) {
+    if (name === "terminalRuntime.css") continue
+    const lines = text.split("\n")
+    let depth = 0
+    let motionMediaDepth = -1
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (/@media[^{]*prefers-reduced-motion\s*:\s*no-preference/.test(line)) {
+        motionMediaDepth = depth + 1
+      }
+      if (/^\s*(animation|transition)\s*:/.test(line) && !/:\s*none\b/.test(line)) {
+        assert.ok(
+          motionMediaDepth > 0 && depth >= motionMediaDepth,
+          `${name}:${i + 1} declares motion outside prefers-reduced-motion: no-preference (${line.trim()})`,
+        )
+      }
+      for (const ch of line) {
+        if (ch === "{") depth++
+        else if (ch === "}") {
+          depth--
+          if (motionMediaDepth > 0 && depth < motionMediaDepth) motionMediaDepth = -1
+        }
+      }
+    }
+  }
+})
+
+test("SlidingSegments renders consistently with role and accessible label", () => {
+  const SlidingSegments = loadSlidingSegments()
+  const html = renderToStaticMarkup(
+    createElement(
+      SlidingSegments,
+      { className: "groups", role: "group", "aria-label": "Monitor" },
+      createElement("button", { className: "active", type: "button" }, "Overview"),
+      createElement("button", { type: "button" }, "Processes"),
+    ),
+  )
+  assert.match(html, /class="segments slidingSegments groups"/)
+  assert.match(html, /role="group"/)
+  assert.match(html, /aria-label="Monitor"/)
+})

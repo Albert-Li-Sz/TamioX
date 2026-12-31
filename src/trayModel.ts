@@ -1,5 +1,10 @@
 import type { Catalog, Host, Metric } from "./model"
 
+const trayCollators = {
+  zh: new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" }),
+  en: new Intl.Collator("en", { numeric: true, sensitivity: "base" }),
+}
+
 type Translate = (key: string) => string
 type Session = {
   id: string
@@ -82,10 +87,7 @@ export function trayEntries(
       eligible: eligible(host),
     }
   })
-  const collator = new Intl.Collator(language === "zh" ? "zh-CN" : "en", {
-    numeric: true,
-    sensitivity: "base",
-  })
+  const collator = language === "zh" ? trayCollators.zh : trayCollators.en
   const names = new Map(servers.map((s) => [s.id, s.name]))
   const hosts = new Map(catalog.hosts.map((h) => [h.id, h]))
   const sortBy = new Map(catalog.hosts.map((h) => [h.id, h.name || h.address]))

@@ -39,7 +39,7 @@ function PromptView({ prompt, plan }: { prompt: Prompt; plan: Plan }) {
           <strong>{title} · {t("Waiting for tasks to finish")}</strong>
           <Tasks work={prompt.work} />
         </div>
-        <button onClick={() => prompt.answer("cancel")}>{t("Cancel update")}</button>
+        <button className="border" onClick={() => prompt.answer("cancel")}>{t("Cancel update")}</button>
         <button className="primary" onClick={() => prompt.answer("force")}>
           {t(plan.restart ? "Restart now…" : "Quit and install now…")}
         </button>
@@ -81,7 +81,9 @@ function PromptView({ prompt, plan }: { prompt: Prompt; plan: Plan }) {
         <span className="muted">{t("Remote commands may continue after disconnection.")}</span>
       </div>
       <footer>
-        <button onClick={cancel}>{t("Cancel update")}</button>
+        <button type="button" className="border" onClick={cancel}>
+          {t("Cancel update")}
+        </button>
         <button className="primary destructive" onClick={() => prompt.answer(true)}>
           {t(plan.restart ? "Stop and restart" : "Stop and install")}
         </button>

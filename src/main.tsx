@@ -5,25 +5,22 @@ import { TemporaryVaultNotice, VaultRecovery } from "./Backup"
 import { forwardDescription, forwardLabel } from "./forwardModel"
 import { matchesIdentity, identityName } from "./identityModel"
 import { canPinHost } from "./trayModel"
-import { Welcome, licenseVersion } from "./Welcome"
 import { AgentMode } from "./Agent"
 import { call, desktop, edit, load, t } from "./api"
-import { BatchSnippet } from "./BatchSnippet"
-import { topDialog } from "./EditorFrame"
+import { Modal, topDialog } from "./EditorFrame"
 import { useForwards, useNativeError, useNativeEvent, useQuestions } from "./desktopHooks"
-import { Editor, Modal, type Draft } from "./Editor"
+import type { Draft } from "./Editor"
 import {
   cancelTransfers,
-  Files,
+  checkTransferRecovery,
   hasActiveTransfers,
   reconcileFileTransfers,
   stopTransfersForQuit,
-} from "./Files"
-import { checkTransferRecovery, transfers as transferQueue } from "./FileTransfers"
+  transfers as transferQueue,
+} from "./FileTransfers"
 import { loginAccounts, loginOptions } from "./fileOperations"
 import { activeTransfer } from "./fileQueue"
 import { Home, Manage, useMetrics } from "./Home"
-import { Import } from "./Import"
 import { byName, TerminalPicker, useMenu, useCopy, type ServerActions } from "./ManagementControls"
 import { matchesHost } from "./managementModel"
 import {
@@ -41,6 +38,7 @@ import {
   type Host,
   type Item,
   type Kind,
+  type Metric,
   type Snippet,
 } from "./model"
 import { Monitor } from "./Monitor"
@@ -78,8 +76,15 @@ import { HostActions, WorkspaceToolbar } from "./WorkspaceToolbar"
 
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })))
 const DesktopPane = lazy(() => import("./Desktop").then((m) => ({ default: m.Desktop })))
+const FilesPane = lazy(() => import("./Files").then((m) => ({ default: m.Files })))
 const SettingsPage = lazy(() => import("./Settings").then((m) => ({ default: m.SettingsPage })))
 const Audit = lazy(() => import("./Audit").then((m) => ({ default: m.Audit })))
+const EditorModal = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })))
+const ImportModal = lazy(() => import("./Import").then((m) => ({ default: m.Import })))
+const BatchSnippetModal = lazy(() => import("./BatchSnippet").then((m) => ({ default: m.BatchSnippet })))
+const WelcomeModal = lazy(() => import("./Welcome").then((m) => ({ default: m.Welcome })))
+const licenseVersion = "MITNC-1.1"
+const emptyMetrics: Record<string, Metric> = {}
 const mac = navigator.platform.startsWith("Mac")
 const mainPlaces = ["home", ...Object.keys(kindsMap), "audit", "settings"]
 
@@ -126,7 +131,7 @@ function App() {
   const prefs = usePreferences()
   const [background, setBackground] = useState(desktop)
   const readings = useMetrics(catalog, prefs.monitor && !welcome, background, touch)
-  const metrics = prefs.monitor && !background ? readings : {}
+  const metrics = prefs.monitor && !background ? readings : emptyMetrics
   const clipboard = useCopy()
   const { ask, confirm, dialog } = useQuestions()
   const report = (e: unknown) => {
@@ -146,20 +151,26 @@ function App() {
     return [...sessions, ...routes]
   })
   useUpdateChecks(loaded && !welcome, () => void requestQuit())
-  const owners = ownersFor(catalog, shells, files, monitors, desktops)
-  const owner = owners.find((o) => o.routes.some((r) => r.id === page))
-  const selectedShell = shells.find((s) => s.id === page)
+  const owners = useMemo(
+    () => ownersFor(catalog, shells, files, monitors, desktops),
+    [catalog, shells, files, monitors, desktops],
+  )
+  const owner = useMemo(() => owners.find((o) => o.routes.some((r) => r.id === page)), [owners, page])
+  const selectedShell = useMemo(() => shells.find((s) => s.id === page), [shells, page])
   const main = mainPlaces.includes(page)
   const manage = Object.hasOwn(kindsMap, page)
   const kind = manage ? (page as Kind) : "host"
   const items: Item[] = catalog[kindsMap[kind]]
   const search = searches[page] || ""
-  const groups = main
-    ? [...new Set(items.map((item) => ("group" in item ? item.group : "")).filter(Boolean))]
-    : []
-  if (kind === "snippet") groups.sort()
-  else groups.sort(byName)
+  const groups = useMemo(() => {
+    if (!main) return []
+    const list = [...new Set(items.map((item) => ("group" in item ? item.group : "")).filter(Boolean))]
+    if (kind === "snippet") list.sort()
+    else list.sort(byName)
+    return list
+  }, [main, items, kind])
   const group = groups.includes(groupsByPage[page]) ? groupsByPage[page] : ""
+  const hostById = useMemo(() => new Map(catalog.hosts.map((h) => [h.id, h])), [catalog.hosts])
   const identityList = useMemo(() => {
     const selectedGroup = groupsByPage.identity
     const restrictGroup = selectedGroup && catalog.identities.some((item) => item.group === selectedGroup)
@@ -174,29 +185,37 @@ function App() {
     localStorage.removeItem("home-group")
     setGroups((old) => ({ ...old, home: "" }))
   }, [catalog.hosts, loaded, groupsByPage.home])
-  const filtered = items.filter((item) => {
-    if (group && "group" in item && item.group !== group) return false
-    const term = search.trim().toLocaleLowerCase()
-    if (!term) return true
-    if ("address" in item) return matchesHost(item, search)
-    if ("auth" in item) return matchesIdentity(item, search)
-    if ("code" in item)
-      return [item.name, item.code, item.group, item.comment].some((field) =>
-        field?.toLocaleLowerCase().includes(term),
-      )
-    const linked = catalog.hosts.find((h) => h.id === item.host)
-    return [
-      forwardLabel(item),
-      linked?.name,
-      linked?.address,
-      item.destination,
-      item.listen,
-      item.port,
-      forwards.boundPorts[item.id],
-    ].some((field) => field != null && String(field).toLocaleLowerCase().includes(term))
-  })
-  const visible = new Set(filtered.map(({ id }) => id))
-  const selected = (selection[page] ?? []).filter((id) => visible.has(id))
+  const filtered = useMemo(
+    () =>
+      items.filter((item) => {
+        if (group && "group" in item && item.group !== group) return false
+        const term = search.trim().toLocaleLowerCase()
+        if (!term) return true
+        if ("address" in item) return matchesHost(item, search)
+        if ("auth" in item) return matchesIdentity(item, search)
+        if ("code" in item)
+          return [item.name, item.code, item.group, item.comment].some((field) =>
+            field?.toLocaleLowerCase().includes(term),
+          )
+        const linked = hostById.get(item.host)
+        return [
+          forwardLabel(item),
+          linked?.name,
+          linked?.address,
+          item.destination,
+          item.listen,
+          item.port,
+          forwards.boundPorts[item.id],
+        ].some((field) => field != null && String(field).toLocaleLowerCase().includes(term))
+      }),
+    [items, group, search, hostById, forwards.boundPorts],
+  )
+  const selected = useMemo(() => {
+    const pageSelection = selection[page]
+    if (!pageSelection?.length) return []
+    const visible = new Set(filtered.map(({ id }) => id))
+    return pageSelection.filter((id) => visible.has(id))
+  }, [selection, page, filtered])
   function select(ids: string[]) {
     setSelection((old) => ({ ...old, [page]: ids }))
   }
@@ -1079,7 +1098,7 @@ function App() {
               snippets={catalog.snippets}
               font={prefs.font}
               label={terminalLabel(s)}
-              metric={s.host && canReconnect(s) ? metrics[s.host] : undefined}
+              metric={s.id === page && s.host && canReconnect(s) ? metrics[s.host] : undefined}
               editSnippet={(item) => setDraft({ kind: "snippet", item })}
               onReady={(banner, account) => noteConnection(s, banner, account)}
               onDirectory={(path, account) => {
@@ -1097,19 +1116,21 @@ function App() {
           const active = page === route
           return (
           <div key={route} className="filesPage" hidden={!active}>
-            <Files
-              host={parsed.host}
-              protocol={parsed.protocol}
-              hosts={hosts}
-              identities={catalog.identities}
-              known={catalog.known}
-              enable={enable}
-              active={active}
-              openTerminal={(h, path, account?: string) =>
-                enable(h, () => shell(h, { force: true, directory: path, account }))
-              }
-              directories={directories}
-            />
+            <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
+              <FilesPane
+                host={parsed.host}
+                protocol={parsed.protocol}
+                hosts={hosts}
+                identities={catalog.identities}
+                known={catalog.known}
+                enable={enable}
+                active={active}
+                openTerminal={(h, path, account?: string) =>
+                  enable(h, () => shell(h, { force: true, directory: path, account }))
+                }
+                directories={directories}
+              />
+            </Suspense>
           </div>
           )
         })}
@@ -1158,25 +1179,29 @@ function App() {
         })}
       </div>
       {draft && (
-        <Editor
-          draft={draft}
-          onIdentityCreated={setNewIdentityId}
-          catalog={catalog}
-          done={done}
-          close={closeDraft}
-          onCatalogChange={setCatalog}
-          startForward={startForward}
-          boundPort={draft.item ? forwards.boundPorts[draft.item.id] : undefined}
-        />
+        <Suspense fallback={null}>
+          <EditorModal
+            draft={draft}
+            onIdentityCreated={setNewIdentityId}
+            catalog={catalog}
+            done={done}
+            close={closeDraft}
+            onCatalogChange={setCatalog}
+            startForward={startForward}
+            boundPort={draft.item ? forwards.boundPorts[draft.item.id] : undefined}
+          />
+        </Suspense>
       )}
       {picking && <TerminalPicker hosts={hosts} openMany={act.openMany} close={() => setPicking(false)} />}
       {importing && (
-        <Import
-          initialSource={importing === "ssh" ? "ssh" : undefined}
-          catalog={catalog}
-          done={done}
-          close={() => setImporting(undefined)}
-        />
+        <Suspense fallback={null}>
+          <ImportModal
+            initialSource={importing === "ssh" ? "ssh" : undefined}
+            catalog={catalog}
+            done={done}
+            close={() => setImporting(undefined)}
+          />
+        </Suspense>
       )}
       {menu && (
         <HostActions
@@ -1197,14 +1222,20 @@ function App() {
         />
       )}
       {snippet && (
-        <BatchSnippet
-          snippet={snippet}
-          catalog={catalog}
-          ensureVerified={ensureVerified}
-          close={() => run(undefined)}
-        />
+        <Suspense fallback={null}>
+          <BatchSnippetModal
+            snippet={snippet}
+            catalog={catalog}
+            ensureVerified={ensureVerified}
+            close={() => run(undefined)}
+          />
+        </Suspense>
       )}
-      {welcome && !background && <Welcome accept={() => setWelcome(false)} />}
+      {welcome && !background && (
+        <Suspense fallback={null}>
+          <WelcomeModal accept={() => setWelcome(false)} />
+        </Suspense>
+      )}
       {clipboard.notice}
       {dialog}
       {updateWait.prompt}

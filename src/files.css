@@ -29,7 +29,13 @@
   content: "";
   position: absolute;
   inset: 0 -3px;
-  transition: background-color 0.12s;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fb-divider::after,
+  .fb-resize::after,
+  .fb-row::before {
+    transition: background-color var(--motion-fast) var(--ease-standard);
+  }
 }
 .fb-divider:is(:hover, :focus-visible, :active)::after {
   background: color-mix(in srgb, var(--accent) 26%, transparent);
@@ -440,22 +446,23 @@
   position: fixed;
   z-index: 20;
   pointer-events: none;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--solid);
   color: white;
   padding: 6px 10px;
   gap: 5px;
   max-width: min(60vw, 460px);
   overflow-wrap: anywhere;
-  box-shadow: 0 4px 16px #0002;
+  box-shadow: var(--shadow-md);
 }
 .fb-banner {
   margin: 8px;
-  background: var(--surface);
-  border-radius: 12px;
-  box-shadow:
-    inset 0 0 0 1px var(--line),
-    0 4px 12px #0001;
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md), var(--glass-highlight);
   padding: 8px 10px;
   max-height: 120px;
   gap: 10px;
@@ -487,17 +494,22 @@
   max-width: min(360px, 90vw);
   max-height: calc(100vh - 16px);
   overflow: auto;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
   padding: 4px;
-  box-shadow: 0 8px 28px #0003;
+  box-shadow: var(--shadow-md), var(--glass-highlight);
 }
 .fb-menu button {
   width: 100%;
   display: flex;
   justify-content: flex-start;
   gap: 10px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
   text-align: left;
   font-size: 12px;
 }
@@ -568,6 +580,9 @@
   background: var(--surface);
   border-top: 1px solid var(--line);
 }
+:root[data-glass="true"] .fb-queue {
+  background: var(--glass-surface);
+}
 .fb-jobs {
   max-height: 220px;
   min-height: 0;
@@ -613,20 +628,6 @@
 .fb-job progress,
 .fb-summary progress {
   width: clamp(90px, 17%, 280px);
-  height: 6px;
-  border-radius: 5px;
-  overflow: hidden;
-  background: var(--pill);
-  appearance: none;
-}
-.fb-job progress::-webkit-progress-bar,
-.fb-summary progress::-webkit-progress-bar {
-  background: var(--pill);
-}
-.fb-job progress::-webkit-progress-value,
-.fb-summary progress::-webkit-progress-value {
-  background: var(--accent);
-  border-radius: 5px;
 }
 .fb-job .fb-done {
   color: var(--good);

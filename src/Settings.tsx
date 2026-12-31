@@ -38,7 +38,7 @@ import fontLicense from "./licenses/terminal/JetBrainsMono-OFL.txt?raw"
 import colorLicense from "./licenses/terminal/X11-LICENSE.txt?raw"
 import { AgentSettings, useMatchesMcpSettings } from "./Agent"
 import { Backup } from "./Backup"
-import { Modal } from "./Editor"
+import { Modal } from "./EditorFrame"
 import { SyncSettings, syncSettingLabels } from "./Sync"
 import { TerminalPreview, TerminalSettings, terminalMatches, type TerminalSection } from "./TerminalSettings"
 import { Updates } from "./Updates"
@@ -159,9 +159,8 @@ function toggle(
     description,
     control: (
       <input
-        className="settingsSwitch settingsSmallSwitch"
+        className="settingsSwitch"
         type="checkbox"
-        {...("switch" in HTMLInputElement.prototype ? { switch: "" } : {})}
         role="switch"
         aria-label={t(title)}
         disabled={key === "glass" && !supportsGlass}
@@ -636,7 +635,7 @@ function GroupView({ group, prefix }: { group: Group; prefix: string }) {
       <div className="settingsCard">
         {Array.isArray(group.rows)
           ? group.rows.map(({ title, description, control }) => (
-              <div className="settingsRow" key={title}>
+              <div className={"settingsRow" + (group.title === "Acknowledgements" && title === "Dedication" ? " settingsDedication" : "")} key={title}>
                 <div className="settingsCopy">
                   {t(title)}
                   {description && <small className="settingsCredits">{t(description)}</small>}

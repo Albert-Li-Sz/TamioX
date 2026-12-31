@@ -21,7 +21,7 @@ section.terminalPane {
   container: terminal-column / inline-size;
 }
 .terminalPane .termSurface {
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
 }
 .terminalPane .termViewport {
@@ -144,10 +144,12 @@ section.terminalPane {
 .terminalPane .termNotification {
   position: absolute;
   z-index: 12;
-  border-radius: 11px;
-  box-shadow:
-    0 4px 18px #0003,
-    0 0 0 1px var(--line);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  box-shadow: var(--shadow-md), var(--glass-highlight);
   max-width: calc(100% - 16px);
 }
 .terminalPane .termFind {
@@ -177,11 +179,6 @@ section.terminalPane {
   max-height: calc(100% - 16px);
   overflow: auto;
 }
-:root[data-glass="true"] .terminalPane .termClipboard {
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  -webkit-backdrop-filter: blur(18px);
-  backdrop-filter: blur(18px);
-}
 .terminalPane .termClipboard .termClipboardIcon,
 .terminalPane .termClipboard svg {
   width: 14px;
@@ -209,9 +206,9 @@ section.terminalPane {
   width: max-content;
 }
 .terminalPane .termPastePreview {
-  padding: 10px;
+  padding: 10px 12px;
   margin-top: 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--sunken);
   unicode-bidi: isolate;
 }
@@ -223,11 +220,10 @@ section.terminalPane {
   height: min(110px, 32vh);
   overflow: auto;
   font: 11px/1.45 var(--mono);
-  padding: 6px 4px;
-  border-radius: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--line);
-  background: var(--surface);
-  box-shadow: inset 0 1px 2px #0001;
+  background: var(--sunken);
 }
 .terminalPane .terminalSnippets {
   display: flex;
@@ -236,10 +232,14 @@ section.terminalPane {
   min-height: 0;
   flex: 0 0 280px;
   margin-bottom: 32px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   color: var(--ink);
   background: var(--panel);
   box-shadow: inset 0 0 0 1px var(--line);
+}
+:root[data-glass="true"] .terminalPane .terminalSnippets {
+  background: var(--glass-surface);
+  box-shadow: inset 0 0 0 1px var(--glass-border), var(--glass-highlight);
 }
 .terminalPane .termSnippetHeader {
   display: grid;

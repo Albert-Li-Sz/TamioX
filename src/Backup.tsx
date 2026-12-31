@@ -114,7 +114,9 @@ export function VaultRecovery({ reload }: { reload: () => void }) {
             {error && <p role="alert" className="syncError">{error}</p>}
           </div>
           <footer>
-            <button disabled={busy} onClick={close}>{t("Cancel")}</button>
+            <button type="button" className="border" disabled={busy} onClick={close}>
+              {t("Cancel")}
+            </button>
             <button disabled={busy} className="primary" onClick={temporary}>{t("Start temporary mode")}</button>
           </footer>
         </Modal>
@@ -402,7 +404,7 @@ function BackupDialog({ restore, update, close, recovery = false }: BackupProps 
         </div>
         <footer>
           {!done && (
-            <button type="button" disabled={!!busy} onClick={finish}>
+            <button type="button" className="border" disabled={!!busy} onClick={finish}>
               {t("Cancel")}
             </button>
           )}

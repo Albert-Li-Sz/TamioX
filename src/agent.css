@@ -53,9 +53,9 @@
 .mcpCopy pre,
 .mcpApproval pre,
 .mcpActivity pre {
-  padding: 8px;
+  padding: 8px 10px;
   max-width: 100%;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--sunken);
   white-space: pre-wrap;
   word-break: break-word;
@@ -224,12 +224,12 @@
   flex: none;
 }
 
-.mcpEntry details[open] .mcpActivityLabel svg.lucide {
+.mcpEntry details[open] > summary .mcpActivityLabel svg.lucide {
   transform: rotate(90deg);
 }
 
 .mcpActivityLabel strong small {
-  border-radius: 10px;
+  border-radius: var(--radius-pill);
   padding: 1px 6px;
   background: var(--pill);
   font-variant-numeric: tabular-nums;

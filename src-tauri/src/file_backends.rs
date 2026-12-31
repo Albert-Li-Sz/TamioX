@@ -661,13 +661,32 @@ impl RemoteFs for SmbFs {
         let path = self.path(path)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let SmbState { client, tree, .. } = &mut *state;
-        self.runtime
-            .block_on(async { client.read_file(tree, &path).await })
-            .map_err(Self::error)
-            .and_then(|data| {
-                dest.write_all(&data).map_err(RemoteError::from)?;
-                Ok(data.len() as u64)
-            })
+        self.runtime.block_on(async {
+            let reader = client
+                .open_file_reader(tree, &path)
+                .await
+                .map_err(Self::error)?;
+            let size = reader.size();
+            let mut offset = 0u64;
+            const CHUNK: u64 = 1024 * 1024;
+            let result = async {
+                while offset < size {
+                    let data = reader
+                        .read_at(offset, (size - offset).min(CHUNK))
+                        .await
+                        .map_err(Self::error)?;
+                    if data.is_empty() {
+                        break;
+                    }
+                    dest.write_all(&data).map_err(RemoteError::from)?;
+                    offset += data.len() as u64;
+                }
+                Ok::<u64, RemoteError>(offset)
+            }
+            .await;
+            let close = reader.close().await.map_err(Self::error);
+            result.and(close.map(|_| ())).map(|_| offset)
+        })
     }
 
     fn write_file(
@@ -677,12 +696,21 @@ impl RemoteFs for SmbFs {
         src: &mut (dyn Read + Send),
     ) -> remotefs::RemoteResult<u64> {
         let path = self.path(path)?;
-        let mut data = Vec::new();
-        src.read_to_end(&mut data).map_err(RemoteError::from)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let SmbState { client, tree, .. } = &mut *state;
+        let mut next = || {
+            let mut chunk = vec![0u8; 1024 * 1024];
+            match src.read(&mut chunk) {
+                Ok(0) => None,
+                Ok(size) => {
+                    chunk.truncate(size);
+                    Some(Ok(chunk))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        };
         self.runtime
-            .block_on(async { client.write_file(&*tree, &path, &data).await })
+            .block_on(async { client.write_file_streamed(&*tree, &path, &mut next).await })
             .map_err(Self::error)
     }
 
@@ -756,8 +784,16 @@ impl Client {
         self.with(|fs| Ok(fs.read_file(path, &Default::default(), output)?))
     }
 
+    pub(crate) fn read_to(&self, path: &Path, output: &mut (dyn Write + Send)) -> Result<u64> {
+        self.with(|fs| Ok(fs.read_file(path, &Default::default(), output)?))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn write(&self, path: &Path, input: &mut (dyn std::io::Read + Send)) -> Result<u64> {
+        self.with(|fs| Ok(fs.write_file(path, &Default::default(), input)?))
+    }
+
+    pub(crate) fn write_from(&self, path: &Path, input: &mut (dyn Read + Send)) -> Result<u64> {
         self.with(|fs| Ok(fs.write_file(path, &Default::default(), input)?))
     }
 

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   ChevronRight,
+  Check,
+  Clipboard,
   Clock3,
   FileDown,
   History,
@@ -20,13 +22,14 @@ import { visible } from "./agentModel"
 import type { AuditHost, AuditPage, AuditPolicy, AuditQuery, AuditRecord } from "./auditModel"
 import { useNativeEvent } from "./desktopHooks"
 import { Modal } from "./EditorFrame"
+import { SlidingSegments } from "./SlidingSegments"
 import { formatPlan } from "./mcpPlan"
 import { bytes, protocolNames, type Protocol } from "./model"
 import { usePreferences } from "./preferences"
 import "./audit.css"
 
 const defaults = { outputDays: 90, historyDays: 365, limitMib: 1024 }
-const empty = { text: "", client: "", host: "", tool: "", status: "", from: "", to: "" }
+const empty = { text: "", client: "", host: "", tool: "", project: "", conversation: "", status: "", from: "", to: "" }
 type Filters = typeof empty
 
 const states = new Map([
@@ -107,6 +110,8 @@ function appliedFilters(query: AuditQuery) {
     client: [t("Client"), query.client],
     host: [t("Server"), query.host],
     tool: [t("Tool"), query.tool === "authorization" ? t("Grant changes") : query.tool],
+    project: [t("Project"), query.project],
+    conversation: [t("Conversation"), query.conversation],
     status: [t("Status"), query.status && status(query.status)],
     from: [t("Start date"), query.from && date(query.from)],
     to: [t("End date"), query.to && date(query.to)],
@@ -143,7 +148,16 @@ function useAuditPage(query: AuditQuery, invalid: boolean) {
       return
     }
     if (!desktop) {
-      setLoaded({ query, page: { records: [], next: 0, policy: defaults, bytes: 0 } })
+      setLoaded({
+        query,
+        page: {
+          records: [],
+          next: 0,
+          policy: defaults,
+          bytes: 0,
+          facets: { client: [], host: [], tool: [], project: [], conversation: [] },
+        },
+      })
       return
     }
     let current = true
@@ -174,20 +188,45 @@ function useAuditPage(query: AuditQuery, invalid: boolean) {
   return { page, error, busy, refresh, more: () => setBefore(page?.next || 0), dirty: dirty && !!before }
 }
 
-function FilterFields({ filters, set }: { filters: Filters; set: (next: Filters) => void }) {
+function FilterFields({
+  filters,
+  set,
+  facets,
+}: {
+  filters: Filters
+  set: (next: Filters) => void
+  facets?: AuditPage["facets"]
+}) {
+  const fields = [
+    ["client", t("Client")],
+    ["host", t("Server")],
+    ["tool", t("Tool")],
+    ["project", t("Project")],
+    ["conversation", t("Conversation")],
+  ] as const
   return (
     <div className="auditFilters card" id="audit-filters">
-      {(["client", "host", "tool"] as const).map((key) => (
+      {fields.map(([key, label]) => (
         <label key={key}>
-          {key === "client" ? t("Client") : key === "host" ? t("Server") : t("Tool")}
+          <span className="auditFilterLabel">
+            {label}
+            {!!facets?.[key]?.length && (
+              <small> · {facets[key].reduce((total, facet) => total + facet.count, 0)}</small>
+            )}
+          </span>
           <input
             autoComplete="off"
             spellCheck={false}
-            disabled={key === "host" && filters.tool === "authorization"}
+            list={`audit-${key}-options`}
             placeholder={key === "tool" ? "run_command" : t("All")}
             value={filters[key]}
             onChange={(e) => set({ ...filters, [key]: e.target.value })}
           />
+          <datalist id={`audit-${key}-options`}>
+            {(facets?.[key] || []).map((facet) => (
+              <option key={facet.value} value={facet.value} label={`${facet.value} (${facet.count})`} />
+            ))}
+          </datalist>
         </label>
       ))}
       <label>
@@ -205,6 +244,7 @@ function FilterFields({ filters, set }: { filters: Filters; set: (next: Filters)
         <label key={key}>
           {key === "from" ? t("Start date") : t("End date")}
           <input
+            className="dateField"
             type="date"
             min="1970-01-01"
             max="9999-12-31"
@@ -308,6 +348,7 @@ function HostList({ record, name }: { record: AuditRecord; name: (h: AuditHost) 
 
 function AuditStep({ record, trace }: { record: AuditRecord; trace?: (r: AuditRecord) => void }) {
   const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
   const { redact } = usePreferences()
   const name = (host: AuditHost) =>
     visible(redact === "none" ? host.name || host.id : t("Server") + " · " + host.id.slice(0, 5))
@@ -320,6 +361,17 @@ function AuditStep({ record, trace }: { record: AuditRecord; trace?: (r: AuditRe
   const hasTime =
     !event && record.decision !== "denied" && (record.elapsedMs > 0 || record.status === "success")
   const primary = ["run_command", "run_snippet"].includes(record.tool) && detail ? detail : summary
+  async function copyCommand() {
+    const text = detail || summary
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(visible(text))
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1400)
+    } catch {
+      setCopied(false)
+    }
+  }
   return (
     <div className="auditStep">
       <button className="auditRow" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -388,7 +440,17 @@ function AuditStep({ record, trace }: { record: AuditRecord; trace?: (r: AuditRe
               </>
             )}
           </dl>
-          {detail && <pre dir="ltr">{visible(detail)}</pre>}
+          {detail && (
+            <div className="auditCommand">
+              <div className="auditCommandBar">
+                <span>{t("Command")}</span>
+                <button className="icon" title={copied ? t("Copied") : t("Copy")} onClick={() => void copyCommand()}>
+                  {copied ? <Check aria-hidden /> : <Clipboard aria-hidden />}
+                </button>
+              </div>
+              <pre dir="ltr">{visible(detail)}</pre>
+            </div>
+          )}
           {record.error && <p className="danger">{visible(t(record.error))}</p>}
           {record.hosts.length > 0 && <HostList record={record} name={name} />}
         </div>
@@ -401,7 +463,15 @@ function AuditStep({ record, trace }: { record: AuditRecord; trace?: (r: AuditRe
 function AuditLog({ records, trace }: { records: AuditRecord[]; trace?: (r: AuditRecord) => void }) {
   const groups = new Map<string, AuditRecord[]>()
   for (const r of records) {
-    const key = JSON.stringify([r.device, r.client, r.restored, (trace && r.taskId) || r.id])
+    const key = JSON.stringify([
+      r.device,
+      r.client,
+      r.tool,
+      r.source,
+      r.conversationId || r.conversationTitle,
+      r.restored,
+      (trace && r.taskId) || r.id,
+    ])
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key)!.push(r)
   }
@@ -411,7 +481,14 @@ function AuditLog({ records, trace }: { records: AuditRecord[]; trace?: (r: Audi
         const first = steps[0]
         const event = first.tool === "authorization"
         const Icon = event ? ShieldCheck : SquareTerminal
-        const title = first.task || formatPlan(first.tool, first.summary, "").summary || first.tool
+        const title = [
+          first.tool,
+          first.source,
+          first.conversationTitle || first.conversationId,
+          first.task || formatPlan(first.tool, first.summary, "").summary,
+        ]
+          .filter(Boolean)
+          .join(" / ")
         const client = first.client === "Unnamed MCP client" ? t("Unnamed MCP client") : visible(first.client)
         return (
           <section className="auditGroup card" key={key}>
@@ -692,7 +769,7 @@ export function Audit({
             {t("Back to results")}
           </button>
         ) : (
-          <div className="segments">
+          <SlidingSegments>
             <button
               className={!authorizations ? "active" : ""}
               aria-pressed={!authorizations}
@@ -707,7 +784,7 @@ export function Audit({
             >
               {t("Grant changes")}
             </button>
-          </div>
+          </SlidingSegments>
         )}
         <span data-tauri-drag-region="" className="grow" />
         <button className="icon" title={t("Refresh")} onClick={refresh} disabled={busy}>
@@ -789,7 +866,7 @@ export function Audit({
             {t("Export…")}
           </button>
         </div>
-        {expanded && !grant && <FilterFields filters={filters} set={apply} />}
+        {expanded && !grant && <FilterFields filters={filters} set={apply} facets={page?.facets} />}
         {!grant && (active.length > 0 || authorizations) && (
           <div className="auditApplied">
             {!expanded &&

@@ -11,7 +11,7 @@ use ssh2::{ErrorCode, FileStat, Sftp};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
-    io::{Cursor, Read, Write},
+    io::{Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -490,41 +490,6 @@ impl GenericPane {
     }
 }
 
-fn generic_read(side: &GenericPane, path: &Path, entry: &Entry) -> Result<Vec<u8>> {
-    ensure!(
-        entry.size <= GENERIC_TRANSFER_LIMIT,
-        "File is too large for this file backend"
-    );
-    let mut data = Vec::with_capacity(entry.size.min(GENERIC_TRANSFER_LIMIT) as usize);
-    match side {
-        GenericPane::Local { .. } => {
-            let mut input = local::reader(path, entry)?;
-            input.read_to_end(&mut data)?;
-        }
-        GenericPane::Remote { client, .. } => {
-            client.read(path, &mut data)?;
-        }
-    }
-    ensure!(data.len() as u64 == entry.size, "Incomplete transfer");
-    Ok(data)
-}
-
-fn generic_write(side: &GenericPane, path: &Path, data: &[u8]) -> Result<()> {
-    match side {
-        GenericPane::Local { .. } => {
-            let mut output = local::writer(path)?;
-            output.write_all(data)?;
-            output.sync_data()?;
-        }
-        GenericPane::Remote { client, .. } => {
-            let mut input = Cursor::new(data);
-            let written = client.write(path, &mut input)?;
-            ensure!(written == data.len() as u64, "Incomplete transfer");
-        }
-    }
-    Ok(())
-}
-
 fn generic_remove_tree(side: &GenericPane, path: &Path, entry: &Entry) -> Result<()> {
     if entry.dir {
         for child in side.contents(path)? {
@@ -558,9 +523,34 @@ fn generic_copy_tree(
         }
         return Ok(());
     }
-    let data = generic_read(from, source, entry)?;
-    generic_write(to, target, &data)?;
-    report(Pulse::Bytes(data.len() as u64))?;
+    ensure!(
+        entry.size <= GENERIC_TRANSFER_LIMIT,
+        "File is too large for this file backend"
+    );
+    // Keep transfers bounded in memory. Remote backends can have a high
+    // latency, and buffering an entire file here used to freeze the UI while
+    // a drag operation waited for one large allocation and write.
+    let mut staging = tempfile::NamedTempFile::new()?;
+    let copied = match from {
+        GenericPane::Local { .. } => {
+            let mut input = local::reader(source, entry)?;
+            std::io::copy(&mut input, staging.as_file_mut())?
+        }
+        GenericPane::Remote { client, .. } => client.read_to(source, staging.as_file_mut())?,
+    };
+    ensure!(copied == entry.size, "Incomplete transfer");
+    staging.as_file_mut().seek(SeekFrom::Start(0))?;
+    let written = match to {
+        GenericPane::Local { .. } => {
+            let mut output = local::writer(target)?;
+            let written = std::io::copy(staging.as_file_mut(), &mut output)?;
+            output.sync_data()?;
+            written
+        }
+        GenericPane::Remote { client, .. } => client.write_from(target, staging.as_file_mut())?,
+    };
+    ensure!(written == entry.size, "Incomplete transfer");
+    report(Pulse::Bytes(written))?;
     Ok(())
 }
 

@@ -36,7 +36,7 @@ nav button.updateNotice small {
   justify-content: space-between;
   background: color-mix(in srgb, var(--accent) 9%, transparent);
   padding: 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
 }
 .updateScheduled span {
   flex: 1 1 190px;
@@ -86,7 +86,7 @@ nav button.updateNotice small {
   max-height: min(248px, 34vh);
   overflow: auto;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   line-height: 20px;
   background: var(--sunken);
   white-space: pre-wrap;

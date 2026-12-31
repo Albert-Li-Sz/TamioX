@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ChevronRight } from "lucide-react"
+import { ChevronDown, ChevronRight } from "lucide-react"
 import { call, desktop, edit, t } from "./api"
 import {
   newHost,
@@ -37,7 +37,7 @@ import { isLoginFailure } from "./sshDiagnostics"
 
 export { Modal } from "./EditorFrame"
 export { IdentityForm } from "./EditorIdentity"
-export const kinds = { host: "Server", identity: "Identity", snippet: "Snippet", forward: "Port Forward" }
+export { kinds } from "./model"
 export type Draft = { kind: Kind; item?: Item; initial?: Partial<Host> }
 export type EditorProps = {
   draft: Draft
@@ -87,6 +87,101 @@ function ServerError({ message }: { message: string }) {
     <small ref={ref} className="error serverError" role="alert">
       {message}
     </small>
+  )
+}
+
+function ProtocolPicker({
+  value,
+  values,
+  onChange,
+}: {
+  value: Protocol
+  values: Protocol[]
+  onChange: (value: Protocol) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (!open) return
+    ref.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')?.focus()
+  }, [open])
+  useEffect(() => {
+    if (!open) return
+    const close = (event: PointerEvent) => {
+      if (!ref.current?.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener("pointerdown", close, true)
+    return () => document.removeEventListener("pointerdown", close, true)
+  }, [open])
+  function choose(next: Protocol) {
+    onChange(next)
+    setOpen(false)
+  }
+  return (
+    <div className="protocolPicker" ref={ref}>
+      <input type="hidden" name="protocol" value={value} />
+      <button
+        ref={triggerRef}
+        type="button"
+        className="protocolPickerTrigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onPointerDown={(event) => {
+          event.preventDefault()
+          setOpen((current) => !current)
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setOpen(false)
+          if ((event.key === "Enter" || event.key === " ") && !open) {
+            event.preventDefault()
+            setOpen(true)
+          }
+        }}
+      >
+        {t(protocolNames[value])}
+        <ChevronDown aria-hidden />
+      </button>
+      {open && (
+        <div className="protocolPickerMenu" role="listbox" aria-label={t("Default protocol")}>
+          {values.map((option) => (
+            <button
+              type="button"
+              className="protocolPickerOption"
+              role="option"
+              aria-selected={option === value}
+              key={option}
+              onPointerDown={(event) => {
+                event.preventDefault()
+                choose(option)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault()
+                  choose(option)
+                } else if (event.key === "Escape") {
+                  event.preventDefault()
+                  setOpen(false)
+                  triggerRef.current?.focus()
+                } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+                  event.preventDefault()
+                  const options = Array.from(
+                    ref.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [],
+                  )
+                  const index = options.indexOf(event.currentTarget)
+                  const next = event.key === "Home" ? 0
+                    : event.key === "End" ? options.length - 1
+                    : (index + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length
+                  options[next]?.focus()
+                }
+              }}
+            >
+              {t(protocolNames[option])}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -577,19 +672,14 @@ function ServerEditor({
           <legend>{t("General")}</legend>
           <label>
             {t("Default protocol")}
-            <select
-              name="protocol"
+            <ProtocolPicker
               value={defaultProtocol}
-              onChange={(e) => {
-                const next = e.target.value as Protocol
+              values={protocols}
+              onChange={(next) => {
                 setDefaultProtocol(next)
                 chooseProtocol(next)
               }}
-            >
-              {protocols.map((value) => (
-                <option key={value} value={value}>{t(protocolNames[value])}</option>
-              ))}
-            </select>
+            />
           </label>
           <fieldset className="protocolCapabilities">
             <legend>{t("Enabled connections")}</legend>
@@ -640,13 +730,16 @@ function ServerEditor({
                   role="tab"
                   aria-selected={protocol === value}
                   className={protocol === value ? "active" : ""}
-                  onClick={() => chooseProtocol(value)}
+                  onPointerDown={() => chooseProtocol(value)}
+                  onClick={(event) => {
+                    if (event.detail === 0) chooseProtocol(value)
+                  }}
                 >
                   {t(protocolLabel(value, value === "ssh" ? "terminal" : fileProtocols.has(value) ? "files" : "desktop"))}
                 </button>
               ))}
             </div>
-            <small>{t("Each enabled protocol has its own settings. SSH and SFTP share one profile.")}</small>
+            <small>{t("Choose a protocol below to edit its connection settings. SSH and SFTP share one profile.")}</small>
           </fieldset>
           <label>
             {t("Device tag")}

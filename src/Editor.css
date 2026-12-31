@@ -16,16 +16,9 @@
 .editorConfirm {
   width: min(440px, calc(100vw - 32px));
   overflow: hidden;
-  background: color-mix(in srgb, var(--panel) 88%, var(--surface));
-  -webkit-backdrop-filter: blur(22px) saturate(1.15);
-  backdrop-filter: blur(22px) saturate(1.15);
-}
-.editorConfirm .sheetTitle {
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
 }
 .editorConfirm footer {
   min-height: 60px;
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
 }
 .editorConfirm footer button {
   min-width: 84px;
@@ -35,9 +28,11 @@
   --editor-indent: calc(var(--editor-label) + 12px);
   container-type: inline-size;
 }
+.editorForm .sheetBody {
+  padding: 16px 20px;
+}
 .editorForm .sheetBody,
 .editorConfirm .sheetBody {
-  padding: 16px 20px;
   min-height: 0;
   max-height: none;
   overflow-y: auto;
@@ -157,6 +152,70 @@
 .editorForm .serverFields > .editorControl > div {
   color: var(--ink);
 }
+.protocolPicker {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+  z-index: 1;
+}
+.protocolPickerTrigger {
+  width: 100%;
+  min-height: 30px;
+  justify-content: space-between;
+  padding: 5px 9px;
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--line);
+  text-align: left;
+}
+.protocolPickerTrigger:hover:not(:disabled) {
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 20%, var(--line));
+}
+.protocolPickerTrigger svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--secondary);
+}
+.protocolPickerTrigger[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.protocolPickerMenu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  display: grid;
+  max-height: min(320px, 42vh);
+  overflow-y: auto;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--glass-popover);
+  -webkit-backdrop-filter: var(--glass-blur-sm);
+  backdrop-filter: var(--glass-blur-sm);
+  box-shadow: var(--shadow-md), var(--glass-highlight);
+  overscroll-behavior: contain;
+}
+.protocolPickerOption {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+.protocolPickerOption[aria-selected="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 500;
+}
+.protocolPickerOption:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .editorForm .serverFields .credentialFields > small,
 .editorForm .serverFields > small,
 .editorForm .serverFields > .editorIndent {
@@ -191,27 +250,41 @@
   .serverFields input[role="switch"] {
     -webkit-appearance: none;
     appearance: none;
-    width: 36px;
+    width: 34px;
     height: 20px;
     margin: 0;
     padding: 2px;
     background: color-mix(in srgb, var(--ink) 22%, transparent);
-    border-radius: 12px;
+    border-radius: var(--radius-pill);
+  }
+  .serverFields input[role="switch"]:hover:not(:disabled, :checked) {
+    background: color-mix(in srgb, var(--ink) 28%, transparent);
   }
   .serverFields input[role="switch"]::before {
     content: "";
     display: block;
-    width: 21px;
+    width: 16px;
     height: 16px;
-    border-radius: 10px;
+    border-radius: 50%;
     background: white;
-    box-shadow: 0 1px 3px #0002;
+    box-shadow: var(--shadow-xs);
   }
   .serverFields input[role="switch"]:checked {
     background: var(--solid);
   }
   .serverFields input[role="switch"]:checked::before {
-    transform: translateX(11px);
+    transform: translateX(14px);
+  }
+  .serverFields input[role="switch"]:disabled {
+    opacity: 0.45;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .serverFields input[role="switch"] {
+      transition: background-color var(--motion-fast) var(--ease-standard);
+    }
+    .serverFields input[role="switch"]::before {
+      transition: transform var(--motion-fast) var(--ease-standard);
+    }
   }
 }
 .editorForm .serverFields input:is([name="username"], [name="port"], [name="proxy"], [name="folder"]),
@@ -327,19 +400,6 @@
   gap: 12px;
   line-height: 1.45;
   max-height: calc(100vh - 140px);
-}
-.editorSpinner {
-  animation: editorSpin 1s linear infinite;
-}
-@keyframes editorSpin {
-  to {
-    transform: rotate(1turn);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .editorSpinner {
-    animation: none;
-  }
 }
 @container (max-width: 470px) {
   .editorForm .serverFields > label,

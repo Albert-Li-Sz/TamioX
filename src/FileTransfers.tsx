@@ -14,12 +14,13 @@ import {
   X,
 } from "lucide-react"
 import { stream, t } from "./api"
-import type { Host } from "./model"
+import { endpoint, type Catalog, type Host } from "./model"
 import { fileSize } from "./fileTableModel"
 import { displayName, getPreferences } from "./preferences"
 import { dragFiles, notifyTransfer, revealLocal } from "./fileNative"
 import {
   child,
+  fileTargets,
   replacedSession,
   sessionRejected,
   validTransfer,
@@ -111,6 +112,13 @@ export async function stopTransfersForQuit(): Promise<void> {
 export function checkTransferRecovery() {
   const notices = transfers.takeNotices()
   if (notices.length) throw notices.map(fileError).join("\n\n")
+}
+
+// The global queue may still hold retry history after the last tab closes.
+export function reconcileFileTransfers({ hosts, known, identities }: Catalog) {
+  if (!transfers.snapshot().length) return
+  const targets = fileTargets(hosts, known, endpoint, identities)
+  transfers.invalidate((job) => !validTransfer(job, targets))
 }
 
 type Report = (error: unknown) => void

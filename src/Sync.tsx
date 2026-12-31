@@ -710,7 +710,7 @@ function SyncDialog({ initial, action, done, close }: DialogProps) {
         )}
         <footer>
           {!expired && (
-            <button type="button" disabled={!!pending} onClick={close}>
+            <button type="button" className="border" disabled={!!pending} onClick={close}>
               {t("Cancel")}
             </button>
           )}

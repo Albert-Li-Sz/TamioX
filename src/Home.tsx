@@ -1,5 +1,4 @@
-import { memo, useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef, type ReactNode } from "react"
-import { gsap } from "gsap"
+import { memo, useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef } from "react"
 import {
   Activity as ActivityIcon,
   Ellipsis,
@@ -36,6 +35,7 @@ import { displayName, usePreferences } from "./preferences"
 import { MonitorPanel, useDedicatedMetrics } from "./Monitor"
 import { metricBytes, recordTrend } from "./monitorModel"
 import { Ring } from "./MetricRing"
+import { SlidingSegments } from "./SlidingSegments"
 import { pinStatus, useHostSelection, type HostSelection, type ServerActions } from "./ManagementControls"
 import { Empty } from "./Management"
 import {
@@ -62,7 +62,7 @@ import "./management.css"
 
 export { Empty, Manage, icons, labels } from "./Management"
 export { ServerToolbar, ForwardToolbar } from "./ManagementControls"
-export { Ring }
+export { Ring, SlidingSegments }
 
 export function useMetrics(
   catalog: Catalog,
@@ -255,51 +255,6 @@ type Tab = (typeof tabs)[number]
 // state in this window, without retaining any server data or subscriptions.
 const homePosition: { top: number; tab: Tab } = { top: 0, tab: "Overview" }
 
-export function SlidingSegments({
-  children,
-  className = "",
-  "aria-label": label,
-}: {
-  children: ReactNode
-  className?: string
-  "aria-label"?: string
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const bar = ref.current!
-    function position() {
-      const active = bar.querySelector<HTMLButtonElement>("button.active")
-      if (!active || !bar.clientWidth) return
-      const { offsetLeft: x, offsetTop: y, offsetWidth: width, offsetHeight: height } = active
-      bar.style.setProperty("--tab-x", x + "px")
-      bar.style.setProperty("--tab-y", y + "px")
-      bar.style.setProperty("--tab-width", width + "px")
-      bar.style.setProperty("--tab-height", height + "px")
-      if (x < bar.scrollLeft) bar.scrollLeft = x - 2
-      else if (x + width > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = x + width - bar.clientWidth + 2
-    }
-    const observer = new ResizeObserver(position)
-    function observeButtons() {
-      observer.disconnect()
-      observer.observe(bar)
-      for (const button of bar.querySelectorAll("button")) observer.observe(button)
-      position()
-    }
-    observeButtons()
-    const changes = new MutationObserver(observeButtons)
-    changes.observe(bar, { subtree: true, childList: true, attributeFilter: ["class"] })
-    return () => {
-      observer.disconnect()
-      changes.disconnect()
-    }
-  }, [])
-  return (
-    <div className={"segments slidingSegments " + className} ref={ref} aria-label={label}>
-      {children}
-    </div>
-  )
-}
-
 function LoginButton({ host, act, edit }: { host: Host; act: ServerActions; edit?: (host: Host) => void }) {
   const missing = edit && host.auth !== "pending"
   const button = (
@@ -338,13 +293,14 @@ function fileSpaceMetric(space?: FileSpaceSample): Metric | undefined {
 function FileWorkspaceAction({ host, act, fileSpace }: { host: Host; act: ServerActions; fileSpace?: FileSpaceSample }) {
   if (fileSpace?.error) {
     return (
-      <div className="managementStatus fileWorkspaceError" title={fileSpace.error}>
+      <button
+        className="icon fileWorkspaceError"
+        title={t(fileSpace.error)}
+        aria-label={t("Capacity unavailable") + ": " + t(fileSpace.error)}
+        onClick={() => act.files(host)}
+      >
         <TriangleAlert className="danger" />
-        <span>
-          <strong>{t("Capacity unavailable")}</strong>
-          <small>{t(fileSpace.error)}</small>
-        </span>
-      </div>
+      </button>
     )
   }
   return (
@@ -602,6 +558,9 @@ function useCardWindow(count: number) {
       const width = cards.getBoundingClientRect().width
       if (!width) return
       const nextColumns = cardColumns(width)
+      const maxTop = Math.max(0, cards.scrollHeight - grid.clientHeight)
+      const restoredTop = Math.min(Math.max(0, homePosition.top), maxTop)
+      if (grid.scrollTop !== restoredTop) grid.scrollTop = restoredTop
       let top = Math.max(0, grid.scrollTop)
       const changed = !!columns && columns !== nextColumns
       if (changed) {
@@ -660,36 +619,6 @@ export function Home(props: HomeProps) {
   const chosen = hosts.filter((h) => selection.has(h.id))
   const inspector = chosen.length === 1 ? chosen[0] : undefined
   const view = useCardWindow(hosts.length)
-  const animatedCards = useRef(new Set<string>())
-  const animation = useRef<gsap.core.Tween | undefined>(undefined)
-  useLayoutEffect(() => {
-    const grid = view.ref.current
-    if (!grid || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
-    const cards = Array.from(grid.querySelectorAll<HTMLElement>(".server")).filter((card) => {
-      const id = card.dataset.host
-      return !!id && !animatedCards.current.has(id)
-    })
-    if (!cards.length) return
-    cards.forEach((card) => {
-      if (card.dataset.host) animatedCards.current.add(card.dataset.host)
-    })
-    animation.current?.kill()
-    animation.current = gsap.fromTo(
-      cards,
-      { autoAlpha: 0, y: 8 },
-      {
-        autoAlpha: 1,
-        y: 0,
-        duration: 0.28,
-        stagger: 0.018,
-        ease: "power2.out",
-        overwrite: "auto",
-      },
-    )
-    return () => {
-      animation.current?.kill()
-    }
-  }, [view.ref, view.start, view.end])
   useLayoutEffect(() => {
     if (!inspector) homePosition.tab = "Overview"
   }, [inspector])

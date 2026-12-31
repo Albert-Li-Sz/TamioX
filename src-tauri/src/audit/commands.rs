@@ -22,6 +22,8 @@ pub(crate) struct Query {
     client: String,
     host: String,
     tool: String,
+    project: String,
+    conversation: String,
     status: String,
     from: u64,
     to: u64,
@@ -35,6 +37,24 @@ pub(crate) struct Page {
     next: u64,
     policy: Policy,
     bytes: u64,
+    facets: Facets,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Facet {
+    value: String,
+    count: usize,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Facets {
+    client: Vec<Facet>,
+    host: Vec<Facet>,
+    tool: Vec<Facet>,
+    project: Vec<Facet>,
+    conversation: Vec<Facet>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +65,18 @@ pub(crate) struct Verification {
 }
 
 fn contains(value: &str, search: &str) -> bool {
-    search.is_empty() || value.to_lowercase().contains(search)
+    if search.is_empty() {
+        return true;
+    }
+    // Avoid allocating a lowercased copy per field on ASCII audit records.
+    if value.is_ascii() && search.is_ascii() {
+        let needle = search.as_bytes();
+        return value
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    value.to_lowercase().contains(search)
 }
 
 impl Query {
@@ -57,6 +88,8 @@ impl Query {
             &mut self.client,
             &mut self.host,
             &mut self.tool,
+            &mut self.project,
+            &mut self.conversation,
         ] {
             ensure!(value.len() <= 4096, INVALID);
             *value = value.trim().to_lowercase();
@@ -74,6 +107,10 @@ impl Query {
             || (!self.grant_id.is_empty() && r.grant_id != self.grant_id)
             || !contains(&r.client, &self.client)
             || !contains(&r.tool, &self.tool)
+            || !contains(&r.source, &self.project)
+            || (!self.conversation.is_empty()
+                && !contains(&r.conversation_id, &self.conversation)
+                && !contains(&r.conversation_title, &self.conversation))
         {
             return false;
         }
@@ -101,12 +138,66 @@ impl Query {
                 &r.status,
                 &r.scope,
                 &r.decision,
+                &r.conversation_id,
+                &r.conversation_title,
             ]
             .iter()
             .any(|value| contains(value, &self.text))
             || r.hosts
                 .iter()
                 .any(|h| contains(&h.name, &self.text) || contains(&h.error, &self.text))
+    }
+}
+
+fn facets(records: &[Record]) -> Facets {
+    use std::collections::HashMap;
+    fn finish(counts: HashMap<&str, usize>) -> Vec<Facet> {
+        let mut values: Vec<_> = counts
+            .into_iter()
+            .map(|(value, count)| Facet {
+                value: value.to_owned(),
+                count,
+            })
+            .collect();
+        values.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+        values.truncate(50);
+        values
+    }
+    fn count<'a>(map: &mut HashMap<&'a str, usize>, value: &'a str) {
+        if !value.trim().is_empty() {
+            *map.entry(value).or_default() += 1;
+        }
+    }
+    let mut client = HashMap::new();
+    let mut host = HashMap::new();
+    let mut tool = HashMap::new();
+    let mut project = HashMap::new();
+    let mut conversation = HashMap::new();
+    for record in records {
+        count(&mut client, &record.client);
+        for item in &record.hosts {
+            let label = if item.name.is_empty() {
+                item.id.as_str()
+            } else {
+                item.name.as_str()
+            };
+            count(&mut host, label);
+        }
+        count(&mut tool, &record.tool);
+        count(&mut project, &record.source);
+        let conv = if record.conversation_title.is_empty() {
+            record.conversation_id.as_str()
+        } else {
+            record.conversation_title.as_str()
+        };
+        count(&mut conversation, conv);
+    }
+    Facets {
+        client: finish(client),
+        host: finish(host),
+        tool: finish(tool),
+        project: finish(project),
+        conversation: finish(conversation),
     }
 }
 
@@ -157,11 +248,13 @@ fn list(db: &Store, query: Query) -> Result<Page> {
         records.push(record);
         Ok(true)
     })?;
+    let available_facets = facets(&records);
     Ok(Page {
         records,
         next,
         policy: super::policy(db)?,
         bytes: super::usage(db)?,
+        facets: available_facets,
     })
 }
 
@@ -302,6 +395,9 @@ mod tests {
                 .unwrap()
                 .as_millis() as u64,
             client: "Desktop Client".into(),
+            source: "/workspace/tamiox".into(),
+            conversation_id: "conversation-1".into(),
+            conversation_title: "SMB repair".into(),
             task: "检查运行时间".into(),
             tool: "run_command".into(),
             status: "partial".into(),
@@ -350,6 +446,40 @@ mod tests {
         query.from += 1;
         assert!(query.prepare().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn hierarchy_filters_match_project_and_conversation_metadata() -> Result<()> {
+        let record = sample();
+        let mut query = Query {
+            project: "workspace/tamiox".into(),
+            conversation: "smb repair".into(),
+            ..Default::default()
+        };
+        query.prepare()?;
+        assert!(query.matches(&record));
+        query.conversation = "other conversation".into();
+        assert!(!query.matches(&record));
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_and_unicode_search_and_single_pass_facets_stay_accurate() {
+        assert!(contains("Run_Command", "command"));
+        assert!(contains("München Host", "münchen"));
+        assert!(contains("東京 Prod", "prod"));
+        assert!(!contains("alpha", "beta"));
+        let mut first = sample();
+        first.client = "Codex".into();
+        let mut second = sample();
+        second.client = "Codex".into();
+        second.conversation_title.clear();
+        second.conversation_id = "conv-2".into();
+        let aggregated = facets(&[first, second]);
+        assert_eq!(aggregated.client.len(), 1);
+        assert_eq!(aggregated.client[0].value, "Codex");
+        assert_eq!(aggregated.client[0].count, 2);
+        assert_eq!(aggregated.conversation.len(), 2);
     }
 
     #[test]

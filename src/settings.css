@@ -24,11 +24,12 @@
   padding: 0 8px 0 10px;
   color: var(--secondary);
   background: color-mix(in srgb, var(--ink) 6%, transparent);
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
 }
 
 .settingsSearch:focus-within {
-  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  outline: 2px solid var(--accent);
 }
 
 .settingsSearch input[type="search"] {
@@ -184,14 +185,16 @@
 .settingsCard {
   padding: 4px 16px;
   background: var(--surface);
-  border-radius: 18px;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-xs);
 }
 
 :root[data-glass="true"] .settingsCard {
-  background: var(--panel);
+  background: var(--glass-surface);
   background: light-dark(#ffffff8c, #ffffff12);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--surface) 25%, transparent);
-  box-shadow: inset 0 0 0 1px light-dark(#ffffffcc, #ffffff1c);
+  box-shadow:
+    inset 0 0 0 1px var(--glass-border),
+    var(--glass-highlight);
 }
 
 .settingsRow {
@@ -228,6 +231,16 @@
   overflow-wrap: anywhere;
 }
 
+.settingsDedication {
+  justify-content: center;
+  text-align: center;
+}
+
+.settingsDedication .settingsCopy {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
 .settingsActions {
   margin-left: auto;
   justify-content: flex-end;
@@ -257,13 +270,16 @@
   appearance: none;
   margin: 0;
   padding: 2px;
-  width: 44px;
+  width: 34px;
   height: 20px;
   min-height: 20px;
   flex: none;
-  border-radius: 12px;
+  border-radius: var(--radius-pill);
   background: color-mix(in srgb, var(--ink) 22%, transparent);
-  transition: background 130ms ease;
+}
+
+.settingsPage input.settingsSwitch[type="checkbox"]:hover:not(:disabled, :checked) {
+  background: color-mix(in srgb, var(--ink) 28%, transparent);
 }
 
 .settingsPage input.settingsSwitch[type="checkbox"]:checked {
@@ -273,12 +289,11 @@
 .settingsSwitch::before {
   content: "";
   display: block;
-  width: 26px;
+  width: 16px;
   height: 16px;
-  border-radius: 10px;
+  border-radius: 50%;
   background: white;
-  box-shadow: 0 1px 3px #0002;
-  transition: transform 130ms ease;
+  box-shadow: var(--shadow-xs);
 }
 
 .settingsSwitch:checked::before {
@@ -289,43 +304,18 @@
   opacity: 0.45;
 }
 
-.settingsPage input.settingsSmallSwitch[type="checkbox"] {
-  width: 32px;
-  height: 18px;
-  min-height: 18px;
-}
-
-.settingsSmallSwitch::before {
-  width: 14px;
-  height: 14px;
-}
-
-.settingsPage input.settingsSmallSwitch[type="checkbox"][switch] {
-  -webkit-appearance: auto;
-  appearance: auto;
-  background: none;
-  padding: 0;
-  width: auto;
-  height: auto;
-  accent-color: var(--solid);
-}
-
-.settingsSmallSwitch[switch]::before {
-  display: none;
-}
-
 .settingsAppearance {
   display: flex;
   flex-wrap: wrap;
   background: var(--pill);
-  border-radius: 14px;
+  border-radius: var(--radius-sm);
   max-width: 100%;
   padding: 2px;
 }
 
 .settingsAppearance button {
   flex: 1 0 auto;
-  border-radius: 12px;
+  border-radius: var(--radius-xs);
   min-height: 24px;
   padding: 3px 12px;
   font-size: 12px;
@@ -334,14 +324,14 @@
 .settingsAppearance button[aria-pressed="true"],
 .settingsAppearance button[aria-pressed="true"]:hover:not(:disabled) {
   background: var(--surface);
-  box-shadow: 0 1px 2px #0002;
+  box-shadow: var(--shadow-xs);
 }
 
 .settingsTheme {
   position: relative;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--ink) 6%, transparent);
   background: light-dark(#0000000f, #ffffff12);
 }
@@ -351,11 +341,10 @@
   position: absolute;
   inset: 2px auto 2px 2px;
   width: calc((100% - 4px) / 3);
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: var(--surface);
   background: light-dark(white, #ffffff2e);
-  box-shadow: 0 0.5px 1px #0002;
-  transition: transform 220ms ease;
+  box-shadow: var(--shadow-xs);
 }
 
 .settingsTheme[data-selection="light"]::before {
@@ -515,9 +504,21 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .settingsPage input.settingsSwitch[type="checkbox"] {
+    transition: background-color var(--motion-fast) var(--ease-standard);
+  }
+
+  .settingsSwitch::before {
+    transition: transform var(--motion-fast) var(--ease-standard);
+  }
+
+  .settingsTheme::before {
+    transition: transform var(--motion-normal) var(--ease-standard);
+  }
+
   :root::view-transition-old(root) {
     z-index: 1;
-    animation: settingsFadeOut 220ms ease-out both;
+    animation: settingsFadeOut var(--motion-normal) ease-out both;
     mix-blend-mode: normal;
   }
 
@@ -528,15 +529,10 @@
 
   :root.changingAppearance,
   :root.changingAppearance :is(body, .appSidebar, .settingsCard, .settingsRow, .settingsCopy, button, small) {
-    transition: background-color 220ms ease-out, color 220ms ease-out, border-color 220ms ease-out;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .settingsPage input.settingsSwitch[type="checkbox"],
-  .settingsSwitch::before,
-  .settingsTheme::before {
-    transition: none;
+    transition:
+      background-color var(--motion-normal) ease-out,
+      color var(--motion-normal) ease-out,
+      border-color var(--motion-normal) ease-out;
   }
 }
 

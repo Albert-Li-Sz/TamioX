@@ -77,19 +77,22 @@
   padding: 12px 14px;
   margin: 8px 0;
   background: var(--surface);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+}
+:root[data-glass="true"] .monNotice {
+  background: var(--glass-surface);
+  box-shadow: inset 0 0 0 1px var(--glass-border), var(--glass-highlight);
 }
 .monNotice button {
   margin-left: auto;
 }
 @media (prefers-reduced-motion: no-preference) {
   .monitorPanel .lucide-loader-circle {
-    animation: mon-spin 1s linear infinite;
+    animation: tamio-spin var(--spin-duration) linear infinite;
   }
-}
-@keyframes mon-spin {
-  to {
-    transform: rotate(360deg);
+  .monBar span {
+    transition: width var(--motion-normal) var(--ease-standard);
   }
 }
 .monColumns,
@@ -462,18 +465,13 @@
   min-height: 2.4em;
 }
 .monConfirm {
-  padding: 18px 20px;
   gap: 10px;
   overflow-wrap: anywhere;
 }
 .monConfirm code {
-  padding: 8px;
-  border-radius: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
   background: var(--sunken);
-}
-.monDialog .sheetTitle {
-  font-size: 16px;
-  padding: 12px 20px;
 }
 @container (max-width: 759px) {
   .monColumns {
