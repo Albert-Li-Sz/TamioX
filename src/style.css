@@ -685,11 +685,11 @@ header > strong {
   display: flex;
 }
 .protocolMenu {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 6px);
-  left: 0;
+  position: fixed;
+  z-index: 120;
   min-width: 136px;
+  max-height: calc(100vh - 24px);
+  overflow: auto;
   padding: 4px;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
@@ -737,9 +737,6 @@ header > strong {
 }
 .slidingSegments > .protocolChooser {
   z-index: 1;
-}
-.slidingSegments > .protocolChooser:has(.protocolMenu) {
-  z-index: 20;
 }
 .slidingSegments > button.active,
 .slidingSegments > button.active:hover:not(:disabled),
@@ -1434,9 +1431,11 @@ details[open] > summary svg {
   transform: rotate(90deg);
 }
 .notice {
-  position: absolute;
+  position: fixed;
+  z-index: 120;
   bottom: 24px;
   left: 50%;
+  max-width: min(440px, 90vw);
   padding: 10px 16px;
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--ink) 92%, transparent);

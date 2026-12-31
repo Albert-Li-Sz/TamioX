@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import {
   Activity,
   KeyRound,
@@ -92,16 +93,54 @@ export function WorkspaceToolbar({
 }: Props) {
   const route = owner?.routes.find((r) => r.id === page)
   const host = owner?.host
-  const [chooser, setChooser] = useState<RouteKind>()
+  const [chooser, setChooser] = useState<{ tool: RouteKind; trigger: HTMLButtonElement }>()
+  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number }>()
   const [recentProtocols, setRecentProtocols] = useState<Record<string, Protocol>>({})
   const chooserRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setChooser(undefined)
+  }, [page, host?.id])
+
+  useLayoutEffect(() => {
+    if (!chooser) {
+      setMenuPosition(undefined)
+      return
+    }
+    const updatePosition = () => {
+      if (!chooser.trigger.isConnected) {
+        setChooser(undefined)
+        return
+      }
+      const rect = chooser.trigger.getBoundingClientRect()
+      const menuWidth = menuRef.current?.offsetWidth ?? 144
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8))
+      const top = rect.bottom + 6
+      setMenuPosition({ left, top })
+    }
+    updatePosition()
+    window.addEventListener("resize", updatePosition)
+    window.addEventListener("scroll", updatePosition, true)
+    return () => {
+      window.removeEventListener("resize", updatePosition)
+      window.removeEventListener("scroll", updatePosition, true)
+    }
+  }, [chooser])
+
   useEffect(() => {
     if (!chooser) return
     const onPointerDown = (event: PointerEvent) => {
-      if (!chooserRef.current?.contains(event.target as Node)) setChooser(undefined)
+      const target = event.target as Node
+      if (!chooserRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+        setChooser(undefined)
+      }
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setChooser(undefined)
+      if (event.key === "Escape") {
+        setChooser(undefined)
+        chooser.trigger.focus()
+      }
     }
     document.addEventListener("pointerdown", onPointerDown, true)
     document.addEventListener("keydown", onKeyDown, true)
@@ -118,6 +157,12 @@ export function WorkspaceToolbar({
     setChooser(undefined)
     selectTool(owner, tool, protocol)
   }
+  const activeMenuChoices = chooser && host ? protocolsForCategory(host, chooser.tool) : []
+  const activeMenuKey = chooser && owner ? `${owner.host?.id ?? owner.id}:${chooser.tool}` : ""
+  const activeMenuRemembered =
+    activeMenuKey
+      ? recentProtocols[activeMenuKey] ?? (localStorage.getItem(`recent-protocol:${activeMenuKey}`) as Protocol | null)
+      : null
   return (
     <header data-tauri-drag-region="" className="workspaceToolbar">
       {!sidebar && (
@@ -168,41 +213,53 @@ export function WorkspaceToolbar({
             <SlidingSegments containerRef={chooserRef}>
               {categoriesFor(host).map((tool) => {
                 const choices = protocolsForCategory(host, tool)
-                const key = `${owner.host?.id ?? owner.id}:${tool}`
-                const remembered = recentProtocols[key] ?? (localStorage.getItem(`recent-protocol:${key}`) as Protocol | null)
                 return (
                   <div className="protocolChooser" key={tool}>
                     <button
                       title={t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
                       className={route?.tool === tool ? "active" : ""}
                       aria-haspopup={choices.length > 1 ? "menu" : undefined}
-                      aria-expanded={choices.length > 1 ? chooser === tool : undefined}
-                      onClick={() => {
+                      aria-expanded={choices.length > 1 ? chooser?.tool === tool : undefined}
+                      onClick={(event) => {
                         if (choices.length <= 1) chooseProtocol(tool, choices[0])
-                        else setChooser((old) => (old === tool ? undefined : tool))
+                        else {
+                          const trigger = event.currentTarget
+                          setChooser((old) => (old?.tool === tool ? undefined : { tool, trigger }))
+                        }
                       }}
                     >
                       {t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
                     </button>
-                    {chooser === tool && choices.length > 1 && (
-                      <div className="protocolMenu" role="menu">
-                        {choices.map((protocol) => (
-                          <button
-                            key={protocol}
-                            role="menuitem"
-                            className={remembered === protocol ? "chosen" : ""}
-                            onClick={() => chooseProtocol(tool, protocol)}
-                          >
-                            {t(protocolLabel(protocol, tool))}
-                          </button>
-                        ))}
-                      </div>
-                    )}
                   </div>
                 )
               })}
             </SlidingSegments>
           )}
+          {chooser &&
+            activeMenuChoices.length > 1 &&
+            createPortal(
+              <div
+                ref={menuRef}
+                className="protocolMenu"
+                role="menu"
+                style={{
+                  left: menuPosition?.left ?? chooser.trigger.getBoundingClientRect().left,
+                  top: menuPosition?.top ?? chooser.trigger.getBoundingClientRect().bottom + 6,
+                }}
+              >
+                {activeMenuChoices.map((protocol) => (
+                  <button
+                    key={protocol}
+                    role="menuitem"
+                    className={activeMenuRemembered === protocol ? "chosen" : ""}
+                    onClick={() => chooseProtocol(chooser.tool, protocol)}
+                  >
+                    {t(protocolLabel(protocol, chooser.tool))}
+                  </button>
+                ))}
+              </div>,
+              document.body,
+            )}
           <span className="grow" data-tauri-drag-region="" />
           {route?.tool === "terminal" && <span id="terminal-tools" />}
           {host && route?.tool === "monitor" && (

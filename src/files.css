@@ -444,7 +444,7 @@
 }
 .fb-drag-label {
   position: fixed;
-  z-index: 20;
+  z-index: 200;
   pointer-events: none;
   border-radius: var(--radius-sm);
   background: var(--solid);

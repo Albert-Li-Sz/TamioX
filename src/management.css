@@ -89,6 +89,7 @@
 @container home (max-width: 610px) {
   .home .inspector {
     position: absolute;
+    z-index: 20;
     inset: 0 0 0 auto;
     width: min(100% - 24px, 390px);
     max-width: none;
@@ -175,6 +176,7 @@
 }
 .home > .managementSelection {
   position: absolute;
+  z-index: 10;
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);

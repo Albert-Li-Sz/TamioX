@@ -124,3 +124,19 @@ test("SlidingSegments renders consistently with role and accessible label", () =
   assert.match(html, /role="group"/)
   assert.match(html, /aria-label="Monitor"/)
 })
+
+test("floating popovers, menus, and notices avoid scroll clipping and stacking occlusion", () => {
+  const styleCss = readFileSync(new URL("style.css", srcDir), "utf8")
+  const menuBlock = styleCss.match(/\.protocolMenu\s*\{[^}]+\}/)?.[0] ?? ""
+  assert.match(menuBlock, /position:\s*fixed;/)
+  assert.match(menuBlock, /z-index:\s*120;/)
+  const noticeBlock = styleCss.match(/\.notice\s*\{[^}]+\}/)?.[0] ?? ""
+  assert.match(noticeBlock, /position:\s*fixed;/)
+  assert.match(noticeBlock, /z-index:\s*120;/)
+  const toolbar = readFileSync(new URL("WorkspaceToolbar.tsx", srcDir), "utf8")
+  assert.match(toolbar, /createPortal\([\s\S]*className="protocolMenu"[\s\S]*document\.body/)
+  const editor = readFileSync(new URL("Editor.tsx", srcDir), "utf8")
+  assert.match(editor, /popover="manual"[\s\S]*className="protocolPickerMenu"/)
+  const editorCss = readFileSync(new URL("Editor.css", srcDir), "utf8")
+  assert.match(editorCss, /\.protocolPickerMenu:popover-open\s*\{[^}]*position:\s*fixed;/)
+})

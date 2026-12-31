@@ -158,6 +158,9 @@
   width: 100%;
   z-index: 1;
 }
+.protocolPicker:has(.protocolPickerMenu) {
+  z-index: 30;
+}
 .protocolPickerTrigger {
   width: 100%;
   min-height: 30px;
@@ -182,7 +185,7 @@
 }
 .protocolPickerMenu {
   position: absolute;
-  z-index: 20;
+  z-index: 30;
   top: calc(100% + 4px);
   left: 0;
   right: 0;
@@ -197,7 +200,13 @@
   -webkit-backdrop-filter: var(--glass-blur-sm);
   backdrop-filter: var(--glass-blur-sm);
   box-shadow: var(--shadow-md), var(--glass-highlight);
+  color: var(--ink);
   overscroll-behavior: contain;
+}
+.protocolPickerMenu:popover-open {
+  position: fixed;
+  inset: auto;
+  margin: 0;
 }
 .protocolPickerOption {
   width: 100%;

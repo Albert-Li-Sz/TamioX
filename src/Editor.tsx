@@ -100,16 +100,73 @@ function ProtocolPicker({
   onChange: (value: Protocol) => void
 }) {
   const [open, setOpen] = useState(false)
+  const [popoverActive, setPopoverActive] = useState(false)
+  const [menuStyle, setMenuStyle] = useState<{ left: number; top: number; width: number; maxHeight: number }>()
   const ref = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
-    if (!open) return
-    ref.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')?.focus()
-  }, [open])
+    if (!open) {
+      setPopoverActive(false)
+      setMenuStyle(undefined)
+      return
+    }
+    const menu = menuRef.current
+    const trigger = triggerRef.current
+    if (!menu || !trigger) return
+    let promoted = false
+    // Promote into the Top Layer above the modal dialog so sheetBody scroll
+    // overflow and dialog clipping can never cut off the protocol list.
+    if (typeof menu.showPopover === "function") {
+      try {
+        if (!menu.matches(":popover-open")) menu.showPopover()
+        promoted = true
+      } catch {
+        promoted = false
+      }
+    }
+    setPopoverActive(promoted)
+    const updatePosition = () => {
+      if (!trigger.isConnected) {
+        setOpen(false)
+        return
+      }
+      if (!promoted) return
+      const rect = trigger.getBoundingClientRect()
+      const spaceBelow = window.innerHeight - rect.bottom - 12
+      const spaceAbove = rect.top - 12
+      const openUp = spaceBelow < 160 && spaceAbove > spaceBelow
+      const maxHeight = Math.max(96, Math.min(320, Math.floor((openUp ? spaceAbove : spaceBelow))))
+      const menuHeight = Math.min(menu.scrollHeight || maxHeight, maxHeight)
+      const top = openUp ? Math.max(8, rect.top - menuHeight - 4) : rect.bottom + 4
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8))
+      setMenuStyle({ left, top, width: rect.width, maxHeight })
+    }
+    updatePosition()
+    menu.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]')?.focus({ preventScroll: true })
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menu.contains(event.target)) return
+      updatePosition()
+    }
+    window.addEventListener("resize", updatePosition)
+    window.addEventListener("scroll", onScroll, true)
+    return () => {
+      window.removeEventListener("resize", updatePosition)
+      window.removeEventListener("scroll", onScroll, true)
+      if (promoted && typeof menu.hidePopover === "function") {
+        try {
+          if (menu.matches(":popover-open")) menu.hidePopover()
+        } catch {
+          /* Ignore teardown errors when the node is already detached. */
+        }
+      }
+    }
+  }, [open, values.length])
   useEffect(() => {
     if (!open) return
     const close = (event: PointerEvent) => {
-      if (!ref.current?.contains(event.target as Node)) setOpen(false)
+      const target = event.target as Node
+      if (!ref.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false)
     }
     document.addEventListener("pointerdown", close, true)
     return () => document.removeEventListener("pointerdown", close, true)
@@ -132,7 +189,11 @@ function ProtocolPicker({
           setOpen((current) => !current)
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") setOpen(false)
+          if (event.key === "Escape" && open) {
+            event.preventDefault()
+            event.stopPropagation()
+            setOpen(false)
+          }
           if ((event.key === "Enter" || event.key === " ") && !open) {
             event.preventDefault()
             setOpen(true)
@@ -143,7 +204,14 @@ function ProtocolPicker({
         <ChevronDown aria-hidden />
       </button>
       {open && (
-        <div className="protocolPickerMenu" role="listbox" aria-label={t("Default protocol")}>
+        <div
+          ref={menuRef}
+          popover="manual"
+          className="protocolPickerMenu"
+          role="listbox"
+          aria-label={t("Default protocol")}
+          style={popoverActive && menuStyle ? menuStyle : undefined}
+        >
           {values.map((option) => (
             <button
               type="button"
@@ -153,6 +221,7 @@ function ProtocolPicker({
               key={option}
               onPointerDown={(event) => {
                 event.preventDefault()
+                event.stopPropagation()
                 choose(option)
               }}
               onKeyDown={(event) => {
@@ -161,12 +230,13 @@ function ProtocolPicker({
                   choose(option)
                 } else if (event.key === "Escape") {
                   event.preventDefault()
+                  event.stopPropagation()
                   setOpen(false)
                   triggerRef.current?.focus()
                 } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
                   event.preventDefault()
                   const options = Array.from(
-                    ref.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [],
+                    menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [],
                   )
                   const index = options.indexOf(event.currentTarget)
                   const next = event.key === "Home" ? 0
