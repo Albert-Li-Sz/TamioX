@@ -189,6 +189,7 @@ export function listedFolder(location: FileLocation, listing: Listing): FileLoca
   return {
     host: location.host,
     path: listing.path,
+    ...(location.protocol ? { protocol: location.protocol } : {}),
     binding: { ...location.binding, session: listing.binding.session, account: listing.binding.account },
   }
 }

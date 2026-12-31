@@ -3,7 +3,7 @@
 use super::{file::digest, Issue, Kinds};
 use crate::{
     agent::Step,
-    store::{Auth, Credential, Edit, Forward, Host, Identity, Snippet, Vault},
+    store::{Auth, Credential, Edit, Forward, Host, Identity, Protocol, Snippet, Vault},
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
@@ -28,6 +28,17 @@ type Entries<T> = BTreeMap<String, Entry<T>>;
 
 #[derive(Serialize, Deserialize)]
 struct Login {
+    target: String,
+    auth: Auth,
+    identity: String,
+    identity_digest: Option<String>,
+    credential: Option<Credential>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    protocol_logins: BTreeMap<Protocol, ProtocolLogin>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProtocolLogin {
     target: String,
     auth: Auth,
     identity: String,
@@ -424,14 +435,55 @@ fn logins(vault: &Vault) -> Result<BTreeMap<String, Login>> {
         .catalog
         .hosts
         .iter()
-        .filter(|h| matches!(h.auth, Auth::Key | Auth::Password | Auth::Identity))
         .map(|h| {
-            let identity_digest = if h.auth == Auth::Identity {
+            let mut protocol_logins = BTreeMap::new();
+            for protocol in h.enabled_protocols() {
+                if protocol == h.protocol && protocol == Protocol::Ssh {
+                    continue;
+                }
+                let route = h.for_protocol(protocol);
+                if !matches!(route.auth, Auth::Key | Auth::Password | Auth::Identity) {
+                    continue;
+                }
+                let identity_digest = if route.auth == Auth::Identity {
+                    let identity = vault
+                        .catalog
+                        .identities
+                        .iter()
+                        .find(|i| i.id == route.identity)
+                        .context(Issue::Failed)?;
+                    Some(identity_digest(
+                        identity,
+                        vault.credentials.get(&identity.id),
+                    )?)
+                } else {
+                    None
+                };
+                let key = Vault::protocol_credential_key(&h.id, protocol);
+                protocol_logins.insert(
+                    protocol,
+                    ProtocolLogin {
+                        target: target(&route)?,
+                        auth: route.auth,
+                        identity: route.identity,
+                        identity_digest,
+                        credential: vault.credentials.get(&key).cloned(),
+                    },
+                );
+            }
+            let primary = h.for_protocol(h.protocol);
+            let primary_auth = if h.protocol == Protocol::Ssh {
+                primary.auth.clone()
+            } else {
+                Auth::Pending
+            };
+            let primary_has_secret = matches!(primary_auth, Auth::Key | Auth::Password);
+            let identity_digest = if primary_auth == Auth::Identity {
                 let identity = vault
                     .catalog
                     .identities
                     .iter()
-                    .find(|i| i.id == h.identity)
+                    .find(|i| i.id == primary.identity)
                     .context(Issue::Failed)?;
                 Some(identity_digest(
                     identity,
@@ -440,17 +492,31 @@ fn logins(vault: &Vault) -> Result<BTreeMap<String, Login>> {
             } else {
                 None
             };
-            Ok((
+            let key = if h.protocol == Protocol::Ssh {
+                h.id.clone()
+            } else {
+                Vault::protocol_credential_key(&h.id, h.protocol)
+            };
+            if !matches!(primary_auth, Auth::Key | Auth::Password | Auth::Identity)
+                && protocol_logins.is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some((
                 h.id.clone(),
                 Login {
                     target: target(h)?,
-                    auth: h.auth.clone(),
-                    identity: h.identity.clone(),
+                    auth: primary_auth,
+                    identity: primary.identity,
                     identity_digest,
-                    credential: vault.credentials.get(&h.id).cloned(),
+                    credential: primary_has_secret
+                        .then(|| vault.credentials.get(&key).cloned())
+                        .flatten(),
+                    protocol_logins,
                 },
-            ))
+            )))
         })
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -834,6 +900,31 @@ impl Document {
         }
     }
 
+    fn matches_protocol_login(
+        &self,
+        vault: &Vault,
+        login: &ProtocolLogin,
+        previous: Option<&Host>,
+    ) -> Result<bool> {
+        match login.auth {
+            Auth::Identity => {
+                let Some((identity, secret)) = get(&self.identities, &login.identity) else {
+                    return Ok(false);
+                };
+                let existing = previous.is_some_and(|host| {
+                    host.auth == Auth::Identity && host.identity == login.identity
+                });
+                let approved_socket = !identity.agent_socket.is_empty()
+                    && crate::ssh::agent_permitted(vault, &identity.id, &identity.agent_socket);
+                Ok((existing || !approved_socket)
+                    && login.identity_digest.as_ref()
+                        == Some(&identity_digest(identity, secret.as_ref())?))
+            }
+            Auth::Password | Auth::Key => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
     fn apply_host(
         &self,
         vault: &mut Vault,
@@ -842,40 +933,66 @@ impl Document {
         with_logins: bool,
     ) -> Result<bool> {
         let mut host = server(item);
-        let old = vault.host(&host.id).ok();
+        let old = vault.host(&host.id).ok().cloned();
+        let previous_protocol_credentials: BTreeMap<_, _> = host
+            .enabled_protocols()
+            .into_iter()
+            .map(|protocol| {
+                (
+                    protocol,
+                    vault
+                        .credentials
+                        .get(&Vault::protocol_credential_key(&host.id, protocol))
+                        .cloned(),
+                )
+            })
+            .collect();
         let binding = target(&host)?;
-        let same_target = old.map(target).transpose()?.as_ref() == Some(&binding);
+        let same_target = old.as_ref().map(target).transpose()?.as_ref() == Some(&binding);
         let mut secret = None;
         if host.auth == Auth::Pending {
             if with_logins {
                 if let Some(login) = get(&self.logins, &host.id) {
-                    check_secret(&login.auth, login.credential.as_ref())?;
-                    let previous = old.filter(|_| same_target);
-                    // A server-only edit can point to a different identity
-                    // while the old login is still in the shared file.
-                    let same_identity = item.identity.is_empty()
-                        || (login.auth == Auth::Identity && login.identity == item.identity);
-                    if login.target == binding
-                        && same_identity
-                        && self.matches_login(vault, login, previous)?
-                    {
-                        host.auth = login.auth.clone();
-                        host.identity.clone_from(&login.identity);
-                        secret.clone_from(&login.credential);
-                    } else {
-                        state.logins.remove(&host.id);
+                    let legacy_non_ssh_login = host.protocol != Protocol::Ssh
+                        && login.protocol_logins.is_empty()
+                        && matches!(login.auth, Auth::Password | Auth::Key | Auth::Identity);
+                    if login.auth != Auth::Pending && !legacy_non_ssh_login {
+                        check_secret(&login.auth, login.credential.as_ref())?;
+                        let previous = old.as_ref().filter(|_| same_target);
+                        // A server-only edit can point to a different identity
+                        // while the old login is still in the shared file.
+                        let same_identity = item.identity.is_empty()
+                            || (login.auth == Auth::Identity && login.identity == item.identity);
+                        if login.target == binding
+                            && same_identity
+                            && self.matches_login(vault, login, previous)?
+                        {
+                            host.auth = login.auth.clone();
+                            host.identity.clone_from(&login.identity);
+                            secret.clone_from(&login.credential);
+                        } else if login.protocol_logins.is_empty() {
+                            state.logins.remove(&host.id);
+                        }
                     }
                 }
-            } else if let Some(previous) = old.filter(|h| {
-                same_target && matches!(h.auth, Auth::Password | Auth::Key | Auth::Identity)
-            }) {
-                host.auth = previous.auth.clone();
-                host.identity.clone_from(&previous.identity);
-                secret = vault.credentials.get(&host.id).cloned();
+            } else if host.protocol == Protocol::Ssh {
+                if let Some(previous) = old.as_ref().filter(|h| {
+                    same_target && matches!(h.auth, Auth::Password | Auth::Key | Auth::Identity)
+                }) {
+                    host.auth = previous.auth.clone();
+                    host.identity.clone_from(&previous.identity);
+                    secret = vault.credentials.get(&host.id).cloned();
+                }
             }
         }
         host.pinned = vault.keep_pin(&host, secret.as_ref());
-        if let Some(previous) = old.filter(|_| same_target) {
+        let has_protocol_logins = with_logins
+            && get(&self.logins, &host.id).is_some_and(|login| {
+                !login.protocol_logins.is_empty()
+                    || (host.protocol != Protocol::Ssh
+                        && matches!(login.auth, Auth::Password | Auth::Key | Auth::Identity))
+            });
+        if let Some(previous) = old.as_ref().filter(|_| same_target) {
             host.last_used = previous.last_used;
             host.banner.clone_from(&previous.banner);
             let same_login = crate::ssh::same_connection(previous, &host)
@@ -888,12 +1005,93 @@ impl Document {
                 if !was_shared || item.startup == previous.startup {
                     host.startup.clone_from(&previous.startup);
                 }
-                if previous == &host {
+                if previous == &host && !has_protocol_logins {
                     return Ok(false);
                 }
             }
         }
-        vault.edit(Edit::Host(host), secret)?;
+        vault.edit(Edit::Host(host.clone()), secret)?;
+        for protocol in host
+            .enabled_protocols()
+            .into_iter()
+            .filter(|protocol| *protocol != Protocol::Ssh || host.protocol != Protocol::Ssh)
+        {
+            let previous_route = old.as_ref().map(|previous| previous.for_protocol(protocol));
+            let source_route = item.for_protocol(protocol);
+            let route_target = target(&host.for_protocol(protocol))?;
+            let same_route_target = old
+                .as_ref()
+                .map(|previous| target(&previous.for_protocol(protocol)))
+                .transpose()?
+                .as_ref()
+                == Some(&route_target);
+            let previous = previous_route.as_ref().filter(|_| same_route_target);
+            let mut login_value = None;
+            if with_logins {
+                if let Some(login) = get(&self.logins, &host.id) {
+                    let legacy = login.protocol_logins.is_empty()
+                        && protocol == host.protocol
+                        && matches!(login.auth, Auth::Password | Auth::Key | Auth::Identity);
+                    let legacy_login = legacy.then(|| ProtocolLogin {
+                        target: login.target.clone(),
+                        auth: login.auth.clone(),
+                        identity: login.identity.clone(),
+                        identity_digest: login.identity_digest.clone(),
+                        credential: login.credential.clone(),
+                    });
+                    if let Some(route_login) = login
+                        .protocol_logins
+                        .get(&protocol)
+                        .or(legacy_login.as_ref())
+                    {
+                        check_secret(&route_login.auth, route_login.credential.as_ref())?;
+                        let same_identity = source_route.identity.is_empty()
+                            || (route_login.auth == Auth::Identity
+                                && route_login.identity == source_route.identity);
+                        if route_target == route_login.target
+                            && same_identity
+                            && self.matches_protocol_login(vault, route_login, previous)?
+                        {
+                            login_value = Some((
+                                route_login.auth.clone(),
+                                route_login.identity.clone(),
+                                route_login.credential.clone(),
+                            ));
+                        } else {
+                            state.defer("loginMissing", &host.name, None);
+                        }
+                    }
+                }
+                if login_value.is_none() && source_route.auth == Auth::None {
+                    // AUTH_SYS and other no-secret routes are already safe to
+                    // share. Keep them active when no login payload exists.
+                    login_value = Some((Auth::None, String::new(), None));
+                }
+            } else if let Some(previous) = previous.filter(|previous| {
+                matches!(previous.auth, Auth::Password | Auth::Key | Auth::Identity)
+            }) {
+                login_value = Some((
+                    previous.auth.clone(),
+                    previous.identity.clone(),
+                    previous_protocol_credentials
+                        .get(&protocol)
+                        .cloned()
+                        .flatten(),
+                ));
+            }
+            let (auth, identity, credential) =
+                login_value.unwrap_or((Auth::Pending, String::new(), None));
+            let mut routed = host.clone();
+            if let Some(connection) = routed
+                .connections
+                .iter_mut()
+                .find(|connection| connection.protocol == protocol)
+            {
+                connection.auth = Some(auth);
+                connection.identity = (!identity.is_empty()).then_some(identity);
+            }
+            vault.edit_protocol(Edit::Host(routed), credential, false, protocol)?;
+        }
         Ok(true)
     }
 }

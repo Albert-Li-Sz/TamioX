@@ -8,7 +8,10 @@ import {
   copyName,
   fallbackPage,
   recentAfterClose,
+  reconnectable,
 } from "../src/sessionModel.ts"
+import { hostForProtocol } from "../src/model.ts"
+import { loginOptions } from "../src/fileOperations.ts"
 const catalog = { hosts: [{ id: "a" }, { id: "b" }] }
 const groups = ownersFor(
   catalog,
@@ -28,6 +31,58 @@ test("server tools share an owner but local sessions stay independent", () => {
   assert.equal(lastSession(groups[0], ["files-a", "two"]), "files-a")
   assert.equal(lastSession(groups[0], ["files-a", "two"], "terminal"), "two")
   assert.equal(lastSession(groups[2], [], "monitor"), undefined)
+})
+test("explicit protocol selection never reuses a different protocol session", () => {
+  const multi = ownersFor(
+    catalog,
+    [
+      { id: "ssh-shell", host: "a", binding: { protocol: "ssh" } },
+      { id: "telnet-shell", host: "a", binding: { protocol: "telnet" } },
+    ],
+    ["files-a", "files:a:ftp"],
+    [],
+  )[0]
+  assert.equal(lastSession(multi, ["ssh-shell"], "terminal", "telnet"), "telnet-shell")
+  assert.equal(lastSession(multi, ["files-a"], "files", "ftp"), "files:a:ftp")
+  assert.equal(lastSession(multi, ["files-a"], "files", "webdav"), undefined)
+})
+test("a secondary terminal reconnects only while its own protocol profile is unchanged", () => {
+  const base = {
+    id: "a",
+    address: "host.example",
+    port: 22,
+    protocol: "ssh",
+    protocols: ["ssh", "telnet"],
+    username: "ssh-user",
+    auth: "agent",
+    connections: [{ protocol: "telnet", port: 23, username: "telnet-user", auth: "none" }],
+  }
+  const routed = hostForProtocol(base, "telnet")
+  const shell = {
+    id: "telnet-shell",
+    host: "a",
+    loginOptions: loginOptions(routed),
+    binding: {
+      host: "a",
+      protocol: "telnet",
+      endpoint: "[host.example]:23",
+      username: "telnet-user",
+      pin: "",
+    },
+  }
+  const current = { hosts: [base], identities: [], known: {} }
+  assert.equal(reconnectable(shell, current), true)
+  assert.equal(
+    reconnectable(shell, { ...current, hosts: [{ ...base, protocols: ["ssh"] }] }),
+    false,
+  )
+  assert.equal(
+    reconnectable(shell, {
+      ...current,
+      hosts: [{ ...base, connections: [{ ...base.connections[0], username: "new-user" }] }],
+    }),
+    false,
+  )
 })
 test("bulk closing a session and its parent never double counts the session", () => {
   const closed = selectedSessions(groups, ["group-a", "one", "group-local"])

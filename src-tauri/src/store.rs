@@ -29,7 +29,7 @@ pub enum Auth {
 
 /// The transport used by a saved server. Older vaults omit this field and
 /// deserialize as SSH so existing records keep their original behaviour.
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     #[default]
@@ -659,6 +659,11 @@ impl Vault {
     }
 
     pub fn login_for_protocol(&self, id: &str, protocol: Protocol) -> Result<crate::ssh::Login> {
+        let host = self.host(id)?;
+        ensure!(
+            host.enabled_protocols().contains(&protocol),
+            "Connection protocol is not enabled"
+        );
         crate::ssh::Login::from_vault_protocol(self, id, protocol)
     }
 
@@ -780,8 +785,12 @@ impl Vault {
             Ok(None)
         }
     }
-    fn protocol_credential_key(id: &str, protocol: Protocol) -> String {
-        format!("{id}::protocol::{protocol:?}")
+    pub(crate) fn protocol_credential_key(id: &str, protocol: Protocol) -> String {
+        if protocol == Protocol::Ssh {
+            id.to_owned()
+        } else {
+            format!("{id}::protocol::{protocol:?}")
+        }
     }
 
     fn credential(
@@ -824,12 +833,7 @@ impl Vault {
         approved: bool,
         protocol: Protocol,
     ) -> Result<()> {
-        self.apply_scoped(
-            edit,
-            secret,
-            approved,
-            (protocol != Protocol::Ssh).then_some(protocol),
-        )
+        self.apply_scoped(edit, secret, approved, Some(protocol))
     }
     pub fn edit(&mut self, edit: Edit, secret: Option<Credential>) -> Result<()> {
         self.apply(edit, secret, false)
@@ -850,7 +854,7 @@ impl Vault {
         }
         match edit {
             Edit::Host(host) => {
-                let save = self.prepare_host_edit(host, secret, trust_proxy)?;
+                let save = self.prepare_host_edit(host, secret, trust_proxy, None)?;
                 save(self)
             }
             Edit::Identity(identity) => {
@@ -866,16 +870,32 @@ impl Vault {
         mut host: Host,
         mut secret: Option<Credential>,
         approved: bool,
+        protocol: Option<Protocol>,
     ) -> Result<impl FnOnce(&mut Vault) -> Result<()> + 'static> {
         let original = self.host(&host.id).ok().cloned();
-        let previous = self.credentials.get(&host.id).cloned();
-        if host.auth == Auth::Key {
+        let credential_id = Self::credential_key(&host.id, protocol);
+        let previous = self.credentials.get(&credential_id).cloned();
+        let selected_protocol = protocol.unwrap_or(host.protocol);
+        let selected = if protocol.is_some() {
+            host.for_protocol(selected_protocol)
+        } else {
+            host.clone()
+        };
+        let selected_auth = selected.auth;
+        let previous_auth = original.as_ref().map(|old| {
+            if protocol.is_some() {
+                old.for_protocol(selected_protocol).auth
+            } else {
+                old.auth.clone()
+            }
+        });
+        if selected_auth == Auth::Key {
             if let Some(key) = &mut secret {
-                key.use_saved_key(
-                    previous
+                key.use_saved_key(previous.as_ref().filter(|_| {
+                    previous_auth
                         .as_ref()
-                        .filter(|_| original.as_ref().is_some_and(|h| h.auth == Auth::Key)),
-                )?;
+                        .is_some_and(|auth| auth == &Auth::Key)
+                }))?;
                 crate::keys::identity_public_key(key, "")?;
             }
         }
@@ -886,7 +906,7 @@ impl Vault {
                     (Some(old), Some(current)) => crate::ssh::same_connection(old, current),
                     (None, None) => true,
                     _ => false,
-                } && vault.credentials.get(&host.id) == previous.as_ref(),
+                } && vault.credentials.get(&credential_id) == previous.as_ref(),
                 "Server changed."
             );
             // Last connection information follows the record, even when its
@@ -895,7 +915,7 @@ impl Vault {
                 host.last_used = saved.last_used;
                 host.banner.clone_from(&saved.banner);
             }
-            vault.apply(Edit::Host(host), secret, approved)
+            vault.apply_scoped(Edit::Host(host), secret, approved, protocol)
         })
     }
 
@@ -1039,6 +1059,24 @@ impl Vault {
             Edit::Host(mut h) => {
                 let id = h.id.clone();
                 check_id(&id)?;
+                if let Some(protocol) = credential_protocol {
+                    ensure!(
+                        h.enabled_protocols().contains(&protocol),
+                        "Connection protocol is not enabled"
+                    );
+                    if protocol == h.protocol {
+                        if let Some(connection) = h
+                            .connections
+                            .iter()
+                            .find(|connection| connection.protocol == protocol)
+                        {
+                            if let Some(auth) = &connection.auth {
+                                h.auth = auth.clone();
+                                h.identity = connection.identity.clone().unwrap_or_default();
+                            }
+                        }
+                    }
+                }
                 // Normalize capability lists at the vault boundary so legacy
                 // records and MCP edits share one canonical representation.
                 h.normalize_connections();
@@ -1087,9 +1125,21 @@ impl Vault {
                     });
                 let keep_auto =
                     same_route && old.is_some_and(|v| v.auth == Auth::Auto && h.auth == Auth::Auto);
-                let previous_auth = old.map(|v| v.auth.clone());
+                let selected_protocol = credential_protocol.unwrap_or(h.protocol);
+                let selected_auth = if credential_protocol.is_some() {
+                    h.for_protocol(selected_protocol).auth
+                } else {
+                    h.auth.clone()
+                };
+                let previous_auth = old.map(|v| {
+                    if credential_protocol.is_some() {
+                        v.for_protocol(selected_protocol).auth
+                    } else {
+                        v.auth.clone()
+                    }
+                });
                 let credential_id = Self::credential_key(&id, credential_protocol);
-                self.credential(&credential_id, &h.auth, previous_auth, secret)?;
+                self.credential(&credential_id, &selected_auth, previous_auth, secret)?;
                 if !same_route {
                     self.local.remove(&format!("proxy:{id}"));
                 }
@@ -1720,7 +1770,7 @@ impl Store {
             Edit::Host(host) if host.auth == Auth::Key && secret.is_some() => {
                 let save = self
                     .snapshot()?
-                    .prepare_host_edit(host, secret, trust_proxy)?;
+                    .prepare_host_edit(host, secret, trust_proxy, None)?;
                 self.update(save)
             }
             _ => self.update(|vault| vault.edit_manual(edit, secret, trust_proxy)),
@@ -1734,8 +1784,10 @@ impl Store {
         trust_proxy: bool,
         protocol: Protocol,
     ) -> Result<Catalog> {
-        if protocol == Protocol::Ssh {
-            return self.edit_manual(edit, secret, trust_proxy);
+        if let Edit::Host(host) = edit {
+            let snapshot = self.snapshot()?;
+            let save = snapshot.prepare_host_edit(host, secret, trust_proxy, Some(protocol))?;
+            return self.update(save);
         }
         self.update(|vault| vault.edit_protocol(edit, secret, trust_proxy, protocol))
     }
@@ -2019,6 +2071,81 @@ mod tests {
         assert_eq!(
             vault.login_for_protocol(&id, Protocol::Ftp)?.secret.value,
             "password"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_protocol_password_is_saved_when_ssh_uses_agent() -> Result<()> {
+        let mut vault = Vault::default();
+        let mut host = host("multi");
+        host.auth = Auth::Agent;
+        host.protocols = vec![Protocol::Ssh, Protocol::Ftp];
+        host.connections = vec![HostConnection {
+            protocol: Protocol::Ftp,
+            port: 21,
+            username: Some("ftp-user".into()),
+            auth: Some(Auth::Password),
+            ..Default::default()
+        }];
+        let id = host.id.clone();
+        vault.edit_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "ftp-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+
+        assert_eq!(
+            vault.host(&id)?.for_protocol(Protocol::Ftp).auth,
+            Auth::Password
+        );
+        assert_eq!(
+            vault.login_for_protocol(&id, Protocol::Ftp)?.secret.value,
+            "ftp-secret"
+        );
+        assert_eq!(vault.host(&id)?.auth, Auth::Agent);
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_ssh_password_uses_the_ssh_login_credential_key() -> Result<()> {
+        let mut vault = Vault::default();
+        let mut host = host("multi");
+        host.protocol = Protocol::Ftp;
+        host.protocols = vec![Protocol::Ftp, Protocol::Ssh];
+        host.auth = Auth::None;
+        host.connections = vec![HostConnection {
+            protocol: Protocol::Ssh,
+            port: 2222,
+            username: Some("ssh-user".into()),
+            auth: Some(Auth::Password),
+            ..Default::default()
+        }];
+        let id = host.id.clone();
+        vault.edit_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "ssh-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ssh,
+        )?;
+
+        assert_eq!(
+            vault.login_for_protocol(&id, Protocol::Ssh)?.secret.value,
+            "ssh-secret"
+        );
+        assert_eq!(
+            vault
+                .credentials
+                .get(&Vault::protocol_credential_key(&id, Protocol::Ssh))
+                .map(|value| value.value.as_str()),
+            Some("ssh-secret")
         );
         Ok(())
     }
@@ -2634,9 +2761,12 @@ mod tests {
         server.auth = Auth::Key;
         let (original, _) = crate::keys::generate_ed25519(String::new())?;
         db.edit_manual(Edit::Host(server.clone()), Some(original), false)?;
-        let stale =
-            db.snapshot()?
-                .prepare_host_edit(server.clone(), Some(Credential::default()), false)?;
+        let stale = db.snapshot()?.prepare_host_edit(
+            server.clone(),
+            Some(Credential::default()),
+            false,
+            None,
+        )?;
         let (rotated, _) = crate::keys::generate_ed25519(String::new())?;
         db.edit_manual(Edit::Host(server.clone()), Some(rotated.clone()), false)?;
         assert!(db.update(stale).is_err());

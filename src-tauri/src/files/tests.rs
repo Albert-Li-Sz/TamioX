@@ -198,6 +198,129 @@ fn generic_browse_reuses_a_connection_and_rejects_a_changed_secret() -> Result<(
     Ok(())
 }
 
+#[test]
+fn generic_replace_preserves_the_previous_file_when_copy_is_rejected() -> Result<()> {
+    use std::io::Write;
+
+    let root = tempfile::tempdir()?;
+    let root_path = root.path().canonicalize()?;
+    let source_dir = root_path.join("source");
+    let target_dir = root_path.join("target");
+    fs::create_dir(&source_dir)?;
+    fs::create_dir(&target_dir)?;
+    let source_path = source_dir.join("large.bin");
+    let mut large = fs::File::create(&source_path)?;
+    large.set_len(GENERIC_TRANSFER_LIMIT + 1)?;
+    large.flush()?;
+    let target_path = target_dir.join("large.bin");
+    fs::write(&target_path, b"previous contents")?;
+    let source = GenericPane::Local {
+        path: source_dir.clone(),
+    };
+    let target = GenericPane::Local {
+        path: target_dir.clone(),
+    };
+    let entry = source.entry(&source_path)?;
+    let expected_target = target.entry(&target_path)?;
+    fn report(_: Pulse<'_>) -> Result<()> {
+        Ok(())
+    }
+    let mut report = report;
+    assert!(generic_replace_tree(
+        &source,
+        &target,
+        &source_path,
+        &target_path,
+        &entry,
+        &expected_target,
+        &mut report,
+    )
+    .is_err());
+    assert_eq!(fs::read(target_path)?, b"previous contents");
+    Ok(())
+}
+
+#[test]
+fn generic_replace_preserves_the_previous_file_when_copy_is_cancelled() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root_path = root.path().canonicalize()?;
+    let source_dir = root_path.join("source");
+    let target_dir = root_path.join("target");
+    fs::create_dir(&source_dir)?;
+    fs::create_dir(&target_dir)?;
+    let source_path = source_dir.join("file.txt");
+    let target_path = target_dir.join("file.txt");
+    fs::write(&source_path, b"new contents")?;
+    fs::write(&target_path, b"previous contents")?;
+    let source = GenericPane::Local {
+        path: source_dir.clone(),
+    };
+    let target = GenericPane::Local {
+        path: target_dir.clone(),
+    };
+    let entry = source.entry(&source_path)?;
+    let expected_target = target.entry(&target_path)?;
+    fn cancel_bytes(pulse: Pulse<'_>) -> Result<()> {
+        match pulse {
+            Pulse::Bytes(_) => anyhow::bail!("cancelled"),
+            _ => Ok(()),
+        }
+    }
+    let mut report = cancel_bytes;
+    assert!(generic_replace_tree(
+        &source,
+        &target,
+        &source_path,
+        &target_path,
+        &entry,
+        &expected_target,
+        &mut report,
+    )
+    .is_err());
+    assert_eq!(fs::read(target_path)?, b"previous contents");
+    assert_eq!(fs::read_dir(source_dir)?.count(), 1);
+    assert_eq!(fs::read_dir(target_dir)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn generic_replace_keeps_a_destination_changed_after_review() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root_path = root.path().canonicalize()?;
+    let source_dir = root_path.join("source");
+    let target_dir = root_path.join("target");
+    fs::create_dir(&source_dir)?;
+    fs::create_dir(&target_dir)?;
+    let source_path = source_dir.join("file.txt");
+    let target_path = target_dir.join("file.txt");
+    fs::write(&source_path, b"new contents")?;
+    fs::write(&target_path, b"previous contents")?;
+    let source = GenericPane::Local { path: source_dir };
+    let target = GenericPane::Local {
+        path: target_dir.clone(),
+    };
+    let entry = source.entry(&source_path)?;
+    let expected_target = target.entry(&target_path)?;
+    fs::write(&target_path, b"concurrent update")?;
+    fn report(_: Pulse<'_>) -> Result<()> {
+        Ok(())
+    }
+    let mut report = report;
+    assert!(generic_replace_tree(
+        &source,
+        &target,
+        &source_path,
+        &target_path,
+        &entry,
+        &expected_target,
+        &mut report,
+    )
+    .is_err());
+    assert_eq!(fs::read(target_path)?, b"concurrent update");
+    assert_eq!(fs::read_dir(target_dir)?.count(), 1);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_names_and_modes_round_trip_and_unsupported_rows_stay_visible() -> Result<()> {

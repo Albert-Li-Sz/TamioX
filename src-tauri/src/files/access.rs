@@ -1,4 +1,4 @@
-// A folder shown in the UI belongs to a particular verified SSH account.
+// A folder shown in the UI belongs to one verified protocol and account.
 // Reusing a catalog ID must never redirect an old selection or queued job.
 use super::{Browsers, Location};
 use crate::{
@@ -27,6 +27,10 @@ fn protocol_binding(host: &Host) -> String {
     }
 }
 
+pub(super) fn target_key(id: &str, protocol: Protocol) -> String {
+    format!("{id}::{protocol:?}")
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(super) struct Binding {
     host: String,
@@ -43,6 +47,7 @@ pub(super) struct Binding {
 impl Binding {
     fn matches(&self, host: &Host, catalog: &Catalog) -> bool {
         self.host == host.id
+            && self.protocol == (host.protocol != Protocol::Ssh).then_some(host.protocol)
             && self.endpoint == host.endpoint()
             && self.username == host.username
             && !self.fingerprint.is_empty()
@@ -63,14 +68,20 @@ pub(super) struct Target {
 
 impl Target {
     fn current(&self, catalog: &Catalog) -> bool {
-        catalog.hosts.iter().any(|host| {
-            ssh::same_connection(host, &self.configured)
-                && self.binding.matches(host, catalog)
+        catalog.hosts.iter().any(|base| {
+            if base.id != self.configured.id
+                || !base.enabled_protocols().contains(&self.configured.protocol)
+            {
+                return false;
+            }
+            let host = base.for_protocol(self.configured.protocol);
+            ssh::same_connection(&host, &self.configured)
+                && self.binding.matches(&host, catalog)
                 && self
                     .binding
                     .account
                     .as_deref()
-                    .is_some_and(|account| account_available(host, account, catalog))
+                    .is_some_and(|account| account_available(&host, account, catalog))
         })
     }
 }
@@ -129,10 +140,14 @@ impl Browsers {
             ..
         } = &mut *pool;
         let stale: Vec<_> = idle
-            .extract_if(.., |item| !targets.contains_key(&item.host))
+            .extract_if(.., |item| {
+                !targets.contains_key(&target_key(&item.host, Protocol::Ssh))
+            })
             .collect();
         let stale_generic: Vec<_> = generic
-            .extract_if(.., |item| !targets.contains_key(&item.host.id))
+            .extract_if(.., |item| {
+                !targets.contains_key(&target_key(&item.host.id, item.host.protocol))
+            })
             .collect();
         drop(pool);
         if !stale.is_empty() || !stale_generic.is_empty() {
@@ -176,6 +191,10 @@ impl Browsers {
             .protocol
             .map(|protocol| base.for_protocol(protocol))
             .unwrap_or_else(|| base.clone());
+        ensure!(
+            base.enabled_protocols().contains(&selected.protocol),
+            CHANGED
+        );
         let selected_protocol = selected.protocol;
         ensure!(binding.matches(&selected, &vault.catalog), CHANGED);
         let account = if initial_read && binding.session.is_none() {
@@ -190,7 +209,10 @@ impl Browsers {
             binding.account.clone()
         } else {
             let pool = self.0.lock().unwrap();
-            let target = pool.targets.get(id).context(CHANGED)?;
+            let target = pool
+                .targets
+                .get(&target_key(id, selected_protocol))
+                .context(CHANGED)?;
             ensure!(
                 binding == &target.binding && target.current(&vault.catalog),
                 CHANGED
@@ -248,7 +270,8 @@ impl Browsers {
             CHANGED
         );
         let mut pool = self.0.lock().unwrap();
-        if let Some(existing) = pool.targets.get(&host.id) {
+        let key = target_key(&host.id, host.protocol);
+        if let Some(existing) = pool.targets.get(&key) {
             if existing.current(catalog)
                 && existing.binding.account.as_deref() == Some(account)
                 && ssh::same_connection(&existing.configured, host)
@@ -269,7 +292,7 @@ impl Browsers {
             binding: binding.clone(),
         };
         ensure!(target.current(catalog), CHANGED);
-        pool.targets.insert(host.id.clone(), target);
+        pool.targets.insert(key, target);
         Ok(binding)
     }
 
@@ -283,8 +306,67 @@ impl Browsers {
 
     pub(super) fn check_session(&self, id: &str, binding: &Binding) -> Result<()> {
         let pool = self.0.lock().unwrap();
-        let target = pool.targets.get(id).context(CHANGED)?;
+        let protocol = binding.protocol.unwrap_or(Protocol::Ssh);
+        let target = pool
+            .targets
+            .get(&target_key(id, protocol))
+            .context(CHANGED)?;
         ensure!(binding == &target.binding, CHANGED);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{HostConnection, Protocol};
+
+    #[test]
+    fn secondary_protocol_binding_matches_its_enabled_profile() {
+        let mut host = Host {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            address: "files.example".into(),
+            username: "ssh-user".into(),
+            port: 22,
+            protocol: Protocol::Ssh,
+            protocols: vec![Protocol::Ssh, Protocol::Ftp],
+            connections: vec![HostConnection {
+                protocol: Protocol::Ftp,
+                port: 21,
+                username: Some("ftp-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        host.normalize_connections();
+        let selected = host.for_protocol(Protocol::Ftp);
+        let binding = Binding {
+            host: host.id.clone(),
+            endpoint: selected.endpoint(),
+            username: selected.username.clone(),
+            fingerprint: protocol_binding(&selected),
+            session: Some("fixture-session".into()),
+            account: Some(selected.username.clone()),
+            protocol: Some(Protocol::Ftp),
+        };
+        let target = Target {
+            configured: selected,
+            binding,
+        };
+        let catalog = Catalog {
+            hosts: vec![host.clone()],
+            ..Default::default()
+        };
+        assert!(target.current(&catalog));
+        let ssh_only = Catalog {
+            hosts: vec![Host {
+                protocols: vec![Protocol::Ssh],
+                connections: vec![],
+                ..host
+            }],
+            ..Default::default()
+        };
+        assert!(!target.current(&ssh_only));
     }
 }

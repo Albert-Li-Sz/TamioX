@@ -360,6 +360,26 @@ test("file navigation establishes a backend session only on first read and never
   }
 })
 
+test("file navigation keeps the selected protocol on every listed folder", () => {
+  const ftpHost = { ...primary, protocol: "ftp", port: 21, username: "ftp-user" }
+  const ftpBase = verified([ftpHost], {}).get("a")
+  const ftpBinding = { ...ftpBase, protocol: "ftp", session: "ftp-session", account: "ftp-user" }
+  const ftp = { host: "a", path: "/", protocol: "ftp", binding: ftpBinding }
+  const listed = listedFolder(ftp, {
+    path: "/nested",
+    binding: ftpBinding,
+  })
+  assert.equal(listed.protocol, "ftp")
+  assert.equal(listed.path, "/nested")
+  const job = transferArguments({
+    ...request("upload", { to: listed }),
+    id: "job",
+    batch: "batch",
+    sharedBatch: true,
+  })
+  assert.equal(job.to.protocol, "ftp")
+})
+
 const automatic = [
   { id: "one", username: "alice", automatic: true },
   { id: "two", username: "bob", automatic: true },

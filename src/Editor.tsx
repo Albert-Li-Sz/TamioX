@@ -32,7 +32,7 @@ import { EditorFrame } from "./EditorFrame"
 import { IdentityForm } from "./EditorIdentity"
 import { ForwardEditor, SnippetEditor } from "./EditorTools"
 import { validEndpoint, validPort, validSmbFolder } from "./editorCommands"
-import { credentialProblem, serverAuth, serverTags, startVerification } from "./serverEditorModel"
+import { credentialProblem, savedSshSettings, serverAuth, serverTags, startVerification } from "./serverEditorModel"
 import { isLoginFailure } from "./sshDiagnostics"
 
 export { Modal } from "./EditorFrame"
@@ -579,6 +579,11 @@ function ServerEditor({
         ...(value === "webdav" ? { webdavScheme } : {}),
       }
     })
+    const sshSettings = savedSshSettings(defaultProtocol === "ssh", current ?? base, {
+      startup: readText(data, "startup"),
+      proxy: readText(data, "proxy"),
+      integration: data.has("integration"),
+    })
     const host: Host = {
       ...(current ?? base),
       name: readText(data, "name") || target,
@@ -597,9 +602,9 @@ function ServerEditor({
       region,
       folder: defaultProtocol === "ssh" || fileProtocols.has(defaultProtocol) ? defaultFolder : "",
       comment: multiline(data, "comment", base.comment),
-      startup: defaultProtocol === "ssh" ? readText(data, "startup") : "",
-      proxy: defaultProtocol === "ssh" ? readText(data, "proxy") : "",
-      integration: defaultProtocol === "ssh" && data.has("integration"),
+      startup: sshSettings.startup,
+      proxy: sshSettings.proxy,
+      integration: sshSettings.integration,
       agentSocket: readText(data, "agentSocket"),
       agentKey: readText(data, "agentKey"),
     }

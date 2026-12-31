@@ -3,7 +3,7 @@
 The `main` branch targets macOS, Windows and Linux. The desktop interface uses
 React and TypeScript in Tauri 2. Rust owns SSH, local PTYs, file operations,
 the encrypted vault and MCP. This guide tracks the development branch.
-For released builds, see the [v0.8.1 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.8.1/docs/desktop.md).
+For released builds, see the [v0.8.2 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.8.2/docs/desktop.md).
 See the [user guide](guide.zh-CN.md) and [Tamio 0.3.3 comparison](parity.md)
 for the feature inventory and differences from the original Mac client.
 
@@ -24,7 +24,8 @@ Use Node.js 24, npm and the current stable Rust toolchain.
 
 ```sh
 sudo apt-get install build-essential pkg-config perl libssl-dev libxdo-dev \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev patchelf libfuse2t64
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev \
+  libudev-dev patchelf libfuse2t64
 ```
 
 ## Build and test

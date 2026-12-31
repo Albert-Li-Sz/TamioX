@@ -1,5 +1,6 @@
 import type { Shell } from "./Terminal"
-import type { Catalog, Host, Protocol } from "./model"
+import { endpoint, enabledProtocols, hostForProtocol, type Catalog, type Host, type Protocol } from "./model.ts"
+import { loginAccounts, loginOptions } from "./fileOperations.ts"
 
 export type SessionState = "connecting" | "ready" | "ended"
 export type RouteKind = "terminal" | "files" | "desktop" | "monitor"
@@ -54,7 +55,13 @@ export function ownersFor(
     owner.routes.push(route)
     map.set(id, owner)
   }
-  for (const shell of shells) insert(shell.host || shell.id, { id: shell.id, tool: "terminal", shell })
+  for (const shell of shells)
+    insert(shell.host || shell.id, {
+      id: shell.id,
+      tool: "terminal",
+      protocol: (shell.binding?.protocol as Protocol | undefined) ?? "ssh",
+      shell,
+    })
   for (const id of files) {
     const route = parseProtocolRoute(id, "files")
     if (route) insert(route.host, { id, tool: "files", protocol: route.protocol })
@@ -69,9 +76,29 @@ export function ownersFor(
   return [...map.values()]
 }
 
-export function lastSession(owner: Owner, recent: string[], tool?: RouteKind) {
-  const choices = owner.routes.filter((r) => !tool || r.tool === tool)
+export function lastSession(owner: Owner, recent: string[], tool?: RouteKind, protocol?: Protocol) {
+  const choices = owner.routes.filter(
+    (r) => (!tool || r.tool === tool) && (!protocol || r.protocol === protocol),
+  )
   return recent.find((id) => choices.some((r) => r.id === id)) ?? choices[0]?.id
+}
+
+export function reconnectable(shell: Shell, catalog: Catalog) {
+  if (!shell.host) return true
+  const prior = shell.binding
+  const base = catalog.hosts.find((host) => host.id === shell.host)
+  const selected = (prior?.protocol as Protocol | undefined) ?? "ssh"
+  if (!base || !prior || !enabledProtocols(base).includes(selected)) return false
+  const host = hostForProtocol(base, selected)
+  return (
+    prior.host === shell.host &&
+    shell.loginOptions === loginOptions(host) &&
+    host.auth !== "pending" &&
+    host.username === prior.username &&
+    (!prior.account || loginAccounts(host, catalog.identities).has(prior.account)) &&
+    endpoint(host) === prior.endpoint &&
+    (selected !== "ssh" || catalog.known[prior.endpoint] === prior.pin)
+  )
 }
 
 export function selectionRows(owners: Owner[]) {

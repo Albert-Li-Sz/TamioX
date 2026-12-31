@@ -62,6 +62,7 @@ import {
   parseProtocolRoute,
   ownersFor,
   recentAfterClose,
+  reconnectable,
   type Owner,
   type RouteKind,
   type SessionState,
@@ -358,8 +359,9 @@ function App() {
   function currentHost(h: Host) {
     const target = current.current.hosts.find((host) => host.id === h.id)
     if (!target) return undefined
-    const route = routedHost(target, h.protocol ?? protocol(target))
-    return endpoint(route) === endpoint(h) && target.username === h.username && loginOptions(h) === loginOptions(route)
+    const selected = h.protocol ?? protocol(target)
+    const route = routedHost(target, selected)
+    return endpoint(route) === endpoint(h) && route.username === h.username && loginOptions(h) === loginOptions(route)
       ? route
       : undefined
   }
@@ -508,6 +510,7 @@ function App() {
       { ...o, routes: o.routes.filter((r) => !r.shell || canReconnect(r.shell)) },
       recent,
       tool,
+      selected,
     )
     if (id) go(id)
     else if (o.host) {
@@ -530,24 +533,13 @@ function App() {
     }
     const route = o.routes.find((r) => r.id === (id ?? lastSession(o, recent, "terminal")))
     if (!route?.shell || !canReconnect(route.shell)) return report("Server changed.")
-    enable(host, () => shell(host, { force: true, account: route.shell?.binding?.account }))
+    const selected = (route.shell.binding?.protocol as Protocol | undefined) ?? protocol(host)
+    enable(routedHost(host, selected), () =>
+      shell(host, { force: true, account: route.shell?.binding?.account, protocol: selected }),
+    )
   }
   function canReconnect(s: Shell) {
-    if (!s.host) return true
-    const host = current.current.hosts.find((h) => h.id === s.host)
-    const prior = s.binding
-    return (
-      !!host &&
-      !!prior &&
-      prior.host === s.host &&
-      s.loginOptions === loginOptions(host) &&
-      host.auth !== "pending" &&
-      host.username === prior.username &&
-      protocol(host) === (prior.protocol ?? "ssh") &&
-      (!prior.account || loginAccounts(host, current.current.identities).has(prior.account)) &&
-      endpoint(host) === prior.endpoint &&
-      (protocol(host) !== "ssh" || current.current.known[prior.endpoint] === prior.pin)
-    )
+    return reconnectable(s, current.current)
   }
   function terminalLabel(s: Shell) {
     if (!s.host) return t("Local Terminal")
@@ -564,7 +556,7 @@ function App() {
         ),
       )
     const h = current.current.hosts.find((h) => h.id === s.host)
-    if (h && protocol(h) === "ssh") touch(h, banner)
+    if (h && (s.binding?.protocol ?? "ssh") === "ssh") touch(h, banner)
   }
   function touch(h: Host, banner?: string) {
     void editBackground("touch", { id: h.id, endpoint: endpoint(h), banner }).catch(report)

@@ -109,16 +109,14 @@ async fn edit(
         let mut secret = secret;
         // A path typed in the private key field is resolved once, only on a manual edit.
         // A pasted OpenSSH config or a restored backup must never trigger a file read.
-        let key_input = matches!(
-            &edit,
-            Edit::Host(store::Host {
-                auth: store::Auth::Key,
-                ..
-            }) | Edit::Identity(store::Identity {
-                auth: store::Auth::Key,
-                ..
-            })
-        );
+        let key_input = match (&edit, credential_protocol) {
+            (Edit::Host(host), Some(protocol)) => {
+                host.for_protocol(protocol).auth == store::Auth::Key
+            }
+            (Edit::Host(host), None) => host.auth == store::Auth::Key,
+            (Edit::Identity(identity), _) => identity.auth == store::Auth::Key,
+            _ => false,
+        };
         if key_input {
             if let Some(credential) = &mut secret {
                 credential.import_key(&app.path().home_dir()?)?;

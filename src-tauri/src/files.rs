@@ -499,6 +499,163 @@ fn generic_remove_tree(side: &GenericPane, path: &Path, entry: &Entry) -> Result
     side.remove_leaf(path, entry.dir)
 }
 
+fn generic_temporary_sibling(side: &GenericPane, target: &Path, suffix: &str) -> Result<PathBuf> {
+    let parent = target
+        .parent()
+        .context("Destination has no parent folder")?;
+    for _ in 0..8 {
+        let name = format!(".tamiox-{}-{suffix}", uuid::Uuid::new_v4());
+        let path = parent.join(name);
+        if side.lookup(&path)?.is_none() {
+            return Ok(path);
+        }
+    }
+    bail!("Could not reserve a temporary destination")
+}
+
+fn cleanup_generic_path(side: &GenericPane, path: &Path) {
+    if let Ok(Some(entry)) = side.lookup(path) {
+        let _ = generic_remove_tree(side, path, &entry);
+    }
+}
+
+fn generic_replace_tree(
+    from: &GenericPane,
+    to: &GenericPane,
+    source: &Path,
+    target: &Path,
+    entry: &Entry,
+    expected_target: &Entry,
+    report: &mut dyn for<'a> FnMut(Pulse<'a>) -> Result<()>,
+) -> Result<()> {
+    let staging = generic_temporary_sibling(to, target, "staging")?;
+    to.mkdir(&staging)?;
+    let staged_item = staging.join("content");
+    let previous_item = staging.join("previous");
+    if let Err(error) = generic_copy_tree(from, to, source, &staged_item, entry, report) {
+        cleanup_generic_path(to, &staging);
+        return Err(error);
+    }
+    match from.entry(source) {
+        Ok(current) if current == *entry => {}
+        Ok(_) => {
+            cleanup_generic_path(to, &staging);
+            bail!("Source changed during transfer");
+        }
+        Err(error) => {
+            cleanup_generic_path(to, &staging);
+            return Err(error);
+        }
+    }
+    let current_target = match to.lookup(target) {
+        Ok(current) => current,
+        Err(error) => {
+            cleanup_generic_path(to, &staging);
+            return Err(error);
+        }
+    };
+    if current_target.as_ref() != Some(expected_target) {
+        cleanup_generic_path(to, &staging);
+        bail!("Destination changed, refresh and try again");
+    }
+    if let Err(error) = to.rename(target, &previous_item) {
+        cleanup_generic_path(to, &staging);
+        return Err(error);
+    }
+    if !matches!(
+        to.lookup(&previous_item),
+        Ok(Some(ref current)) if current == expected_target
+    ) {
+        if let Err(restore_error) = to.rename(&previous_item, target) {
+            bail!(
+                "Destination changed while replacing it; the previous item remains at {} ({restore_error})",
+                previous_item.display()
+            );
+        }
+        cleanup_generic_path(to, &staging);
+        bail!("Destination changed, refresh and try again");
+    }
+    if let Err(error) = to.rename(&staged_item, target) {
+        if let Err(restore_error) = to.rename(&previous_item, target) {
+            bail!(
+                "Could not install the new file ({error}); the previous file remains at {} ({restore_error})",
+                previous_item.display()
+            );
+        }
+        cleanup_generic_path(to, &staging);
+        return Err(error);
+    }
+    let cleanup = to.lookup(&staging).and_then(|item| {
+        if let Some(item) = item {
+            generic_remove_tree(to, &staging, &item)
+        } else {
+            Ok(())
+        }
+    });
+    cleanup.with_context(|| {
+        format!(
+            "New file installed; previous file remains at {}",
+            previous_item.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn generic_replace_rename(
+    side: &GenericPane,
+    source: &Path,
+    target: &Path,
+    expected_target: &Entry,
+) -> Result<()> {
+    ensure!(
+        side.lookup(target)?.as_ref() == Some(expected_target),
+        "Destination changed, refresh and try again"
+    );
+    let staging = generic_temporary_sibling(side, target, "staging")?;
+    side.mkdir(&staging)?;
+    let previous = staging.join("previous");
+    if let Err(error) = side.rename(target, &previous) {
+        cleanup_generic_path(side, &staging);
+        return Err(error);
+    }
+    if !matches!(
+        side.lookup(&previous),
+        Ok(Some(ref current)) if current == expected_target
+    ) {
+        if let Err(restore_error) = side.rename(&previous, target) {
+            bail!(
+                "Destination changed while replacing it; the previous item remains at {} ({restore_error})",
+                previous.display()
+            );
+        }
+        cleanup_generic_path(side, &staging);
+        bail!("Destination changed, refresh and try again");
+    }
+    if let Err(error) = side.rename(source, target) {
+        if let Err(restore_error) = side.rename(&previous, target) {
+            bail!(
+                "Could not move the new item ({error}); the previous item remains at {} ({restore_error})",
+                previous.display()
+            );
+        }
+        cleanup_generic_path(side, &staging);
+        return Err(error);
+    }
+    let cleanup = side.lookup(&staging).and_then(|item| {
+        if let Some(item) = item {
+            generic_remove_tree(side, &staging, &item)
+        } else {
+            Ok(())
+        }
+    });
+    cleanup.with_context(|| {
+        format!(
+            "Item moved; previous item remains at {}",
+            previous.display()
+        )
+    })
+}
+
 fn generic_copy_tree(
     from: &GenericPane,
     to: &GenericPane,
@@ -656,13 +813,24 @@ fn generic_transfer(
                 target = target_side.path().join(&target_name);
             }
             Collision::Merge => ensure!(entry.dir && item.dir, "Only folders can be merged"),
-            Collision::Replace => generic_remove_tree(&target_side, &target, item)?,
+            Collision::Replace => {}
         }
     }
     ensure!(!move_item || same_remote, "Moves require the same server");
     if move_item {
         ensure!(source_side.entry(&source)? == entry, "Source changed");
-        source_side.rename(&source, &target)?;
+        if collision == Collision::Replace && existing.is_some() {
+            generic_replace_rename(
+                &target_side,
+                &source,
+                &target,
+                existing
+                    .as_ref()
+                    .context("Destination changed, refresh and try again")?,
+            )?;
+        } else {
+            source_side.rename(&source, &target)?;
+        }
         browsers.check(from)?;
         browsers.check(to)?;
         return Ok(Some(target_name));
@@ -682,13 +850,13 @@ fn generic_transfer(
                         report,
                     )?;
                 } else {
-                    generic_remove_tree(&target_side, &child_target, &old)?;
-                    generic_copy_tree(
+                    generic_replace_tree(
                         &source_side,
                         &target_side,
                         &child_source,
                         &child_target,
                         &child,
+                        &old,
                         report,
                     )?;
                 }
@@ -703,13 +871,27 @@ fn generic_transfer(
                 )?;
             }
         }
+    } else if collision == Collision::Replace && existing.is_some() {
+        generic_replace_tree(
+            &source_side,
+            &target_side,
+            &source,
+            &target,
+            &entry,
+            existing
+                .as_ref()
+                .context("Destination changed, refresh and try again")?,
+            report,
+        )?;
     } else {
         generic_copy_tree(&source_side, &target_side, &source, &target, &entry, report)?;
     }
-    ensure!(
-        source_side.entry(&source)? == entry,
-        "Source changed during transfer"
-    );
+    if collision != Collision::Replace {
+        ensure!(
+            source_side.entry(&source)? == entry,
+            "Source changed during transfer"
+        );
+    }
     browsers.check(from)?;
     browsers.check(to)?;
     Ok(Some(target_name))
@@ -730,8 +912,7 @@ fn generic_transfer_tree_merge(
             if child.dir {
                 generic_transfer_tree_merge(from, to, &child_source, &child_target, report)?;
             } else {
-                generic_remove_tree(to, &child_target, &old)?;
-                generic_copy_tree(from, to, &child_source, &child_target, &child, report)?;
+                generic_replace_tree(from, to, &child_source, &child_target, &child, &old, report)?;
             }
         } else {
             generic_copy_tree(from, to, &child_source, &child_target, &child, report)?;

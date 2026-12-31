@@ -1,7 +1,15 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { quick } from "../src/model.ts"
-import { credentialProblem, serverAuth, serverTags, serverSnapshot, startVerification } from "../src/serverEditorModel.ts"
+import {
+  credentialProblem,
+  savedSshSettings,
+  serverAuth,
+  serverAuthOptions,
+  serverTags,
+  serverSnapshot,
+  startVerification,
+} from "../src/serverEditorModel.ts"
 
 test("pasting an address retains the current port unless a port was supplied", () => {
   assert.equal(quick("ssh bob@host.example", 8022).port, 8022)
@@ -27,6 +35,25 @@ test("tags normalize each nonempty entry on save and re-open", () => {
   assert.equal(serverTags(" , edge,  , 夜班 ,test data , edge,  "), "edge, 夜班, test data, edge")
   assert.equal(serverTags(", ,"), "")
   assert.equal(serverTags("edge, 夜班"), "edge, 夜班")
+})
+
+test("saving a non-SSH profile keeps hidden SSH settings", () => {
+  const existing = { startup: "welcome", proxy: "proxy %h", integration: true }
+  assert.deepEqual(
+    savedSshSettings(false, existing, { startup: "", proxy: "", integration: false }),
+    existing,
+  )
+  assert.deepEqual(
+    savedSshSettings(true, existing, { startup: "next", proxy: "", integration: false }),
+    { startup: "next", proxy: "", integration: false },
+  )
+})
+
+test("new NFS profiles offer AUTH_SYS before it has been selected", () => {
+  assert.deepEqual(serverAuthOptions("nfs"), [
+    ["password", "Password"],
+    ["none", "AUTH_SYS"],
+  ])
 })
 
 test("login setup errors stay with credentials and connection errors stay by the address", () => {

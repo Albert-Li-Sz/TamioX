@@ -4,6 +4,7 @@ import { call, choosePath, t } from "./api"
 import { automaticIdentities, type Auth, type Catalog, type Host, type Identity, type Protocol } from "./model"
 import { Choices, CopyButton, SecretField, type EditorAction } from "./EditorControls"
 import { identityName, identityOption, privateKeyIssue, readSecret } from "./identityModel"
+import { serverAuthOptions } from "./serverEditorModel"
 
 export { readSecret } from "./identityModel"
 
@@ -183,17 +184,7 @@ export function ServerCredentials({
   error?: ReactNode
 }) {
   const automatic = auth === "auto" ? automaticIdentities(catalog, username) : []
-  const authOptions: [Auth, string][] =
-    protocol === "nfs"
-      ? [["password", "Password"], ...(auth === "none" ? [["none", "AUTH_SYS"] as [Auth, string]] : [])]
-      : [
-          ["password", "Password"],
-          ["key", "Private key"],
-          ["identity", "Shared identity"],
-          ["agent", "Agent"],
-          ["auto", "Auto"],
-          ["none", "None"],
-        ]
+  const authOptions = serverAuthOptions(protocol ?? "ssh")
   return (
     <fieldset className="serverFields">
       <legend>{t("Credentials")}</legend>

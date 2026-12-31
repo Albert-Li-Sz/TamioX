@@ -2,7 +2,7 @@ mod archive;
 
 use crate::{
     blocking, store,
-    store::{Auth, Catalog, Edit, Store, Vault},
+    store::{Auth, Catalog, Edit, Protocol, Store, Vault},
     Reply,
 };
 use anyhow::{ensure, Context, Result};
@@ -181,23 +181,41 @@ fn portable(mut vault: Vault) -> Vault {
     for host in &mut vault.catalog.hosts {
         host.pinned = false;
     }
+    // Older backups stored a non-SSH primary login under the host ID. Move
+    // that value before collecting credentials so it cannot be exported as a
+    // secondary SSH login on a host that now has multiple protocols enabled.
+    for host in &vault.catalog.hosts {
+        if host.protocol == Protocol::Ssh || !matches!(host.auth, Auth::Password | Auth::Key) {
+            continue;
+        }
+        let protocol_key = Vault::protocol_credential_key(&host.id, host.protocol);
+        if !vault.credentials.contains_key(&protocol_key) {
+            if let Some(credential) = vault.credentials.remove(&host.id) {
+                vault.credentials.insert(protocol_key, credential);
+            }
+        }
+    }
     // A stale entry from a previous version must not carry a deleted login
     // to another device. Only include credentials referenced by live records.
-    let required: HashSet<_> = vault
+    let mut required: HashSet<String> = vault
         .catalog
-        .hosts
+        .identities
         .iter()
-        .filter(|h| matches!(h.auth, Auth::Password | Auth::Key))
-        .map(|h| &h.id)
-        .chain(
-            vault
-                .catalog
-                .identities
-                .iter()
-                .filter(|i| matches!(i.auth, Auth::Password | Auth::Key))
-                .map(|i| &i.id),
-        )
+        .filter(|identity| matches!(identity.auth, Auth::Password | Auth::Key))
+        .map(|identity| identity.id.clone())
         .collect();
+    for host in &vault.catalog.hosts {
+        for protocol in host.enabled_protocols() {
+            let route = host.for_protocol(protocol);
+            if matches!(route.auth, Auth::Password | Auth::Key) {
+                required.insert(if protocol == Protocol::Ssh {
+                    host.id.clone()
+                } else {
+                    Vault::protocol_credential_key(&host.id, protocol)
+                });
+            }
+        }
+    }
     vault.credentials.retain(|id, _| required.contains(id));
     vault
 }
@@ -313,6 +331,24 @@ fn preview(local: &Vault, incoming: &Vault, new_vault: bool) -> Result<Preview> 
         }
     };
     let secret_changed = |id: &str| incoming.credentials.get(id) != local.credentials.get(id);
+    let host_secret_changed = |host: &store::Host| {
+        host.enabled_protocols().into_iter().any(|protocol| {
+            let key = if protocol == Protocol::Ssh {
+                host.id.clone()
+            } else {
+                Vault::protocol_credential_key(&host.id, protocol)
+            };
+            let route = host.for_protocol(protocol);
+            let incoming_secret = incoming.credentials.get(&key).or_else(|| {
+                (protocol == host.protocol
+                    && protocol != Protocol::Ssh
+                    && matches!(route.auth, Auth::Password | Auth::Key))
+                .then(|| incoming.credentials.get(&host.id))
+                .flatten()
+            });
+            incoming_secret != local.credentials.get(&key)
+        })
+    };
     let mut dependencies = HashSet::new();
     for item in &incoming.catalog.identities {
         let old = local.catalog.identities.iter().find(|v| v.id == item.id);
@@ -353,7 +389,7 @@ fn preview(local: &Vault, incoming: &Vault, new_vault: bool) -> Result<Preview> 
             old.map(label),
             label(item),
             old != Some(&comparable)
-                || secret_changed(&item.id)
+                || host_secret_changed(item)
                 || dependencies.contains(&item.identity)
                 || dependencies.contains(&item.startup),
         );
@@ -606,11 +642,54 @@ fn restore_selected(vault: &mut Vault, mut incoming: Vault, options: &Choices) -
         } else {
             review.added += 1;
         }
-        if item.auth == Auth::Identity && !identities.contains(&item.identity) {
+        let missing_primary_secret = item.protocol == Protocol::Ssh
+            && matches!(item.auth, Auth::Password | Auth::Key)
+            && incoming
+                .credentials
+                .get(&item.id)
+                .is_none_or(|value| value.value.is_empty());
+        let missing_primary_identity =
+            item.auth == Auth::Identity && !identities.contains(&item.identity);
+        if missing_primary_secret || missing_primary_identity {
             item.auth = Auth::Pending;
             item.identity.clear();
         }
-        review.pending_auth += usize::from(item.auth == Auth::Pending);
+        let mut pending_auth = item.auth == Auth::Pending;
+        let protocols = item.enabled_protocols();
+        let mut route_logins = Vec::new();
+        for protocol in protocols
+            .iter()
+            .copied()
+            .filter(|protocol| *protocol != Protocol::Ssh || item.protocol != Protocol::Ssh)
+        {
+            let mut route = item.for_protocol(protocol);
+            let key = Vault::protocol_credential_key(&item.id, protocol);
+            let legacy_primary_credential = protocol == item.protocol
+                && protocol != Protocol::Ssh
+                && matches!(route.auth, Auth::Password | Auth::Key);
+            let secret = incoming.credentials.remove(&key).or_else(|| {
+                legacy_primary_credential
+                    .then(|| incoming.credentials.remove(&item.id))
+                    .flatten()
+            });
+            let missing_secret = matches!(route.auth, Auth::Password | Auth::Key)
+                && secret.as_ref().is_none_or(|value| value.value.is_empty());
+            let missing_identity =
+                route.auth == Auth::Identity && !identities.contains(&route.identity);
+            if missing_secret || missing_identity {
+                route.auth = Auth::Pending;
+                route.identity.clear();
+            }
+            pending_auth |= route.auth == Auth::Pending;
+            route_logins.push((protocol, route.auth, route.identity, secret));
+        }
+        // Non-SSH host credentials use the protocol-scoped vault key. Keep
+        // the legacy host-level fields pending until that profile is applied.
+        if item.protocol != Protocol::Ssh {
+            item.auth = Auth::Pending;
+            item.identity.clear();
+        }
+        review.pending_auth += usize::from(pending_auth);
         let pending_local = !item.proxy.is_empty()
             || item.auth == Auth::Auto
             || (item.auth == Auth::Agent && !item.agent_socket.is_empty())
@@ -626,8 +705,23 @@ fn restore_selected(vault: &mut Vault, mut incoming: Vault, options: &Choices) -
             review.disabled_startup += 1;
         }
         hosts.insert(item.id.clone());
-        let credential = incoming.credentials.remove(&item.id);
+        let credential = (item.protocol == Protocol::Ssh)
+            .then(|| incoming.credentials.remove(&item.id))
+            .flatten();
+        let id = item.id.clone();
         vault.edit(Edit::Host(item), credential)?;
+        for (protocol, auth, identity, secret) in route_logins {
+            let mut host = vault.host(&id)?.clone();
+            if let Some(connection) = host
+                .connections
+                .iter_mut()
+                .find(|connection| connection.protocol == protocol)
+            {
+                connection.auth = Some(auth.clone());
+                connection.identity = (!identity.is_empty()).then_some(identity);
+            }
+            vault.edit_protocol(Edit::Host(host), secret, false, protocol)?;
+        }
     }
     for item in incoming.catalog.forwards {
         let existing = vault.catalog.forwards.iter().any(|v| v.id == item.id);
@@ -984,6 +1078,329 @@ mod tests {
         vault.edit(Edit::Host(host), None)?;
         vault.edit(Edit::Forward(forward), None)?;
         Ok(vault)
+    }
+
+    #[test]
+    fn backup_restores_primary_and_secondary_file_protocol_credentials() -> Result<()> {
+        use crate::store::{HostConnection, Protocol};
+
+        let source = Store::memory_store()?;
+        let destination = Store::memory_store()?;
+        let host = Host {
+            id: id(),
+            name: "Mixed protocol".into(),
+            address: "files.example".into(),
+            username: "ssh-user".into(),
+            port: 22,
+            auth: Auth::Agent,
+            protocols: vec![Protocol::Ssh, Protocol::Ftp],
+            connections: vec![HostConnection {
+                protocol: Protocol::Ftp,
+                port: 21,
+                username: Some("ftp-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        source.edit_manual_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "ftp-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("mixed.backup");
+        let password = Zeroizing::new("backup passphrase".to_owned());
+        write_backup(&path, &password, &source, &Scope::default())?;
+        let (preview, pending) = review_file(
+            &path,
+            &password,
+            &destination.snapshot()?,
+            false,
+            destination.revision()?,
+        )?;
+        assert_eq!(preview.added, 1);
+        pending.merge(
+            &destination,
+            &Choices {
+                confirmed: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            destination
+                .snapshot()?
+                .login_for_protocol(&id, Protocol::Ftp)?
+                .secret
+                .value,
+            "ftp-secret"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_restores_a_primary_ftp_credential() -> Result<()> {
+        use crate::store::Protocol;
+
+        let source = Store::memory_store()?;
+        let destination = Store::memory_store()?;
+        let host = Host {
+            id: id(),
+            name: "FTP server".into(),
+            address: "files.example".into(),
+            username: "ftp-user".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp],
+            auth: Auth::Password,
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        source.edit_manual_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "ftp-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("ftp.backup");
+        let password = Zeroizing::new("backup passphrase".to_owned());
+        write_backup(&path, &password, &source, &Scope::default())?;
+        let (preview, pending) = review_file(
+            &path,
+            &password,
+            &destination.snapshot()?,
+            false,
+            destination.revision()?,
+        )?;
+        assert_eq!(preview.added, 1);
+        pending.merge(
+            &destination,
+            &Choices {
+                confirmed: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            destination
+                .snapshot()?
+                .login_for_protocol(&id, Protocol::Ftp)?
+                .secret
+                .value,
+            "ftp-secret"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_migrates_a_legacy_primary_ftp_credential() -> Result<()> {
+        use crate::store::Protocol;
+
+        let source = Store::memory_store()?;
+        let destination = Store::memory_store()?;
+        let host = Host {
+            id: id(),
+            name: "Legacy FTP server".into(),
+            address: "files.example".into(),
+            username: "ftp-user".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp],
+            auth: Auth::Password,
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        source.edit_manual_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "legacy-ftp-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+        source.update(|vault| {
+            let scoped = Vault::protocol_credential_key(&id, Protocol::Ftp);
+            let credential = vault
+                .credentials
+                .remove(&scoped)
+                .context("Missing credential")?;
+            vault.credentials.insert(id.clone(), credential);
+            Ok(())
+        })?;
+
+        let mut incoming = source.snapshot()?;
+        let scoped = Vault::protocol_credential_key(&id, Protocol::Ftp);
+        if let Some(credential) = incoming.credentials.remove(&scoped) {
+            incoming.credentials.insert(id.clone(), credential);
+        }
+        let mut restored = destination.snapshot()?;
+        restore_selected(
+            &mut restored,
+            incoming,
+            &Choices {
+                confirmed: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            restored
+                .login_for_protocol(&id, Protocol::Ftp)?
+                .secret
+                .value,
+            "legacy-ftp-secret"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn portable_backup_does_not_export_legacy_ftp_password_as_secondary_ssh() -> Result<()> {
+        use crate::store::{HostConnection, Protocol};
+
+        let mut vault = Vault::default();
+        let host = Host {
+            id: id(),
+            name: "Legacy FTP with SSH".into(),
+            address: "files.example".into(),
+            username: "ftp-user".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh],
+            auth: Auth::Password,
+            connections: vec![HostConnection {
+                protocol: Protocol::Ssh,
+                port: 2222,
+                username: Some("ssh-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        vault.catalog.hosts.push(host);
+        vault.credentials.insert(
+            id.clone(),
+            Credential {
+                value: "legacy-ftp-secret".into(),
+                passphrase: String::new(),
+            },
+        );
+
+        let exported = portable(vault);
+        assert_eq!(
+            exported
+                .credentials
+                .get(&Vault::protocol_credential_key(&id, Protocol::Ftp))
+                .map(|secret| secret.value.as_str()),
+            Some("legacy-ftp-secret")
+        );
+        assert!(!exported.credentials.contains_key(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn backup_restores_a_secondary_ssh_credential() -> Result<()> {
+        use crate::store::{HostConnection, Protocol};
+
+        let source = Store::memory_store()?;
+        let destination = Store::memory_store()?;
+        let host = Host {
+            id: id(),
+            name: "FTP with SSH".into(),
+            address: "files.example".into(),
+            username: "ftp-user".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh],
+            auth: Auth::None,
+            connections: vec![HostConnection {
+                protocol: Protocol::Ssh,
+                port: 2222,
+                username: Some("ssh-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        source.edit_manual_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: "ssh-secret".into(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ssh,
+        )?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("secondary-ssh.backup");
+        let password = Zeroizing::new("backup passphrase".to_owned());
+        write_backup(&path, &password, &source, &Scope::default())?;
+        let (preview, pending) = review_file(
+            &path,
+            &password,
+            &destination.snapshot()?,
+            false,
+            destination.revision()?,
+        )?;
+        assert_eq!(preview.added, 1);
+        pending.merge(
+            &destination,
+            &Choices {
+                confirmed: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            destination
+                .snapshot()?
+                .login_for_protocol(&id, Protocol::Ssh)?
+                .secret
+                .value,
+            "ssh-secret"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_backup_without_secondary_credential_restores_pending_profile() -> Result<()> {
+        use crate::store::{HostConnection, Protocol};
+
+        let mut incoming = Vault::default();
+        let host = Host {
+            id: id(),
+            name: "Older backup".into(),
+            address: "files.example".into(),
+            username: "ssh-user".into(),
+            port: 22,
+            auth: Auth::Agent,
+            protocols: vec![Protocol::Ssh, Protocol::Ftp],
+            connections: vec![HostConnection {
+                protocol: Protocol::Ftp,
+                port: 21,
+                username: Some("ftp-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let id = host.id.clone();
+        incoming.catalog.hosts.push(host);
+        let mut destination = Vault::default();
+        restore(&mut destination, incoming)?;
+        assert_eq!(
+            destination.host(&id)?.for_protocol(Protocol::Ftp).auth,
+            Auth::Pending
+        );
+        Ok(())
     }
 
     #[test]
