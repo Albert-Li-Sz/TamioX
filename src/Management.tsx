@@ -25,7 +25,7 @@ import { copyablePublicKey } from "./EditorCredentials"
 import { IdentityForm, type IdentitySelection } from "./EditorIdentity"
 import { identityName, identitySource, nextIdentityIndex } from "./identityModel"
 import { SnippetIcon } from "./SnippetIcon"
-import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
+import { displayAddress, displayName, displayFlag, plainName, setPreference, usePreferences } from "./preferences"
 import {
   byName,
   pinStatus,
@@ -39,7 +39,6 @@ import {
 import { hostPort, relativeTime, rowTarget, ruleForCommand, serverColumns, serverRate } from "./managementModel"
 import { forwardLabel } from "./forwardModel"
 import {
-  countryFlag,
   categoriesFor,
   categoryNames,
   enabledProtocols,
@@ -253,7 +252,7 @@ function ServerList(props: ManageProps) {
             <tbody>
               {hosts.map((h) => {
                 const m = metrics[h.id]
-                const name = displayName(h, redact)
+                const name = plainName(h, redact)
                 const address = displayAddress(h, redact)
                 const addressDetail =
                   redact === "none"
@@ -262,7 +261,7 @@ function ServerList(props: ManageProps) {
                 const identity = h.auth === "identity" ? identities.get(h.identity) || "—" : authName(h)
                 const last = t(relativeTime(h.lastUsed, now, relative))
                 const lastFull = h.lastUsed && last !== t("Never") ? date.format(h.lastUsed) : last
-                const flag = redact === "none" && countryFlag(h.region ?? "")
+                const flag = displayFlag(h, redact)
                 const network = "↑ " + serverRate(m?.up) + "  ↓ " + serverRate(m?.down)
                 const details = [name, t("Identity") + " · " + identity, t("Last used") + " · " + lastFull]
                 if (m?.os)

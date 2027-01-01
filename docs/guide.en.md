@@ -6,8 +6,9 @@ for the full set of desktop features.
 
 ## Choose connection capabilities
 
-The server editor keeps an **Enabled connections** list that can be changed
-after a host has been created. SSH includes the terminal, monitoring and SFTP
+Click anywhere on a tile under **Enabled connections** to enable or disable
+that protocol. Keep at least one connection enabled. Use the tabs below the
+tiles to edit enabled protocols. SSH includes the terminal, monitoring and SFTP
 workspaces, so Linux servers start with SSH + SFTP enabled. Switch, router, NAS
 and custom presets provide different starting suggestions, and every item can
 still be adjusted. The default connection controls the route opened by the
@@ -18,6 +19,17 @@ or host-key verification.
 profile, TamioX verifies the connection before saving and opening a terminal.
 For attached profiles, TamioX saves the profile first. Save each login before
 switching tabs. Unsaved password and private key inputs clear on a switch.
+
+## Server flags and monitor refresh
+
+TamioX displays a flag before the server name when it can identify the region
+of a public IP address. If the region is missing, TamioX sends that public IP
+to ipapi.co for a lookup. It skips hostnames and private addresses and omits
+the flag when the region is unknown.
+
+**Overview**, **Processes** and **Containers** share the refresh interval in
+the upper right. The default is 3 seconds. Changing the interval preserves the
+overview history. Click the refresh icon to update the current tab immediately.
 
 ## Install updates
 

@@ -288,7 +288,7 @@
   "NFS uses the local AUTH_SYS identity and does not need a password.": "NFS 当前传输仅支持 AUTH_SYS，不接受账号密码。",
   "Each enabled protocol keeps its own settings. SSH and SFTP share one profile.": "每个启用协议独立保存配置。SSH 与 SFTP 共用一套配置。",
   "Each enabled protocol has its own settings. SSH and SFTP share one profile.": "每个启用协议都有独立配置。SSH 与 SFTP 共用一套配置。",
-  "Choose a protocol below to edit its connection settings. SSH and SFTP share one profile.": "点击下方协议可编辑其连接配置。SSH 与 SFTP 共用一套配置。",
+  "Use the tabs above to edit enabled connections. SSH and SFTP share one profile.": "点击上方标签编辑已启用的连接。SSH 与 SFTP 共用一套配置。",
   "Protocol settings": "协议配置",
   "Included with SSH": "已随 SSH 启用",
   "Enter desktop": "进入桌面",

@@ -129,6 +129,16 @@ test("overview preserves the original resource rings and cache arc", () => {
   assert.match(render({}), />—</)
 })
 
+test("the entire protocol tile labels a single checkbox, with editing in separate tabs", () => {
+  const editor = readFileSync(new URL("Editor.tsx", srcDir), "utf8")
+  const choices = editor.slice(editor.indexOf('className="protocolChoices"'), editor.indexOf('className="protocolTabs"'))
+  const label = choices.match(/<label\b[\s\S]*?<\/label>/)?.[0] ?? ""
+  assert.match(label, /<input\s+type="checkbox"/)
+  assert.match(label, /onChange=\{\(\) => toggleProtocol\(value\)\}/)
+  assert.match(label, /protocolLabel\(/)
+  assert.doesNotMatch(choices, /<button|onClick=/)
+})
+
 test("SlidingSegments renders consistently with role and accessible label", () => {
   const { SlidingSegments } = loadComponent("SlidingSegments.tsx")
   const html = renderToStaticMarkup(

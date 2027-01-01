@@ -145,22 +145,57 @@ async fn probe(app: AppHandle, host: String) -> Reply<String> {
 async fn inspect(app: AppHandle, host: String, view: String) -> Reply<String> {
     blocking(move || ssh::inspect(&snapshot(&app)?.ssh_login(&host)?.connect()?, &view)).await
 }
+fn region_target(address: &str) -> Option<IpAddr> {
+    // Check mapped IPv4 addresses before sending anything to the lookup service.
+    let ip = address.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let excluded = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                || matches!(
+                    v4.octets(),
+                    [0 | 224..=255, ..] | [100, 64..=127, ..] | [198, 18..=19, ..]
+                )
+        }
+        IpAddr::V6(v6) => {
+            v6.segments()[0] & 0xe000 != 0x2000 || v6.segments()[..2] == [0x2001, 0xdb8]
+        }
+    };
+    (!ip.is_loopback() && !excluded).then_some(ip)
+}
+
+#[cfg(test)]
+#[test]
+fn region_lookups_exclude_internal_and_non_ip_targets() {
+    for address in [
+        "server.example",
+        "127.0.0.1",
+        "192.168.1.1",
+        "100.65.0.1",
+        "10.1.2.3",
+        "169.254.1.1",
+        "::1",
+        "::ffff:10.0.0.1",
+        "fe80::1",
+        "fd00::1",
+        "2001:db8::1",
+        "203.0.113.3",
+        "255.255.255.255",
+        "ff02::1",
+    ] {
+        assert_eq!(region_target(address), None, "{address}");
+    }
+    assert!(region_target("8.8.8.8").is_some());
+    assert!(region_target("2606:4700:4700::1111").is_some());
+}
+
 #[tauri::command]
 async fn resolve_region(address: String) -> Reply<String> {
     blocking(move || {
-        let Ok(ip) = address.trim().parse::<IpAddr>() else {
+        let Some(ip) = region_target(&address) else {
             return Ok(String::new());
         };
-        if ip.is_loopback() {
-            return Ok("LO".into());
-        }
-        let local = match ip {
-            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
-        };
-        if local || ip.is_unspecified() {
-            return Ok("LAN".into());
-        }
         let response = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()?

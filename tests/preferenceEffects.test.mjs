@@ -57,6 +57,13 @@ test("native appearance and the saved preferences stay consistent on failure and
   }
   const prefs = await import(module)
   await prefs.loadPreferences()
+  await context.test("country flags precede names once and follow privacy preferences", () => {
+    const host = { id: "abcd1234", name: "Tokyo", address: "8.8.8.8", region: "US" }
+    assert.equal(prefs.displayName(host, "none"), "🇺🇸 Tokyo")
+    assert.equal(prefs.displayName({ ...host, name: "🇺🇸 Tokyo" }, "none"), "🇺🇸 Tokyo")
+    assert.equal(prefs.displayName(host, "sensitive"), "Tokyo")
+    assert.equal(prefs.displayName(host, "all"), "Server · abcd1")
+  })
   for (const command of ["set_preferences", "set_glass"]) {
     failure = command
     prefs.setPreference("glass", false)

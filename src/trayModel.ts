@@ -68,7 +68,7 @@ export function trayEntries(
   redact: Redaction,
   language: string,
   t: Translate,
-  flag: (name: string) => string,
+  flag: (region: string) => string,
   mac = false,
 ) {
   const eligible = pinAvailability(catalog)
@@ -77,11 +77,11 @@ export function trayEntries(
       redact === "all" ||
       (redact !== "none" && (!host.name || host.name.toLowerCase().includes(host.address.toLowerCase())))
     const name = hide ? `${t("Server")} ${index + 1}` : host.name || host.address
-    const prefix = hide ? "" : flag(name)
+    const prefix = redact === "none" ? flag(host.region ?? "") : ""
     const address = host.address.includes(":") ? `[${host.address}]` : host.address
     return {
       id: host.id,
-      name: prefix ? `${prefix} ${name}` : name,
+      name: prefix && !name.startsWith(prefix) ? `${prefix} ${name}` : name,
       address: redact === "none" && host.pinned ? `${address}:${host.port}` : "",
       pinned: !!host.pinned,
       eligible: eligible(host),

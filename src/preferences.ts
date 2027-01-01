@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react"
 import { applyLanguage, call, desktop, t } from "./api"
 import { createPreferenceQueue, defaults, preferencesFrom, type Prefs } from "./preferenceModel"
-import type { Host } from "./model"
+import { countryFlag, type Host } from "./model.ts"
 
 export type { Prefs }
 const stored = (key: string) => localStorage.getItem(key)
@@ -41,6 +41,18 @@ export function usePreferences() {
 }
 
 export function displayName(host: Host, mode: Prefs["redact"] = prefs.redact) {
+  const name = plainName(host, mode)
+  const flag = displayFlag(host, mode)
+  return flag ? flag + " " + name : name
+}
+
+export function displayFlag(host: Host, mode: Prefs["redact"]) {
+  if (mode !== "none") return ""
+  const flag = countryFlag(host.region ?? "")
+  return flag && !host.name.startsWith(flag) ? flag : ""
+}
+
+export function plainName(host: Host, mode: Prefs["redact"] = prefs.redact) {
   if (
     mode === "all" ||
     (mode === "sensitive" && host.name.toLowerCase().includes(host.address.toLowerCase()))

@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { call, desktop, edit, t } from "./api"
+import { addressKey, regionCode } from "./hostRegions"
+import { usePreferences } from "./preferences"
+import { lookupRegion } from "./useHostRegions"
 import {
   newHost,
   connectionFor,
@@ -369,7 +372,7 @@ function ServerEditor({
     if (tab.left < bounds.left) bar.scrollLeft += Math.floor(tab.left - bounds.left)
     else if (tab.right > bounds.right) bar.scrollLeft += Math.ceil(tab.right - bounds.right)
   }, [protocol, protocols])
-  const [region, setRegion] = useState(base.region ?? "")
+  const [resolved, setResolved] = useState<{ address: string; region: string }>()
   const [connecting, setConnecting] = useState(false)
   const [problem, setProblem] = useState<{ login: boolean; message: string }>()
   const verification = useRef<ReturnType<typeof startVerification<Verification>> | undefined>(undefined)
@@ -450,44 +453,23 @@ function ServerEditor({
     setProtocol(next)
   }
 
+  const { redact } = usePreferences()
+  const regionAddress = hasNetwork ? addressKey(networkAddress) : ""
+  const savedRegion = regionAddress && regionAddress === addressKey(base.address) ? regionCode(base.region) : ""
+  const region = resolved?.address === regionAddress ? resolved.region : savedRegion
   useEffect(() => {
-    const value = hasNetwork ? networkAddress : ""
-    if (!value) {
-      setRegion("")
-      return
-    }
-    const cacheKey = `tamiox-region:${value.toLowerCase()}`
-    const cached = (() => {
-      try {
-        const item = JSON.parse(localStorage.getItem(cacheKey) || "null") as
-          | { value?: string; expires?: number }
-          | null
-        return item?.expires && item.expires > Date.now() && item.value ? item.value : ""
-      } catch {
-        return ""
-      }
-    })()
-    setRegion(cached || (value.toLowerCase() === base.address.toLowerCase() ? base.region ?? "" : ""))
+    if (redact !== "none" || !regionAddress || region) return
     let live = true
     const timer = window.setTimeout(() => {
-      void call<string>("resolve_region", { address: value })
-        .then((next) => {
-          if (live && next) {
-            setRegion(next)
-            try {
-              localStorage.setItem(cacheKey, JSON.stringify({ value: next, expires: Date.now() + 30 * 86400000 }))
-            } catch {
-              // A full or privacy-restricted storage must not block editing.
-            }
-          }
-        })
-        .catch(() => {})
+      void lookupRegion(regionAddress).then((code) => {
+        if (live && code) setResolved({ address: regionAddress, region: code })
+      })
     }, 350)
     return () => {
       live = false
       window.clearTimeout(timer)
     }
-  }, [hasNetwork, networkAddress])
+  }, [regionAddress, region, redact])
 
   function parseAddress(value: string) {
     const parsed = quick(value, Number(port))
@@ -795,7 +777,7 @@ function ServerEditor({
                     {values
                       .filter((value) => category !== "Files" || value !== "ssh")
                       .map((value) => (
-                        <div
+                        <label
                           key={value}
                           className={`${protocols.includes(value) ? "chosen" : ""} ${protocol === value ? "active" : ""}`}
                         >
@@ -803,17 +785,11 @@ function ServerEditor({
                             type="checkbox"
                             checked={protocols.includes(value)}
                             onChange={() => toggleProtocol(value)}
-                            aria-label={t(protocolLabel(value, category.toLowerCase() as "terminal" | "files" | "desktop"))}
                           />
-                          <button
-                            type="button"
-                            className="protocolChoiceLabel"
-                            aria-current={protocol === value ? "true" : undefined}
-                            onClick={() => chooseProtocol(value)}
-                          >
+                          <span>
                             {t(protocolLabel(value, category.toLowerCase() as "terminal" | "files" | "desktop"))}
-                          </button>
-                        </div>
+                          </span>
+                        </label>
                       ))}
                     {category === "Files" && protocols.includes("ssh") && (
                       <div className="protocolIncluded" title={t("SSH + SFTP")}>SFTP · {t("Included with SSH")}</div>
@@ -840,7 +816,7 @@ function ServerEditor({
               ))}
             </div>
             <small>
-              {t("Choose a protocol below to edit its connection settings. SSH and SFTP share one profile.")}
+              {t("Use the tabs above to edit enabled connections. SSH and SFTP share one profile.")}
               {protocols.length > 1 && " " + t("Save passwords and keys before switching protocols.")}
             </small>
           </fieldset>

@@ -7,6 +7,7 @@ const t = (s) => s
 const host = {
   ...newHost(),
   name: "US Web-10",
+  region: "US",
   address: "2001:db8::5",
   username: "admin-user",
   comment: "private description",
@@ -132,6 +133,12 @@ test("tray lists hosts in natural order and targets duplicate terminal titles by
     { id: "local", name: "Local Terminal" },
   ])
   assert.doesNotMatch(JSON.stringify(entries), /admin-user|private description|private command/)
+})
+
+test("tray flags use the IP region and never infer a country from the server name", () => {
+  const hosts = [{ ...host, region: "JP" }, { ...host, id: "other", region: "", name: "SG proxy" }]
+  const entries = trayEntries({ ...empty, hosts }, [], "none", "en", t, countryFlag)
+  assert.deepEqual(entries.servers.map(s => s.name), ["SG proxy", "🇯🇵 US Web-10"])
 })
 
 test("redaction also covers host-derived labels, addresses, flags and dynamic shell names", () => {

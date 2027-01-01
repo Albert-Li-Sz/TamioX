@@ -18,7 +18,7 @@ import { t } from "./api"
 import { icons, labels } from "./Management"
 import { useMenu, type MenuAction } from "./ManagementControls"
 import { selectedRange } from "./managementModel"
-import { categoriesFor, protocolLabel, protocolsForCategory, type Catalog, countryFlag, type Kind, type Protocol } from "./model"
+import { categoriesFor, protocolLabel, protocolsForCategory, type Catalog, type Kind, type Protocol } from "./model"
 import { displayName, usePreferences } from "./preferences"
 import {
   kindsMap,
@@ -178,10 +178,7 @@ export function Sidebar({
   }
   useEffect(deselect, [page])
   function title(owner: Owner) {
-    if (owner.host)
-      return [redact === "none" ? countryFlag(owner.host.region ?? "") : "", displayName(owner.host)]
-        .filter(Boolean)
-        .join(" ")
+    if (owner.host) return displayName(owner.host)
     const shell = owner.routes[0]?.shell
     return shell && !shell.host ? t("Local Terminal") : t("Server unavailable")
   }

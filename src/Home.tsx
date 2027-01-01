@@ -16,7 +16,6 @@ import {
 import { Activity } from "./Agent"
 import { call, language, stream, t } from "./api"
 import {
-  countryFlag,
   desktopProtocols,
   enabledProtocols,
   fileProtocols,
@@ -32,7 +31,7 @@ import {
   type Metric,
   type Protocol,
 } from "./model"
-import { displayName, usePreferences } from "./preferences"
+import { displayFlag, plainName, usePreferences } from "./preferences"
 import { MonitorPanel, useDedicatedMetrics } from "./Monitor"
 import { metricBytes, recordTrend } from "./monitorModel"
 import { Ring } from "./MetricRing"
@@ -199,33 +198,6 @@ function useFileSpaces(hosts: Host[]) {
   return spaces
 }
 
-function useResolvedRegions(hosts: Host[]) {
-  const [regions, setRegions] = useState<Record<string, string>>({})
-  const requests = useRef(new Map<string, string>())
-  const targets = useMemo(
-    () => hosts.map((host) => ({ id: host.id, address: host.address.trim() })),
-    [hosts],
-  )
-  useEffect(() => {
-    const active = new Set(targets.map((target) => target.id))
-    for (const target of targets) {
-      if (!target.address || requests.current.get(target.id) === target.address) continue
-      requests.current.set(target.id, target.address)
-      void call<string>("resolve_region", { address: target.address })
-        .then((region) => {
-          if (requests.current.get(target.id) === target.address && region) {
-            setRegions((current) => ({ ...current, [target.id]: region }))
-          }
-        })
-        .catch(() => {})
-    }
-    for (const id of requests.current.keys()) {
-      if (!active.has(id)) requests.current.delete(id)
-    }
-  }, [targets])
-  return regions
-}
-
 function SystemBadge({ metric: m }: { metric: Metric }) {
   const ref = useRef<HTMLSpanElement>(null)
   const text = m.os + (m.uptime ? ` · ${t("Uptime")} ${uptime(m.uptime, language)}` : "")
@@ -322,7 +294,6 @@ function Inspector({
   edit,
   stat,
   fileSpace,
-  region,
 }: {
   host: Host
   close: () => void
@@ -332,15 +303,14 @@ function Inspector({
   edit: (host: Host) => void
   stat?: Metric
   fileSpace?: FileSpaceSample
-  region?: string
 }) {
   const canMonitor = protocolsForCategory(host, "monitor").length > 0
   const [selectedTab, setTab] = useState<Tab>(homePosition.tab)
   const tab = canMonitor || selectedTab === "Activity" ? selectedTab : "Overview"
   const selectedHost = tab === "Processes" || tab === "Containers" ? hostForProtocol(host, "ssh") : host
   const { redact } = usePreferences()
-  const name = displayName(host, redact)
-  const flag = redact === "none" && countryFlag(region ?? host.region ?? "")
+  const name = plainName(host, redact)
+  const flag = displayFlag(host, redact)
   const displayProtocol = selectedHost.protocol ?? "ssh"
   const verified =
     selectedHost.auth !== "pending" &&
@@ -624,7 +594,6 @@ export function Home(props: HomeProps) {
   const { pick, context, selection, strip, overlay } = useHostSelection(hosts, props)
   const dedicated = useDedicatedMetrics(catalog.hosts, catalog.known)
   const fileSpaces = useFileSpaces(hosts)
-  const regions = useResolvedRegions(hosts)
   const chosen = hosts.filter((h) => selection.has(h.id))
   const inspector = chosen.length === 1 ? chosen[0] : undefined
   const view = useCardWindow(hosts.length)
@@ -643,10 +612,9 @@ export function Home(props: HomeProps) {
         ) : (
           <div className="cards" style={{ paddingTop: view.before, paddingBottom: view.after }}>
             {hosts.slice(view.start, view.end).map((h, i) => {
-              const label = displayName(h, redact)
+              const label = plainName(h, redact)
               const name = label.toUpperCase()
-              const region = h.region ?? regions[h.id] ?? ""
-              const flag = redact !== "all" && countryFlag(region)
+              const flag = displayFlag(h, redact)
               const displayProtocol = h.protocol ?? "ssh"
               const verified =
                 h.auth !== "pending" &&
@@ -794,7 +762,6 @@ export function Home(props: HomeProps) {
           poll={poll || dedicated.has(inspector.id)}
           stat={dedicated.get(inspector.id) ?? metrics[inspector.id]}
           fileSpace={fileSpaces[fileSpaceKey(inspector.id, inspector.protocol ?? "ssh")]}
-          region={inspector.region ?? regions[inspector.id]}
           close={() => select([])}
         />
       )}

@@ -22,6 +22,7 @@ import {
 import { loginAccounts, loginOptions } from "./fileOperations"
 import { activeTransfer } from "./fileQueue"
 import { Home, Manage, useMetrics } from "./Home"
+import { useRegionalCatalog } from "./useHostRegions"
 import { byName, TerminalPicker, useMenu, useCopy, type ServerActions } from "./ManagementControls"
 import { matchesHost } from "./managementModel"
 import {
@@ -100,8 +101,8 @@ function App() {
   const [welcome, setWelcome] = useState(
     () => desktop && localStorage.getItem("license-accepted") !== licenseVersion,
   )
-  const [catalog, renderCatalog] = useState<Catalog>(empty)
-  const current = useRef(catalog)
+  const [savedCatalog, renderCatalog] = useState<Catalog>(empty)
+  const current = useRef(savedCatalog)
   const [loaded, setLoaded] = useState(false),
     [failure, setFailure] = useState("")
   const [error, setError] = useState(""),
@@ -138,7 +139,8 @@ function App() {
   const quitting = useRef(false)
   const prefs = usePreferences()
   const [background, setBackground] = useState(desktop)
-  const readings = useMetrics(catalog, prefs.monitor && !welcome, background, touch)
+  const catalog = useRegionalCatalog(savedCatalog, loaded && !welcome && prefs.redact === "none")
+  const readings = useMetrics(savedCatalog, prefs.monitor && !welcome, background, touch)
   const metrics = prefs.monitor && !background ? readings : emptyMetrics
   const clipboard = useCopy()
   const { ask, confirm, dialog } = useQuestions()
