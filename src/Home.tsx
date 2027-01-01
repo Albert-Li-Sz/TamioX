@@ -35,7 +35,7 @@ import {
 import { displayName, usePreferences } from "./preferences"
 import { MonitorPanel, useDedicatedMetrics } from "./Monitor"
 import { metricBytes, recordTrend } from "./monitorModel"
-import { Ring, UsageBar } from "./MetricRing"
+import { Ring } from "./MetricRing"
 import { SlidingSegments } from "./SlidingSegments"
 import { pinStatus, useHostSelection, type HostSelection, type ServerActions } from "./ManagementControls"
 import { Empty } from "./Management"
@@ -471,7 +471,7 @@ function LiveCard({
     const fileStat = fileSpaceMetric(fileSpace)
     if (fileStat?.disk != null)
       return (
-        <UsageBar
+        <Ring
           value={fileStat.disk}
           title="DISK"
           hint={usageHint(fileStat.capacity, fileStat.diskUsed, 1024, metricBytes)}
@@ -505,14 +505,14 @@ function LiveCard({
     )
   return (
     <>
-      <UsageBar value={stat.cpu} title="CPU" hint={stat.cores ? stat.cores + " " + t("Cores") : undefined} />
-      <UsageBar
+      <Ring value={stat.cpu} title="CPU" hint={stat.cores ? stat.cores + " " + t("Cores") : undefined} />
+      <Ring
         value={stat.memory}
         cache={stat.cache}
         title="MEM"
         hint={usageHint(stat.ram, stat.ramUsed, 1000, metricBytes)}
       />
-      <UsageBar
+      <Ring
         value={stat.disk}
         title="DISK"
         hint={usageHint(stat.capacity, stat.diskUsed, 1024, metricBytes)}

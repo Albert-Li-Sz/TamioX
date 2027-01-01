@@ -112,20 +112,21 @@ test("UI transitions and animations honor prefers-reduced-motion", () => {
   }
 })
 
-test("overview bars keep readings, cache, warnings and missing data distinct", () => {
-  const { UsageBar } = loadComponent("MetricRing.tsx")
-  const render = (props) => renderToStaticMarkup(createElement(UsageBar, { title: "MEM", ...props }))
+test("overview preserves the original resource rings and cache arc", () => {
+  const { Ring } = loadComponent("MetricRing.tsx")
+  const render = (props) => renderToStaticMarkup(createElement(Ring, { title: "MEM", ...props }))
   const html = render({ value: 76.5, cache: 40, hint: "Memory usage" })
   assert.match(html, /title="Memory usage"/)
   assert.match(html, />77%</)
-  assert.match(html, />MEM</)
-  assert.match(html, /width:76\.5%;background:var\(--warning\)/)
-  assert.match(html, /width:23\.5%/)
+  assert.match(html, /MEM/)
+  assert.match(html, /viewBox="0 0 40 40"/)
+  assert.match(html, /stroke-dasharray="76\.5 100"/)
+  assert.match(html, /stroke-dasharray="23\.5 100" stroke-dashoffset="-76\.5"/)
+  assert.match(html, /var\(--warning\)/)
+  assert.match(render({ value: 20 }), /var\(--good\)/)
   assert.match(render({ value: 90 }), /var\(--danger\)/)
   assert.match(render({ value: 0 }), />0%</)
-  const missing = render({ cache: 20 })
-  assert.match(missing, />—</)
-  assert.doesNotMatch(missing, /usageTrack/)
+  assert.match(render({}), />—</)
 })
 
 test("SlidingSegments renders consistently with role and accessible label", () => {

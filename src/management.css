@@ -61,9 +61,6 @@
   gap: 8px;
   color: var(--secondary);
 }
-.home .managementStatus .spin {
-  color: var(--warning);
-}
 .home .cardWorkspaceAction {
   min-height: 30px;
   padding: 4px 12px;
