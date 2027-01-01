@@ -22,7 +22,7 @@ const sample = { source: { host: host.id, account: "test", pin: "fixture" }, rea
 // Render the selected monitor tab with synthetic IPC and no desktop client.
 function fixture(tab = "Overview") {
   const options = { redact: "none", interval: 7 }
-  const streams = [], delays = []
+  const streams = [], delays = [], failures = []
   const clock = {
     setTimeout(callback, delay) { delays.push({ callback, delay }) },
     clearTimeout() {},
@@ -35,7 +35,8 @@ function fixture(tab = "Overview") {
       useState: (initial) => react.useState(initial === "Overview" ? tab : initial?.waiting ? state ?? initial : initial),
       useSyncExternalStore: (_, read) => read(),
     }
-    if (name === "./HistoryPanel") return { HistoryPanel: () => null, sample() {} }
+    if (name === "./HistoryPanel") return { HistoryPanel: () => null, sample() {}, availability: (id, network) => failures.push([id, network]) }
+    if (name === "./EditorFrame") return { Modal: () => null }
     if (name === "./api") return {
       language: "en",
       t: (s) => s,
@@ -73,7 +74,7 @@ function fixture(tab = "Overview") {
   feed.subscribe(listener, true)
   feed.setInterval(options.interval)
   return {
-    feed, streams, options, delays,
+    feed, streams, options, delays, failures,
     stop: () => feed.unsubscribe(listener),
     sample: () => streams.at(-1).send({ type: "status", value: JSON.stringify(sample) }),
     read: () => state,
@@ -194,6 +195,7 @@ test("overview ignores late replies, rejects incomplete samples and never retrie
   f.sample()
   assert.equal(f.read().current, undefined)
   assert.equal(f.read().error, "Host key changed")
+  assert.deepEqual(f.failures, [[host.id, null]])
   assert.equal(f.delays.length, 0)
   f.feed.refresh()
   f.streams[1].send({ type: "status", value: JSON.stringify({ ...sample, reading: { cpu: 90 } }) })
@@ -201,4 +203,12 @@ test("overview ignores late replies, rejects incomplete samples and never retrie
   assert.equal(f.read().error, "Invalid monitoring data.")
   assert.equal(f.delays.length, 0)
   assert.doesNotMatch(f.monitor(), /monColumns/)
+})
+
+test("monitor reports transport failure only when the backend identifies it", () => {
+  const f = fixture()
+  f.streams[0].send({ type: "status", value: "network-error" })
+  f.streams[0].send({ type: "end", value: "Timed out" })
+  assert.deepEqual(f.failures, [[host.id, true]])
+  f.stop()
 })

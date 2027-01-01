@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { layoutSnapshot, newBook, validBook, restoreSplit } from "../src/workspaceModel.ts"
 import { decoded, changes, compareEntries } from "../src/fileReviewModel.ts"
 import { diagnosis, routeSummary } from "../src/sshDiagnostics.ts"
-import { collect, alarm } from "../src/historyModel.ts"
+import { collect, alarm, networkAlarm } from "../src/historyModel.ts"
 import { retryable, runBatch, uncertain } from "../src/batch.ts"
 
 test("layouts keep pane order, active session and positions but not login, clipboard or terminal contents", () => {
@@ -100,4 +100,16 @@ test("pilot and failure pauses do not replay prior work or retry uncertain exits
   control.resume()
   await settle()
   assert.deepEqual(starts, ["0","1","2","3","4"])
+})
+
+test("SSH alerts require transport failures while online and suspend across long gaps", () => {
+  const config = { network: true, threshold: 90, seconds: 30, cooldown: 5, muted: false }
+  const initial = networkAlarm({}, config, true, true, 1000)
+  for (const [online, failure, now] of [[false, true, 31000], [true, null, 31000], [true, true, 91000]]) {
+    assert.equal(networkAlarm(initial.state, config, online, failure, now).event, undefined)
+  }
+  const down = networkAlarm(initial.state, config, true, true, 31000)
+  assert.equal(down.event, "Threshold reached")
+  assert.equal(networkAlarm(down.state, config, true, true, 33000).event, undefined)
+  assert.equal(networkAlarm(down.state, config, true, false, 34000).event, "Recovered")
 })

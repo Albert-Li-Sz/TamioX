@@ -1,8 +1,8 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react"
-import { call, desktop, t } from "./api"
+import { call, desktop, language, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { displayName, usePreferences } from "./preferences"
-import { alarm, collect, type Alarm, type Peaks, type Rule } from "./historyModel"
+import { alarm, collect, networkAlarm, type Alarm, type Peaks, type Rule } from "./historyModel"
 import type { Host, Metric } from "./model"
 
 const labels = ["CPU", "Memory", "Disk"]
@@ -31,6 +31,7 @@ export function useHistory(hosts: Host[], seconds: number, alerts?: Rules) {
       if (!current.has(host) || (rules[hostKey(host)] ?? rules[groupKey(group)]) !==
           (next[hostKey(host)] ?? next[groupKey(current.get(host)!)])) {
         labels.forEach((_, i) => states.delete(host + ":" + i))
+        states.delete(host + ":offline")
       }
     }
     rules = next
@@ -40,13 +41,39 @@ export function useHistory(hosts: Host[], seconds: number, alerts?: Rules) {
   }, [hosts, seconds, alerts])
   useEffect(() => {
     const timer = window.setInterval(() => { void flushHistory().catch(() => {}) }, 60000)
-    return () => clearInterval(timer)
+    function reset() { states.clear() }
+    window.addEventListener("offline", reset)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("offline", reset)
+    }
   }, [])
+}
+
+let lastNotice = 0
+function record(host: string, config: Rule, what: string, event: string, time: number) {
+  events = [{ host, time, event, what }, ...events].slice(0, 100)
+  listeners.forEach(fn => fn())
+  if (desktop && config.notify && time - lastNotice >= 5000) {
+    lastNotice = time
+    void call("notify_monitor", { chinese: language === "zh", recovered: event === "Recovered" }).catch(() => {})
+  }
+}
+
+export function availability(host: string, failure: boolean | null) {
+  const config = rule(hostKey(host)) ?? rule(groupKey(groups.get(host) ?? ""))
+  if (!config?.network) return
+  const id = host + ":offline"
+  const now = Date.now()
+  const { state, event } = networkAlarm(states.get(id) ?? {}, config, navigator.onLine, failure, now)
+  states.set(id, state)
+  if (event) record(host, config, "SSH connection", event === "Recovered" ? event : "Unreachable", now)
 }
 
 // Both views feed one five-minute peak; no additional connection or polling.
 export function sample(host: string, metric: Metric) {
   if (metric.error) return
+  availability(host, false)
   const peaks = collect(undefined, metric)
   if (!peaks.some(v => v !== null)) return
   const pending = cache.get(host) ?? new Map<number, Peaks>()
@@ -62,8 +89,7 @@ export function sample(host: string, metric: Metric) {
     const { state, event } = alarm(states.get(id) ?? {}, config, value, now, interval)
     states.set(id, state)
     if (!event) return
-    events = [{ host, time: now, event, what: labels[i] }, ...events].slice(0, 100)
-    listeners.forEach(fn => fn())
+    record(host, config, labels[i], event, now)
   })
 }
 
@@ -170,6 +196,10 @@ export function HistoryPanel({ host }: { host: Host }) {
                 {[[50, 70, 80, 85, 90, 95, 99], [0, 15, 30, 60, 120, 300], [1, 5, 15, 30, 60]][i].map(n => <option key={n}>{n}</option>)}
               </select>
             </label>)}
+        </div>}
+        {enabled && <div className="wbLine">
+          <label><input type="checkbox" checked={!!config.network} onChange={e => change({ ...config, network: e.target.checked })}/> {t("Alert when SSH is unreachable")}</label>
+          <label><input type="checkbox" checked={!!config.notify} onChange={e => change({ ...config, notify: e.target.checked })}/> {t("Notify in background")}</label>
         </div>}
         {logs.map((e, i) => <small key={i}>{new Date(e.time).toLocaleString()} · {t(e.what)} · {t(e.event)}</small>)}
       </div>

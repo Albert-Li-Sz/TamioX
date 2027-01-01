@@ -145,7 +145,7 @@ impl Admin {
         packet.extend(payload.0);
         // A broken frame or a mismatched ID makes all subsequent replies
         // ambiguous. Never reconnect or retry an elevated operation.
-        let read = || -> Result<Vec<u8>> {
+        let mut read = || -> Result<Vec<u8>> {
             channel.write_all(&packet).map_err(|_| ended())?;
             let mut header = [0; 9];
             channel.read_exact(&mut header).map_err(|_| ended())?;
@@ -172,7 +172,6 @@ impl Admin {
             }
             Ok(response)
         };
-        let mut read = read;
         let result = read();
         if result
             .as_ref()
@@ -239,7 +238,16 @@ impl Sftp {
                 }
                 let mut args = Request::default();
                 args.path(p)?;
-                args.number(flags.bits() as u32);
+                // libssh2 exposes platform-sized unsigned long flags, but
+                // SFTP always uses the same 32-bit wire constants.
+                let bits = if flags == OpenFlags::READ {
+                    0x01
+                } else if flags == (OpenFlags::WRITE | OpenFlags::EXCLUSIVE) {
+                    0x02 | 0x08 | 0x20
+                } else {
+                    return Err(invalid());
+                };
+                args.number(bits);
                 if flags.contains(OpenFlags::CREATE) {
                     args.mode(mode as u32);
                 } else {

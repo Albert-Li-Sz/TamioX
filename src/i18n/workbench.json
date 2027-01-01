@@ -127,5 +127,17 @@
   "Sudo authentication failed.": "sudo 验证失败。",
   "Invalid SFTP response.": "SFTP 响应无效。",
   "Exit sudo before using other file protocols.": "请先退出 sudo，再使用其他文件协议。",
-  "Exit sudo before resuming a transfer.": "请先退出 sudo，再使用断点续传。"
+  "Exit sudo before resuming a transfer.": "请先退出 sudo，再使用断点续传。",
+  "Apply to these containers?": "确认对以下容器执行操作？",
+  "Compose service": "Compose 服务",
+  "All services": "全部服务",
+  "The container list changed. Refresh and review the action again.": "容器列表已变化，请刷新后重新确认。",
+  "Select a service to limit each action to 100 containers.": "每次最多操作 100 个容器，可选择服务缩小范围。",
+  "SSH connection": "SSH 连接",
+  "Unreachable": "无法连接",
+  "Alert when SSH is unreachable": "SSH 无法连接时告警",
+  "Notify in background": "后台系统通知",
+  "Resource history": "资源历史",
+  "Time": "时间",
+  "Up to 60 recent samples while this container is visible.": "仅在此容器可见时采样，最多显示最近 60 条记录。"
 }

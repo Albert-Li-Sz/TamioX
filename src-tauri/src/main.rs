@@ -246,6 +246,11 @@ fn watch(
                 events,
                 app.state::<monitor::LiveMetrics>().inner(),
             )
+            .inspect_err(|error| {
+                if ssh::retryable(error) {
+                    let _ = events.send(Event::Status("network-error".into()));
+                }
+            })
         })
         .map_err(message)
 }
@@ -462,6 +467,7 @@ fn main() {
             snippet_symbol::snippet_menu,
             monitor::monitor_stream,
             monitor::monitor_action,
+            monitor::notify_monitor,
             monitor::monitor_shell,
             files::browse,
             files::sudo::sudo_browse,

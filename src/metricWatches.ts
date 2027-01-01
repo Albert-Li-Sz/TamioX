@@ -13,7 +13,7 @@ export interface MetricWatch {
 interface Handlers {
   open: (id: string, onEvent: (event: JobEvent) => void) => () => void
   status: (id: string, reading: string) => void
-  ended: (id: string, error: string) => void
+  ended: (id: string, error: string, network: boolean) => void
   touch: (host: Host, banner?: string) => void
 }
 
@@ -99,18 +99,23 @@ function openWatch(host: Host, signature: string, handlers: Handlers): MetricWat
     if (stopped) return
     let ended = false
     let empty = false
+    let network = false
     let banner: string | undefined
     recorded = false
     cancel = handlers.open(host.id, (event) => {
       if (stopped || ended) return
       if (event.type === "end") {
         ended = true
-        handlers.ended(host.id, event.value)
+        handlers.ended(host.id, event.value, network)
         const seconds = empty ? Math.max(1, 5 * emptyRounds++) : 5 * ++failures
         retry = setTimeout(connect, Math.min(seconds, 30) * 1000)
         return
       }
       if (event.type !== "banner" && event.type !== "status") return
+      if (event.type === "status" && event.value === "network-error") {
+        network = true
+        return
+      }
       if (event.type === "status" && event.value === "sample-error") {
         empty = true
         return

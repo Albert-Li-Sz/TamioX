@@ -1,7 +1,7 @@
 import type { Metric } from "./model.ts"
 
 export type Peaks = (number | null)[]
-export type Rule = { threshold: number; seconds: number; cooldown: number; muted: boolean }
+export type Rule = { threshold: number; seconds: number; cooldown: number; muted: boolean; network?: boolean; notify?: boolean }
 export type Alarm = { since?: number; raised?: boolean; last?: number; sent?: number }
 
 export function collect(previous: Peaks | undefined, m: Metric): Peaks {
@@ -28,4 +28,11 @@ export function alarm(previous: Alarm, rule: Rule, value: number | null, now: nu
     return { state, event: "Threshold reached" }
   }
   return { state }
+}
+
+// Only a transport failure can count towards an unreachable alert. Backoff
+// between reconnects grows to 30s. Longer gaps must not count sleep as downtime.
+export function networkAlarm(previous: Alarm, rule: Rule, online: boolean, failure: boolean | null, now: number) {
+  const value = online && rule.network && failure !== null ? (failure ? 100 : 0) : null
+  return alarm(previous, rule, value, now, 20)
 }

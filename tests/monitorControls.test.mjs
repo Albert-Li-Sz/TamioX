@@ -29,7 +29,8 @@ function controls(id = "", redact = "none") {
   const menu = { id, render: (entries) => { menu.entries = entries } }
   const mocks = {
     "./monitor.css": {},
-    "./HistoryPanel": { HistoryPanel: () => null, sample() {} },
+    "./EditorFrame": { Modal: () => null },
+    "./HistoryPanel": { HistoryPanel: () => null, sample() {}, availability() {} },
     "./monitorModel": model,
     "./monitorOperations": operations,
     "./managementModel": {},
@@ -77,23 +78,25 @@ test("process rows retain three columns while opening actions in a separate menu
 test("container menu acts on a full ID and stopped cards retain their empty ring", () => {
   const id = "ab".repeat(32)
   const { Containers, menu } = controls(id)
+  const source = { host: "host", pin: "synthetic", account: "sample" }
   const rows = [
     { id, name: "api", image: "image:1", state: "running", status: "Up", cpu: "25%", memory: "2 / 10" },
     { id: "cd".repeat(32), name: "stopped", image: "image:2", state: "exited", status: "Exited" },
   ]
   const calls = []
   const html = renderToStaticMarkup(createElement(Containers, {
-    rows, onContainer: (_, command) => calls.push(command), copy: (value) => calls.push(value),
+    source, rows, onContainer: (_, command) => calls.push(command), copy: (value) => calls.push(value),
   }))
   assert.equal(html.match(/class="ring"/g).length, 2)
   assert.match(html, /title="2 \/ 10">2</)
   assert.match(html, /25%/)
   assert.doesNotMatch(html, /Restart/)
+  assert.equal(menu.entries.find((e) => e.label === "Resource history").disabled, false)
   menu.entries.find((e) => e.label === "Logs").run()
   menu.entries.find((e) => e.label === "Copy ID").run()
   assert.deepEqual(calls, [{ id, mode: "logs" }, id])
   menu.id = id.slice(0, 12)
-  const short = renderToStaticMarkup(createElement(Containers, { rows: [{ ...rows[0], id: menu.id }] }))
+  const short = renderToStaticMarkup(createElement(Containers, { source, rows: [{ ...rows[0], id: menu.id }] }))
   assert.match(short, /Short ID only/)
   assert.ok(menu.entries.filter((e) => e.label !== "Copy ID").every((e) => e.disabled))
 })

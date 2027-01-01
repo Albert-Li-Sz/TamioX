@@ -326,6 +326,76 @@ fn docker(session: &Session, command: &str, seconds: u64) -> Result<String> {
     Ok(text.into_owned())
 }
 
+// Check the exact set the user reviewed. Docker labels select rows, but only
+// full, validated container IDs ever reach the command line.
+pub(super) fn check_project(
+    session: &Session,
+    project: &str,
+    service: Option<&str>,
+    start: bool,
+    ids: &[String],
+) -> Result<()> {
+    let rows = containers(&docker(session, CONTAINERS, 20)?);
+    ensure!(
+        same_project(&rows, project, service, start, ids),
+        "The container list changed. Refresh and review the action again."
+    );
+    Ok(())
+}
+
+fn same_project(
+    rows: &[Value],
+    project: &str,
+    service: Option<&str>,
+    start: bool,
+    ids: &[String],
+) -> bool {
+    let mut targets = HashSet::new();
+    for row in rows {
+        if row["project"] != project || service.is_some_and(|s| row["service"] != s) {
+            continue;
+        }
+        let Some(id) = row["id"].as_str().filter(|id| valid_container(id)) else {
+            return false;
+        };
+        let eligible = if start {
+            matches!(row["state"].as_str(), Some("created" | "exited"))
+        } else {
+            row["state"] == "running"
+        };
+        if eligible {
+            targets.insert(id);
+        }
+    }
+    !ids.is_empty()
+        && targets.len() == ids.len()
+        && ids.iter().all(|id| targets.remove(id.as_str()))
+}
+
+#[test]
+fn recheck_reviewed_project_members_and_state() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let rows = vec![
+        json!({"id":a,"project":"shop","service":"web","state":"running"}),
+        json!({"id":b,"project":"shop","service":"db","state":"exited"}),
+    ];
+    let ids = std::slice::from_ref(&a);
+    assert!(same_project(&rows, "shop", None, false, ids));
+    assert!(same_project(&rows, "shop", Some("web"), false, ids));
+    assert!(!same_project(&rows, "shop", Some("db"), false, ids));
+    assert!(!same_project(&rows, "shop", None, true, ids));
+    assert!(!same_project(&rows, "other", None, false, ids));
+    assert!(!same_project(
+        &rows,
+        "shop",
+        None,
+        false,
+        &[a.clone(), b.clone()]
+    ));
+    assert!(same_project(&rows, "shop", None, true, &[b]));
+}
+
 fn container_sample(
     mut run: impl FnMut(&str, u64) -> Result<String>,
 ) -> Result<(Value, Option<&'static str>)> {

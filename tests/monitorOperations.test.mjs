@@ -7,6 +7,7 @@ import {
   fullContainerId,
   operationError,
   processLabel,
+  projectTargets,
 } from "../src/monitorOperations.ts"
 
 test("the process menu keeps unverified start times and protected PIDs read-only", () => {
@@ -53,4 +54,14 @@ test("local Docker advice survives redaction without passing remote diagnostics 
   assert.match(operationError("Docker is not installed on this server.", true), /PATH/)
   assert.match(operationError("This server could not list containers.", true), /daemon/)
   assert.equal(operationError("host detail", true), "Could not refresh monitoring data.")
+})
+
+test("project actions only offer eligible full IDs in a single selected project", () => {
+  const web = { id: "a".repeat(64), project: "shop", service: "web", state: "running" }
+  const db = { ...web, id: "b".repeat(64), service: "db", state: "exited" }
+  assert.deepEqual(projectTargets([web, db], "start"), [db])
+  assert.deepEqual(projectTargets([web, db], "restart"), [web])
+  for (const extra of [web, { ...db, project: "other" }, { ...db, id: "c".repeat(12) }]) {
+    assert.deepEqual(projectTargets([web, extra], "stop"), [])
+  }
 })

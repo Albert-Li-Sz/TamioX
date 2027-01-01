@@ -554,3 +554,17 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.monHistory {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+.monHistory :is(th, td) {
+  text-align: end;
+  padding-block: 5px;
+  overflow-wrap: anywhere;
+}
+.monHistory :is(th, td):first-child {
+  text-align: start;
+}

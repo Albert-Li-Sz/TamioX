@@ -61,6 +61,7 @@ export function validBook(value: unknown): value is Book {
     (!book.last || valid(book.last)) && /^[A-Z]$/.test(book.shortcut) &&
     (book.alerts === undefined || (!!book.alerts && typeof book.alerts === "object" && !Array.isArray(book.alerts) &&
       Object.values(book.alerts).every(rule => rule && typeof rule.muted === "boolean" &&
+        [rule.network, rule.notify].every(v => v === undefined || typeof v === "boolean") &&
         Number.isFinite(rule.threshold) && rule.threshold > 0 && rule.threshold <= 100 &&
         Number.isFinite(rule.seconds) && rule.seconds >= 0 && Number.isFinite(rule.cooldown) && rule.cooldown > 0))) &&
     !!book.marks && typeof book.marks === "object" && Object.values(book.marks).every(mark =>

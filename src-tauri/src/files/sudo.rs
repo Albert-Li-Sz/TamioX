@@ -136,9 +136,9 @@ impl Browsers {
 fn start(session: &Session, password: Option<Zeroizing<String>>) -> Result<Sftp> {
     let with_password = password.is_some();
     let options = if with_password {
-        "-S -p 'TamioX-sudo-password:'"
+        format!("-S -p '{PROMPT}'")
     } else {
-        "-n"
+        "-n".to_string()
     };
     let cmd = format!(
         r#"export LC_ALL=C

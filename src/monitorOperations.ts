@@ -14,6 +14,16 @@ export function fullContainerId(id: string) {
   return /^[0-9a-f]{64}$/.test(id)
 }
 
+export type ProjectOperation = "start" | "stop" | "restart"
+
+export function projectTargets(rows: ContainerRow[], operation: ProjectOperation) {
+  if (!rows.length || !rows[0].project || rows.some(c => c.project !== rows[0].project || !fullContainerId(c.id))) return []
+  const eligible = rows.filter(c => operation === "start"
+    ? c.state === "created" || c.state === "exited"
+    : c.state === "running")
+  return eligible.length <= 100 && new Set(eligible.map(c => c.id)).size === eligible.length ? eligible : []
+}
+
 export function containerCpu(row: ContainerRow) {
   if (row.state !== "running" || !row.cpu || !/^\d+(?:\.\d+)?%$/.test(row.cpu)) return
   const value = Number(row.cpu.slice(0, -1))

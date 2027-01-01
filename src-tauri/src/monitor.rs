@@ -651,7 +651,7 @@ pub fn monitor_stream(
                 });
             };
             drop(login);
-            live.stream(&session, Some(&source), rx, events)
+            live.stream(&session, Some(&source), rx, events).inspect_err(report_disconnect)
         })
         .map_err(message)
 }
@@ -669,17 +669,57 @@ pub struct Source {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectOperation {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
-    Terminate { pid: u32, started: String },
-    Force { pid: u32, started: String },
-    Start { id: String },
-    Stop { id: String },
-    Restart { id: String },
+    Compose {
+        project: String,
+        service: Option<String>,
+        operation: ProjectOperation,
+        ids: Vec<String>,
+    },
+    Terminate {
+        pid: u32,
+        started: String,
+    },
+    Force {
+        pid: u32,
+        started: String,
+    },
+    Start {
+        id: String,
+    },
+    Stop {
+        id: String,
+    },
+    Restart {
+        id: String,
+    },
 }
 
 fn action_command(action: &Action) -> Result<String> {
     match action {
+        Action::Compose { operation, ids, .. } => {
+            ensure!(
+                (1..=100).contains(&ids.len())
+                    && ids.iter().all(|s| valid_container(s))
+                    && ids.iter().collect::<HashSet<_>>().len() == ids.len(),
+                "Invalid container ID"
+            );
+            let verb = match operation {
+                ProjectOperation::Start => "start",
+                ProjectOperation::Stop => "stop",
+                ProjectOperation::Restart => "restart",
+            };
+            Ok(format!("docker {verb} {}", ids.join(" ")))
+        }
         Action::Terminate { pid, started } | Action::Force { pid, started } => {
             ensure!((2..=4_194_304).contains(pid), "Invalid process ID");
             ensure!(valid_start(started), "Invalid process start time");
@@ -705,6 +745,25 @@ kill -{signal} {pid}"#
             };
             Ok(format!("docker {verb} {id}"))
         }
+    }
+}
+
+// Lock-screen notifications must not reveal endpoints, account names or
+// remote error text. The history panel carries the details.
+#[tauri::command]
+pub fn notify_monitor(window: tauri::WebviewWindow, chinese: bool, recovered: bool) {
+    use tauri_plugin_notification::NotificationExt;
+    if window.is_focused().unwrap_or(true) {
+        return;
+    }
+    let body = match (chinese, recovered) {
+        (true, true) => "监控已恢复正常",
+        (true, false) => "收到监控告警，请查看监控历史。",
+        (false, true) => "Monitoring returned to normal.",
+        (false, false) => "Monitoring alert. Check the monitoring history.",
+    };
+    if window.notification().builder().body(body).show().is_err() {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
 }
 
@@ -740,6 +799,25 @@ pub async fn monitor_action(
                 snapshot(&app)?.ssh_login(&source.host)? == login,
                 "The server has changed. Refresh the list."
             );
+            if let Action::Compose {
+                project,
+                service,
+                operation,
+                ids,
+            } = &action
+            {
+                operations::check_project(
+                    ssh,
+                    project,
+                    service.as_deref(),
+                    matches!(operation, ProjectOperation::Start),
+                    ids,
+                )?;
+                ensure!(
+                    snapshot(&app)?.ssh_login(&source.host)? == login,
+                    "The server has changed. Refresh the list."
+                );
+            }
             ssh.set_timeout(60_000);
             ssh::exec(ssh, &command)?;
             Ok(())
@@ -1188,6 +1266,26 @@ mod tests {
         assert!(m["interfaces"][0]["up"].is_null());
         assert!(m["networkDownBytesPerSecond"].is_null());
         assert!(m["gpus"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_commands_include_only_reviewed_full_ids() {
+        let command = |ids| {
+            action_command(&Action::Compose {
+                project: "demo".into(),
+                service: None,
+                ids,
+                operation: ProjectOperation::Stop,
+            })
+        };
+        let id = "a".repeat(64);
+        assert_eq!(
+            command(vec![id.clone()]).unwrap(),
+            format!("docker stop {id}")
+        );
+        assert!(command(vec![]).is_err());
+        assert!(command(vec![id.clone(), id]).is_err());
+        assert!(command(vec!["a".repeat(12)]).is_err());
     }
 
     #[test]

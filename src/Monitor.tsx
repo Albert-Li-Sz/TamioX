@@ -1,4 +1,5 @@
-import { HistoryPanel, sample as collectSample } from "./HistoryPanel"
+import { Modal } from "./EditorFrame"
+import { HistoryPanel, availability, sample as collectSample } from "./HistoryPanel"
 import {
   useEffect,
   useId,
@@ -33,6 +34,8 @@ import { SlidingSegments } from "./SlidingSegments"
 import { useMenu, type MenuAction } from "./ManagementControls"
 import {
   canSignal,
+  projectTargets,
+  type ProjectOperation,
   containerCpu,
   containerPage,
   fullContainerId,
@@ -177,6 +180,7 @@ function createFeed(host: string, view: Tab, key: string) {
         if (event.type === "end") {
           generation++
           cancel = undefined
+          if (view === "Overview") availability(host, retry === "network-error" ? true : null)
           publish({ ...state, waiting: false, retryingQuery: false, error: event.value || "Session closed" })
           if (retry) {
             retries = retry === lastRetry ? retries + 1 : 1
@@ -774,7 +778,8 @@ function Dashboard({ m, points }: { m: MonitorMetrics; points: TrendPoint[] }) {
 
 type Action =
   | { kind: "terminate" | "force"; pid: number; started: string }
-  | { kind: "start" | "stop" | "restart"; id: string }
+  | { kind: ProjectOperation; id: string }
+  | { kind: "compose"; operation: ProjectOperation; project: string; service?: string; ids: string[] }
 type Pending = { action: Action; name: string; source: Source }
 type Controls = {
   ask: (action: Action, name: string) => void
@@ -809,6 +814,8 @@ function ConfirmAction({
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const { action, name } = pending
+  const kind = action.kind === "compose" ? action.operation : action.kind
+  const prompt = action.kind === "compose" ? t("Apply to these containers?") : t(actionPrompts[action.kind])
   const { redact } = usePreferences()
   useLayoutEffect(() => {
     const el = dialog.current!
@@ -819,7 +826,7 @@ function ConfirmAction({
     <dialog
       className="prompt monDialog"
       ref={dialog}
-      aria-label={t(actionPrompts[action.kind])}
+      aria-label={prompt}
       onCancel={(e) => {
         e.preventDefault()
         cancel()
@@ -827,7 +834,7 @@ function ConfirmAction({
       onKeyDown={(e) => e.stopPropagation()}
     >
       <div className="sheetTitle">
-        <strong>{t(actionPrompts[action.kind])}</strong>
+        <strong>{prompt}</strong>
         <button type="button" className="icon" aria-label={t("Close")} onClick={cancel}>
           <X />
         </button>
@@ -842,7 +849,8 @@ function ConfirmAction({
             PID {action.pid} · {action.started}
           </code>
         ) : (
-          <code>{action.id}</code>
+          action.kind === "compose" ? <code>{t(actionLabels[kind])} · {action.ids.length} {t("Containers")}</code>
+            : <code>{action.id}</code>
         )}
         {action.kind === "force" && (
           <p className="danger">{t("The process will stop immediately. Unsaved data may be lost.")}</p>
@@ -852,8 +860,8 @@ function ConfirmAction({
         <button className="border" onClick={cancel}>
           {t("Cancel")}
         </button>
-        <button className={"primary " + (action.kind === "start" ? "" : "destructive")} onClick={confirm}>
-          {t(actionLabels[action.kind])}
+        <button className={"primary " + (kind === "start" ? "" : "destructive")} onClick={confirm}>
+          {t(actionLabels[kind])}
         </button>
       </footer>
     </dialog>
@@ -962,8 +970,31 @@ function Containers({
   const [page, setPage] = useState(0)
   const [project, choose] = useState("")
   const projects = Array.from(new Set(rows.flatMap(r => r.project ? [r.project] : []))).sort()
-  const filtered = project ? rows.filter(r => r.project === project) : rows
+  const [service, selectService] = useState("")
+  const members = project ? rows.filter(r => r.project === project) : rows
+  const services = Array.from(new Set(members.flatMap(r => r.service ? [r.service] : []))).sort()
+  const filtered = service ? members.filter(r => r.service === service) : members
   const { index, pages, visible } = containerPage(filtered, page)
+  // Keep only the visible page, with no extra polling or persistent names.
+  const samples = useRef(new Map<string, { at: number; cpu?: string; memory?: string }[]>())
+  const [history, showHistory] = useState<string>()
+  useEffect(() => {
+    samples.current.clear()
+    showHistory(undefined)
+  }, [source.host, source.account, source.pin])
+  useEffect(() => {
+    const now = Date.now()
+    const items = new Set(visible.map(c => c.id))
+    for (const id of samples.current.keys()) if (!items.has(id)) samples.current.delete(id)
+    for (const c of visible) {
+      if (!fullContainerId(c.id) || c.state !== "running" || (!c.cpu && !c.memory)) continue
+      const points = samples.current.get(c.id) ?? []
+      points.unshift({ at: now, cpu: c.cpu, memory: c.memory })
+      if (points.length > 60) points.pop()
+      samples.current.set(c.id, points)
+    }
+  }, [rows, index, project, service])
+  const tracked = history ? visible.find(c => c.id === history) : undefined
   const selected = visible.find((row) => row.id === menu.id)
   const entries: MenuAction[] = []
   if (selected) {
@@ -980,6 +1011,12 @@ function Containers({
         run: () => ask({ kind, id }, name),
       })
     }
+    entries.push({
+      label: t("Resource history"),
+      icon: RotateCw,
+      disabled: !fullContainerId(id),
+      run: () => showHistory(id),
+    })
     entries.push({
       label: t("Logs"),
       icon: FileText,
@@ -999,13 +1036,40 @@ function Containers({
   if (!rows.length) return <p className="monNotice">{t("No containers on this server.")}</p>
   return (
     <>
+      {tracked && <Modal title={t("Resource history")} close={() => showHistory(undefined)}>
+        <div className="sheetBody">
+          <strong>{tracked.name}</strong>
+          <small>{t("Up to 60 recent samples while this container is visible.")}</small>
+          {!samples.current.get(tracked.id)?.length ? <p>{t("No samples yet.")}</p> :
+            <table className="monHistory"><thead><tr><th>{t("Time")}</th><th>CPU</th><th>{t("Memory")}</th></tr></thead>
+              <tbody>{samples.current.get(tracked.id)?.map((s, i) => <tr key={i}>
+                <td>{new Date(s.at).toLocaleTimeString()}</td><td>{s.cpu || "—"}</td><td>{s.memory || "—"}</td>
+              </tr>)}</tbody>
+            </table>}
+        </div>
+      </Modal>}
       {(project || projects.length > 0) && <div className="monStatus">
-        <label>Docker Compose <select value={project} onChange={e => { choose(e.target.value); setPage(0) }}>
+        <label>Docker Compose <select value={project} onChange={e => { choose(e.target.value); selectService(""); setPage(0) }}>
           <option value="">{t("All projects")}</option>
           {project && !projects.includes(project) && <option value={project}>{project}</option>}
           {projects.map(p => <option key={p} value={p}>{p}</option>)}
         </select></label>
+        {project && (service || services.length > 0) && <select aria-label={t("Compose service")} value={service}
+          onChange={e => { selectService(e.target.value); setPage(0) }}>
+          <option value="">{t("All services")}</option>
+          {service && !services.includes(service) && <option value={service}>{service}</option>}
+          {services.map(s => <option key={s}>{s}</option>)}
+        </select>}
         <small>{t("Running")} · {filtered.filter(r => r.state === "running").length} / {filtered.length}</small>
+        {project && (["start", "restart", "stop"] as const).map(operation => {
+          const targets = projectTargets(filtered, operation)
+          return <button key={operation} className="border" disabled={disabled || !targets.length}
+            onClick={() => ask({ kind: "compose", project, service: service || undefined, operation,
+              ids: targets.map(c => c.id) }, project + " · " + targets.map(c => (c.service ? c.service + " / " : "") + c.name).join(", "))}>
+            {t(actionLabels[operation])} ({targets.length})…
+          </button>
+        })}
+        {project && filtered.length > 100 && <small>{t("Select a service to limit each action to 100 containers.")}</small>}
       </div>}
       {pages > 1 && (
         <div className="monStatus">
@@ -1098,6 +1162,7 @@ function Operations({
       setNotice({ error: false, value: "Action completed." })
       refresh()
     } catch (e) {
+      if (pending.action.kind === "compose") refresh()
       setNotice({ error: true, value: redact === "none" ? String(e) : "Action failed." })
     } finally {
       setBusy(false)

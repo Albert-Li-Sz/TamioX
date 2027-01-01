@@ -1,4 +1,4 @@
-import { sample as collectSample } from "./HistoryPanel"
+import { availability, sample as collectSample } from "./HistoryPanel"
 import { memo, useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef } from "react"
 import {
   Activity as ActivityIcon,
@@ -107,8 +107,10 @@ export function useMetrics(
         const previous = samples.current.get(id)?.reading
         update(id, metric(reading, previous?.error ? undefined : previous))
       },
-      ended: (id, error) =>
-        update(id, offlineReading(samples.current.get(id)?.reading, error || "Session closed")),
+      ended: (id, error, network) => {
+        availability(id, network ? true : null)
+        update(id, offlineReading(samples.current.get(id)?.reading, error || "Session closed"))
+      },
       touch: recordConnection,
     })
     if (removed.length) {
