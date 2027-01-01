@@ -3,6 +3,10 @@ import assert from "node:assert/strict"
 import {
   otherPane,
   splitRatio,
+  splitEdge,
+  positionPane,
+  pairTerminal,
+  draggedRatio,
   ownersFor,
   selectedSessions,
   selectionRows,
@@ -132,4 +136,34 @@ test("split partners survive focus changes without claiming unrelated routes", (
   assert.equal(otherPane(split, "files-a"), undefined)
   assert.equal(otherPane(undefined, "two"), undefined)
   assert.deepEqual([-10, 20, 46.9, 100].map(splitRatio), [20, 20, 47, 80])
+})
+
+test("dragging a terminal to any workspace edge keeps its identity and size", () => {
+  const original = { first: "a", second: "b", ratio: 35, stacked: false }
+  const moved = (x, y) => positionPane(original, "b", splitEdge(x, y))
+  assert.deepEqual(moved(0.01, 0.5), { first: "b", second: "a", ratio: 65, stacked: false })
+  assert.deepEqual(moved(0.5, 0.05), { first: "b", second: "a", ratio: 65, stacked: true })
+  assert.deepEqual(moved(0.52, 0.94), { ...original, stacked: true })
+  assert.deepEqual(moved(0.93, 0.4), original)
+  assert.equal(splitEdge(0.48, 0.49), undefined)
+  assert.equal(splitEdge(1.2, 0.15), undefined)
+  assert.equal(positionPane(original, "gone", "left"), original)
+})
+
+test("switching devices replaces one split slot without duplicating another", () => {
+  const pair = { first: "a", second: "b", ratio: 60, stacked: true }
+  assert.deepEqual(pairTerminal(pair, "a", "c"), { ...pair, first: "c" })
+  assert.deepEqual(pairTerminal(pair, "b", "c"), { ...pair, second: "c" })
+  assert.equal(pairTerminal(pair, "a", "b"), pair)
+  assert.deepEqual(pairTerminal(undefined, "a", "c"), { first: "a", second: "c", ratio: 50, stacked: false })
+  assert.deepEqual(pairTerminal(pair, "c", "d"), { first: "c", second: "d", ratio: 50, stacked: false })
+})
+
+test("divider movement is relative to the grab point and remains precise", () => {
+  assert.equal(draggedRatio(58, 0, 1200), 58)
+  assert.equal(draggedRatio(50, 1, 1000), 50.1)
+  assert.equal(draggedRatio(60, -12, 600), 58)
+  assert.equal(draggedRatio(45, 0, 0), 45)
+  assert.equal(draggedRatio(50, 650, 800), 80)
+  assert.equal(draggedRatio(50, -650, 800), 20)
 })

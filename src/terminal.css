@@ -412,7 +412,13 @@ section.terminalPane {
   min-height: 0;
 }
 .terminalSlot, .terminalDeck.stacked { flex-direction: column; }
-.terminalDeck.paired { margin: 6px 12px 0; }
+.terminalDeck.paired {
+  position: relative;
+  margin: 6px 12px 0;
+  --split-blue: var(--action-blue);
+  --split-text: var(--admin-accent);
+  --split-fill: var(--admin-row);
+}
 .paired .terminalPane { margin: 0; }
 .splitLabel, .terminalTransfer {
   display: flex;
@@ -428,34 +434,174 @@ section.terminalPane {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.splitLabel > span {
-  padding: 1px 6px;
-  font-weight: 600;
-  border-radius: 6px;
-  background: var(--sunken);
+/* Leave the same 34px for the label and its gap in both orientations. */
+.splitLabel {
+  flex: none;
+  height: 30px;
+  margin-bottom: 4px;
+  padding: 0 4px;
+  gap: 6px;
+  touch-action: none;
+  cursor: grab;
 }
-.selected .splitLabel { color: var(--accent); font-weight: 600; }
-.selected .splitLabel > span { color: white; background: var(--accent); }
+.splitLabel[data-dragging="true"], .splitLabel[data-dragging="true"] * {
+  cursor: grabbing;
+}
+.paneHandle {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 4px 2px 4px 0;
+}
+.paneHandle svg.lucide {
+  stroke-width: 2;
+  color: var(--tertiary);
+}
+.splitLabel[aria-current="true"] .paneHandle { color: var(--split-text); }
+.paneDevice {
+  min-width: 0;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  background: var(--split-fill);
+  color: var(--split-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent);
+  cursor: pointer;
+}
+.paneDevice:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--split-blue) 12%, var(--split-fill));
+}
+.splitLabel[aria-current="true"] .paneDevice {
+  background: var(--split-blue);
+  color: white;
+  box-shadow: none;
+}
+.splitLabel[aria-current="true"] .paneDevice:hover {
+  background: color-mix(in srgb, var(--split-blue) 90%, black);
+}
+.paneDevice svg.lucide { width: 15px; height: 15px; }
+.paneDevice svg.lucide:last-child { width: 13px; }
+.splitLabel .icon {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  border-radius: var(--radius-xs);
+}
+.splitLabel .icon svg.lucide { width: 14px; height: 14px; }
+.splitLabel .icon:hover:not(:disabled) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+.splitPicker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.splitPicker .inline { flex-wrap: wrap; }
+.splitPicker small { font-size: 12px; }
+.splitSessions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 92px;
+  overflow: auto;
+  padding: 3px;
+}
+.splitSessions button {
+  padding: 4px 8px;
+  background: var(--admin-row);
+  color: var(--admin-accent);
+  gap: 6px;
+}
+.splitSessions bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.splitSessions button:hover:not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+.splitSessions button span { font-variant-numeric: tabular-nums; }
+.panePreview {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--split-blue) 12%, transparent);
+  box-shadow: inset 0 0 0 2px var(--split-blue);
+}
+.panePreview[data-edge="left"] { inset: 0 auto 0 0; }
+.panePreview[data-edge="right"] { inset: 0 0 0 auto; }
+.panePreview[data-edge="top"] { inset: 0 0 auto; }
+.panePreview[data-edge="bottom"] { inset: auto 0 0; }
 .paired .terminalPane .termSurface { border: 1px solid transparent; }
 .paired .selected .termSurface { border-color: var(--accent); }
 .terminalDivider {
+  position: relative;
   flex: 0 0 12px;
   order: 1;
   display: grid;
   place-items: center;
   cursor: col-resize;
   touch-action: none;
+  z-index: 3;
+  color: var(--secondary);
 }
-.terminalDivider::after {
+.terminalDivider::before {
   content: "";
-  width: 3px;
+  position: absolute;
+  width: 1px;
+  height: calc(100% - 20px);
+  background: color-mix(in srgb, var(--tertiary) 28%, transparent);
+}
+.terminalDivider > svg.lucide {
+  position: relative;
+  pointer-events: none;
+  width: 12px;
   height: 36px;
-  background: var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
+  stroke-width: 2.5;
+  background: var(--admin-surface);
+  box-shadow: inset 0 0 0 1px var(--admin-line);
 }
 .stacked .terminalDivider { cursor: row-resize; }
-.stacked .terminalDivider::after { width: 36px; height: 3px; }
-.terminalDivider:is(:hover,:focus-visible,:active)::after { background: var(--accent); }
+.stacked .terminalDivider::before { width: calc(100% - 20px); height: 1px; }
+.stacked .terminalDivider > svg.lucide { width: 36px; height: 12px; }
+.terminalDivider:is(:hover, :focus-visible, [data-resizing="true"])::before {
+  background: var(--split-blue);
+}
+.terminalDivider:is(:hover, :focus-visible, [data-resizing="true"]) > svg {
+  background: var(--split-blue);
+  color: white;
+  box-shadow: none;
+}
+.terminalDivider:focus-visible { outline: none; }
+.terminalDivider:focus-visible > svg {
+  outline: 2px solid var(--split-text);
+  outline-offset: 2px;
+}
+.paneRatio {
+  position: absolute;
+  bottom: calc(50% + 26px);
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+  pointer-events: none;
+  color: white;
+  background: var(--split-blue);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.stacked .paneRatio { bottom: calc(50% + 12px); }
+@media (prefers-reduced-motion: no-preference) {
+  .terminalDivider > svg, .paneDevice {
+    transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+  }
+}
 .terminalTransfer {
   padding: 7px;
   background: var(--surface);

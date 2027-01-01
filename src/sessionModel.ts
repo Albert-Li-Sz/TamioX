@@ -207,3 +207,35 @@ export function otherPane(split: Split | undefined, page: string) {
   if (page === split?.first) return split.second
   if (page === split?.second) return split.first
 }
+
+export type SplitEdge = "left" | "right" | "top" | "bottom"
+
+// Distances are relative to the workspace so all four edges remain reachable in a wide window.
+export function splitEdge(x: number, y: number): SplitEdge | undefined {
+  if (x < 0 || x > 1 || y < 0 || y > 1) return
+  const closest = Math.min(x, 1 - x, y, 1 - y)
+  if (closest > 0.38) return
+  if (closest === x) return "left"
+  if (closest === 1 - x) return "right"
+  return closest === y ? "top" : "bottom"
+}
+
+export function positionPane(pair: Split, id: string, edge?: SplitEdge): Split {
+  const other = otherPane(pair, id)
+  if (!edge || !other) return pair
+  const first = edge === "left" || edge === "top" ? id : other
+  const stacked = edge === "top" || edge === "bottom"
+  if (pair.first === first) return { ...pair, stacked }
+  return { first, second: pair.first, stacked, ratio: 100 - pair.ratio }
+}
+
+export function pairTerminal(pair: Split | undefined, from: string, next: string): Split {
+  if (!pair || !otherPane(pair, from)) return { first: from, second: next, stacked: false, ratio: 50 }
+  if (pair.first === next || pair.second === next) return pair
+  return pair.first === from ? { ...pair, first: next } : { ...pair, second: next }
+}
+
+export function draggedRatio(start: number, delta: number, available: number) {
+  if (available <= 0) return start
+  return Math.min(80, Math.max(20, start + (100 * delta) / available))
+}

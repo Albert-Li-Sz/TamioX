@@ -66,6 +66,7 @@ import {
   recentAfterClose,
   reconnectable,
   otherPane,
+  pairTerminal,
   type Split,
   type Owner,
   type RouteKind,
@@ -165,6 +166,8 @@ function App() {
   const owner = useMemo(() => owners.find((o) => o.routes.some((r) => r.id === page)), [owners, page])
   const [split, setSplit] = useState<Split>()
   const [splitting, setSplitting] = useState(false)
+  const activePage = useRef(page)
+  activePage.current = page
   const partner = otherPane(split, page)
   const visibleSplit = partner && shells.some((s) => s.id === partner) ? split : undefined
   const selectedShell = useMemo(() => shells.find((s) => s.id === page), [shells, page])
@@ -320,6 +323,7 @@ function App() {
   }, [])
 
   function go(next: string) {
+    setSplitting(false)
     if (mainPlaces.includes(next)) lastPlace.current = next
     else setRecent((old) => [next, ...old.filter((id) => id !== next)])
     if (next === "identity") setIdentityVisited(true)
@@ -476,6 +480,8 @@ function App() {
       splitFrom,
     }: { splitFrom?: string; force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
   ) {
+    // Verification can finish after the requesting pane has been closed or left.
+    if (splitFrom && activePage.current !== splitFrom) return
     const routed = h && selected ? routedHost(h, selected) : h
     const id = crypto.randomUUID()
     const binding = routed
@@ -499,7 +505,7 @@ function App() {
       directory,
     }
     setShells((old) => [...old, next])
-    if (splitFrom) setSplit({ first: splitFrom, second: id, stacked: false, ratio: 50 })
+    if (splitFrom) setSplit((old) => pairTerminal(old, splitFrom, id))
     if (!h || splitFrom || force || getPreferences().openSession) go(id)
   }
   function showFiles(h: Host, selected?: Protocol) {
@@ -1124,6 +1130,7 @@ function App() {
         )}
         <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
           <TerminalDeck shells={shells} page={page} split={visibleSplit} update={setSplit} focus={go}
+            switchDevice={(id) => { go(id); setSplitting(true) }}
             label={terminalLabel} close={(id) => void closeSessions([id])}>
             {(s, shown) => (
             <TerminalPane
@@ -1150,17 +1157,34 @@ function App() {
         </Suspense>
         {splitting && selectedShell && owner && (
           <SourcePicker
+            title={visibleSplit ? t("Switch device") + " · " + (page === visibleSplit.first ? 1 : 2) : undefined}
             hosts={hosts.filter((h) => protocolsForCategory(h, "terminal").length)}
             close={() => setSplitting(false)}
             shortcuts={
-              <div className="inline">
-                {selectedShell.host && <button className="border" disabled={!canReconnect(selectedShell)}
-                  onClick={() => { setSplitting(false); duplicateShell(owner, page, page) }}>
-                  {t("Same server")}
-                </button>}
-                <button className="border" onClick={() => { setSplitting(false); shell(undefined, { splitFrom: page }) }}>
-                  {t("Local Terminal")}
-                </button>
+              <div className="splitPicker">
+                {visibleSplit && <small>{t("The current session stays open in the sidebar.")}</small>}
+                {shells.some((s) => s.id !== page && s.id !== partner && states[s.id] !== "ended") && (
+                  <div className="splitSessions" role="group" aria-label={t("Open sessions")}>
+                    <small>{t("Open sessions")}</small>
+                    {shells.map((s, i) => s.id !== page && s.id !== partner && states[s.id] !== "ended" && (
+                      <button key={s.id} title={terminalLabel(s)} onClick={() => {
+                        setSplit((old) => pairTerminal(old, page, s.id))
+                        go(s.id)
+                      }}>
+                        <span>{i + 1}</span><bdi>{terminalLabel(s)}</bdi>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="inline">
+                  {selectedShell.host && <button className="border" disabled={!canReconnect(selectedShell)}
+                    onClick={() => { setSplitting(false); duplicateShell(owner, page, page) }}>
+                    {t("Same server")}
+                  </button>}
+                  <button className="border" onClick={() => { setSplitting(false); shell(undefined, { splitFrom: page }) }}>
+                    {t("Local Terminal")}
+                  </button>
+                </div>
               </div>
             }
             choose={(id) => {

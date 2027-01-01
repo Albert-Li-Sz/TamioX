@@ -70,8 +70,18 @@ installed version under **Settings → About** before trying again.
 ## Terminal shortcuts
 
 Use **Split terminal** to open a second shell on the same server, a different
-server or this computer. Switch between columns and rows, drag the divider
-or double-click it to reset the ratio. Exiting split view keeps both sessions.
+server or this computer. The two terminals start side by side. Exiting split
+view keeps both sessions open.
+
+- Drag a pane header to any edge of the workspace. The blue preview shows where
+  the pane will land. Drop it to switch between rows and columns or swap panes.
+  Press Escape or drop in the center to cancel.
+- Click the blue device selector to switch servers or pick an open session.
+  The previous session stays in the sidebar.
+- Drag the divider to see the proportions as you resize. Each pane keeps at
+  least 20% of the space. Double-click to reset to equal sizes or focus the
+  divider and use the arrow keys.
+
 On Windows and Linux, Ctrl+C copies a selection and sends an interrupt when
 nothing is selected. On macOS, use Command+C to copy.
 

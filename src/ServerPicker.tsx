@@ -33,7 +33,9 @@ export function SourcePicker({
   close,
   choose,
   shortcuts,
+  title,
 }: {
+  title?: string
   shortcuts?: React.ReactNode
   hosts: Host[]
   close: () => void
@@ -51,7 +53,7 @@ export function SourcePicker({
   )
   const target = visible.find((host) => host.id === selected) ?? visible[0]
   return (
-    <Modal title={t("Select a server")} wide close={close}>
+    <Modal title={title ?? t("Select a server")} wide close={close}>
       <div className="managementPicker fb-picker">
         {shortcuts}
         <GroupSelect hosts={hosts} value={scope} change={(g) => { setScope(g); setQuery(""); select(undefined) }} />

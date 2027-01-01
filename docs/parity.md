@@ -40,7 +40,7 @@ TamioX 另提供独立的 [MCP 审计页](guide.zh-CN.md#mcp-审计)，可按任
 
 终端渲染使用 xterm.js。与 Ghostty 的字体塑形、键盘协议和回滚内存计量有差别。回滚按单元格、组合字符及扩展属性计量，未计入 JavaScript 对象开销。随包提供 JetBrains Mono，外部字体和滚轮行为受 WebView 限制。OSC 52 写入只接受不超过 1 MiB 的 UTF-8 文本。
 
-[图片渲染](../src/terminalImages.ts)支持 SIXEL、iTerm 和[Kitty 直传](../src/terminalKitty.ts)。Kitty 支持压缩分块、PNG、RGB、RGBA、8 位和 16 位索引色、[动画](../src/terminalImageFrames.ts)、[Unicode 占位和相对布局](../src/terminalImageCells.ts)。每图最多 128 帧，相对布局最多 8 层。不接受本机文件、临时文件或共享内存。主屏和备用屏分别计算缓存，设为 0 可停用。原版桌面交互中未发现分屏或应用退出后恢复远程进程的入口。
+[图片渲染](../src/terminalImages.ts)支持 SIXEL、iTerm 和[Kitty 直传](../src/terminalKitty.ts)。Kitty 支持压缩分块、PNG、RGB、RGBA、8 位和 16 位索引色、[动画](../src/terminalImageFrames.ts)、[Unicode 占位和相对布局](../src/terminalImageCells.ts)。每图最多 128 帧，相对布局最多 8 层。不接受本机文件、临时文件或共享内存。主屏和备用屏分别计算缓存，设为 0 可停用。[双终端](../src/TerminalDeck.tsx)支持拖动标题切换布局、调节比例及按窗格切换设备。退出分屏后两个会话仍可用。应用退出后不会自动恢复远程进程。
 
 ## 服务器、身份和连接
 
