@@ -14,7 +14,7 @@ TamioX 将终端、文件、桌面、监控、端口转发和 MCP 审计放进�
 
 ## 功能概览
 
-- **终端** 支持 SSH、Telnet 和串口。SSH 与 SFTP 共用一套主机配置。
+- **终端** 支持 SSH、Telnet 和串口，可拖拽切换左右或上下分屏。SSH 与 SFTP 共用一套主机配置，支持通过 lrzsz 快速上传和下载文件。
 - **文件** 支持 SFTP、FTP、SMB、WebDAV 和 NFS，文件会话只进入文件管理器。
 - **桌面** 支持 VNC 和 RDP，桌面会话只进入桌面窗口。
 - **监控** 使用 SSH 采集系统信息，并在主机卡片显示 CPU、内存和磁盘状态。
@@ -23,13 +23,13 @@ TamioX 将终端、文件、桌面、监控、端口转发和 MCP 审计放进�
 
 ## 直接下载
 
-以下链接指向 v0.8.3 Release 的安装包。发布清单同时提供 SHA-256 和独立 Ed25519 签名。
+以下链接指向 v0.9.0 Release 的安装包。发布清单同时提供 SHA-256 和独立 Ed25519 签名。
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_x64_en-US.msi) |
-| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_aarch64.dmg) |
-| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_amd64.deb) |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.deb) |
 
 ## 开发、测试与打包
 

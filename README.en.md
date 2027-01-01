@@ -14,7 +14,7 @@ TamioX puts terminals, files, desktops, monitoring, port forwarding and MCP audi
 
 ## Capabilities
 
-- **Terminal** SSH, Telnet and serial. SSH and SFTP share one host profile.
+- **Terminal** Connect over SSH, Telnet or serial. Drag two terminals into rows or columns. SSH and SFTP share one host profile, and SSH supports quick file transfers with lrzsz.
 - **Files** SFTP, FTP, SMB, WebDAV and NFS. File sessions open only the file manager.
 - **Desktop** VNC and RDP. Desktop sessions open only the desktop window.
 - **Monitoring** SSH system information with CPU, memory and disk status on host cards.
@@ -23,13 +23,13 @@ TamioX puts terminals, files, desktops, monitoring, port forwarding and MCP audi
 
 ## Direct downloads
 
-These links point to the v0.8.3 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
+These links point to the v0.9.0 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
 
 | Platform | Package |
 | --- | --- |
-| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_x64_en-US.msi) |
-| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_aarch64.dmg) |
-| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.8.3/TamioX_0.8.3_amd64.deb) |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.deb) |
 
 ## Development, testing and packaging
 
