@@ -139,11 +139,11 @@ async fn edit(
 }
 #[tauri::command]
 async fn probe(app: AppHandle, host: String) -> Reply<String> {
-    blocking(move || snapshot(&app)?.login(&host)?.probe()).await
+    blocking(move || snapshot(&app)?.ssh_login(&host)?.probe()).await
 }
 #[tauri::command]
 async fn inspect(app: AppHandle, host: String, view: String) -> Reply<String> {
-    blocking(move || ssh::inspect(&snapshot(&app)?.login(&host)?.connect()?, &view)).await
+    blocking(move || ssh::inspect(&snapshot(&app)?.ssh_login(&host)?.connect()?, &view)).await
 }
 #[tauri::command]
 async fn resolve_region(address: String) -> Reply<String> {
@@ -230,17 +230,17 @@ fn terminal(
                 .catalog
                 .snippets
                 .iter()
-                .find(|s| !skip_startup.unwrap_or(false) && s.id == login.host.startup)
+                .find(|s| {
+                    login.host.protocol == store::Protocol::Ssh
+                        && !skip_startup.unwrap_or(false)
+                        && s.id == login.host.startup
+                })
                 .map(|s| s.code.clone())
                 .unwrap_or_default();
             drop(vault);
             if login.host.protocol == store::Protocol::Ssh {
                 session::remote_with_options(login, startup, directory, cols, rows, rx, events)
             } else {
-                ensure!(
-                    startup.is_empty(),
-                    "Startup snippets are available for SSH sessions only."
-                );
                 ensure!(
                     directory.is_none(),
                     "Remote folders are available for SSH sessions only."

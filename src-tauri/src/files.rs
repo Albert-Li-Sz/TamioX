@@ -531,7 +531,6 @@ fn generic_replace_tree(
     let staging = generic_temporary_sibling(to, target, "staging")?;
     to.mkdir(&staging)?;
     let staged_item = staging.join("content");
-    let previous_item = staging.join("previous");
     if let Err(error) = generic_copy_tree(from, to, source, &staged_item, entry, report) {
         cleanup_generic_path(to, &staging);
         return Err(error);
@@ -547,58 +546,7 @@ fn generic_replace_tree(
             return Err(error);
         }
     }
-    let current_target = match to.lookup(target) {
-        Ok(current) => current,
-        Err(error) => {
-            cleanup_generic_path(to, &staging);
-            return Err(error);
-        }
-    };
-    if current_target.as_ref() != Some(expected_target) {
-        cleanup_generic_path(to, &staging);
-        bail!("Destination changed, refresh and try again");
-    }
-    if let Err(error) = to.rename(target, &previous_item) {
-        cleanup_generic_path(to, &staging);
-        return Err(error);
-    }
-    if !matches!(
-        to.lookup(&previous_item),
-        Ok(Some(ref current)) if current == expected_target
-    ) {
-        if let Err(restore_error) = to.rename(&previous_item, target) {
-            bail!(
-                "Destination changed while replacing it; the previous item remains at {} ({restore_error})",
-                previous_item.display()
-            );
-        }
-        cleanup_generic_path(to, &staging);
-        bail!("Destination changed, refresh and try again");
-    }
-    if let Err(error) = to.rename(&staged_item, target) {
-        if let Err(restore_error) = to.rename(&previous_item, target) {
-            bail!(
-                "Could not install the new file ({error}); the previous file remains at {} ({restore_error})",
-                previous_item.display()
-            );
-        }
-        cleanup_generic_path(to, &staging);
-        return Err(error);
-    }
-    let cleanup = to.lookup(&staging).and_then(|item| {
-        if let Some(item) = item {
-            generic_remove_tree(to, &staging, &item)
-        } else {
-            Ok(())
-        }
-    });
-    cleanup.with_context(|| {
-        format!(
-            "New file installed; previous file remains at {}",
-            previous_item.display()
-        )
-    })?;
-    Ok(())
+    install_replacement(to, &staging, &staged_item, target, expected_target)
 }
 
 fn generic_replace_rename(
@@ -607,53 +555,70 @@ fn generic_replace_rename(
     target: &Path,
     expected_target: &Entry,
 ) -> Result<()> {
-    ensure!(
-        side.lookup(target)?.as_ref() == Some(expected_target),
-        "Destination changed, refresh and try again"
-    );
     let staging = generic_temporary_sibling(side, target, "staging")?;
     side.mkdir(&staging)?;
-    let previous = staging.join("previous");
-    if let Err(error) = side.rename(target, &previous) {
-        cleanup_generic_path(side, &staging);
-        return Err(error);
-    }
-    if !matches!(
-        side.lookup(&previous),
-        Ok(Some(ref current)) if current == expected_target
-    ) {
+    install_replacement(side, &staging, source, target, expected_target)
+}
+
+fn install_replacement(
+    side: &GenericPane,
+    staging: &Path,
+    source: &Path,
+    target: &Path,
+    expected: &Entry,
+) -> Result<()> {
+    // Keep the basename unchanged. Remote version stamps and hidden flags can
+    // depend on it, and the old name may itself be "content".
+    let park = || -> Result<PathBuf> {
+        let directory = staging.join("previous");
+        let previous = directory.join(target.file_name().context("Missing filename")?);
+        side.mkdir(&directory)?;
+        ensure!(
+            side.lookup(target)?.as_ref() == Some(expected),
+            "Destination changed, refresh and try again"
+        );
+        side.rename(target, &previous)?;
+        Ok(previous)
+    };
+    let previous = match park() {
+        Ok(previous) => previous,
+        Err(error) => {
+            cleanup_generic_path(side, staging);
+            return Err(error);
+        }
+    };
+    let install = || -> Result<()> {
+        ensure!(
+            side.lookup(&previous)?.as_ref() == Some(expected),
+            "Destination changed, refresh and try again"
+        );
+        side.rename(source, target)
+    };
+    if let Err(error) = install() {
         if let Err(restore_error) = side.rename(&previous, target) {
+            // Never remove staging if it holds the only surviving original.
             bail!(
-                "Destination changed while replacing it; the previous item remains at {} ({restore_error})",
+                "Replacement failed. Recover the previous item from the path below.\n{}\n{error}\n{restore_error}",
                 previous.display()
             );
         }
-        cleanup_generic_path(side, &staging);
-        bail!("Destination changed, refresh and try again");
-    }
-    if let Err(error) = side.rename(source, target) {
-        if let Err(restore_error) = side.rename(&previous, target) {
-            bail!(
-                "Could not move the new item ({error}); the previous item remains at {} ({restore_error})",
-                previous.display()
-            );
-        }
-        cleanup_generic_path(side, &staging);
+        cleanup_generic_path(side, staging);
         return Err(error);
     }
-    let cleanup = side.lookup(&staging).and_then(|item| {
-        if let Some(item) = item {
-            generic_remove_tree(side, &staging, &item)
-        } else {
-            Ok(())
-        }
-    });
-    cleanup.with_context(|| {
-        format!(
-            "Item moved; previous item remains at {}",
-            previous.display()
-        )
-    })
+    side.lookup(staging)
+        .and_then(|item| {
+            if let Some(item) = item {
+                generic_remove_tree(side, staging, &item)
+            } else {
+                Ok(())
+            }
+        })
+        .with_context(|| {
+            format!(
+                "Replacement completed. Check the temporary folder below.\n{}",
+                staging.display()
+            )
+        })
 }
 
 fn generic_copy_tree(

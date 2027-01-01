@@ -25,6 +25,7 @@ import {
   metric,
   endpoint,
   protocolNames,
+  terminalProtocols,
   protocolsForCategory,
   type Catalog,
   type Host,
@@ -130,6 +131,7 @@ export function useMetrics(
     // A removed identity has no stream to report the error to its card.
     if (poll && !background) {
       for (const host of catalog.hosts) {
+        if (!enabledProtocols(host).includes("ssh")) continue
         const sshHost = hostForProtocol(host, "ssh")
         if (!targets.has(host.id) && sshHost.auth !== "pending" && catalog.known[endpoint(sshHost)]) {
           visible[host.id] = { error: t("Set up login") }
@@ -332,15 +334,18 @@ function Inspector({
   fileSpace?: FileSpaceSample
   region?: string
 }) {
-  const [tab, setTab] = useState<Tab>(homePosition.tab)
+  const canMonitor = protocolsForCategory(host, "monitor").length > 0
+  const [selectedTab, setTab] = useState<Tab>(homePosition.tab)
+  const tab = canMonitor || selectedTab === "Activity" ? selectedTab : "Overview"
+  const selectedHost = tab === "Processes" || tab === "Containers" ? hostForProtocol(host, "ssh") : host
   const { redact } = usePreferences()
   const name = displayName(host, redact)
   const flag = redact === "none" && countryFlag(region ?? host.region ?? "")
-  const displayProtocol = host.protocol ?? "ssh"
+  const displayProtocol = selectedHost.protocol ?? "ssh"
   const verified =
-    host.auth !== "pending" &&
-    (displayProtocol !== "ssh" || !!catalog.known[endpoint(host)])
-  const missing = loginMissing(host, catalog.identities)
+    selectedHost.auth !== "pending" &&
+    (displayProtocol !== "ssh" || !!catalog.known[endpoint(selectedHost)])
+  const missing = loginMissing(selectedHost, catalog.identities)
   const fileStat =
     fileProtocols.has(displayProtocol) && displayProtocol !== "ssh"
       ? fileSpaceMetric(fileSpace) || (fileSpace?.error ? { error: "File capacity query failed" } : undefined)
@@ -357,7 +362,7 @@ function Inspector({
         </button>
       </div>
       <SlidingSegments aria-label={t("Monitor")}>
-        {tabs.map((v) => (
+        {tabs.filter((v) => canMonitor || v === "Overview" || v === "Activity").map((v) => (
           <button
             className={v === tab ? "active" : ""}
             aria-pressed={v === tab}
@@ -373,12 +378,12 @@ function Inspector({
       </SlidingSegments>
       <div
         className="inspectBody"
-        key={JSON.stringify([tab, host.id, displayProtocol, endpoint(host), catalog.known[endpoint(host)]])}
+        key={JSON.stringify([tab, host.id, displayProtocol, endpoint(selectedHost), catalog.known[endpoint(selectedHost)]])}
       >
         {tab === "Activity" ? (
           <Activity host={host.id} catalog={catalog} />
         ) : !verified || missing ? (
-          <LoginButton host={host} act={act} edit={missing ? edit : undefined} />
+          <LoginButton host={selectedHost} act={act} edit={missing ? () => edit(host) : undefined} />
         ) : desktopProtocols.has(displayProtocol) ? (
           <button className="border cardWorkspaceAction" onClick={() => act.desktop(host)}>
             <MonitorIcon />
@@ -397,30 +402,36 @@ function Inspector({
         ) : displayProtocol !== "ssh" ? (
           <p className="managementStatus muted">{t("This host has no source data for the selected protocol.")}</p>
         ) : poll ? (
-          <MonitorPanel host={host} tab={tab} onContainer={act.container} background={stat} />
+          <MonitorPanel host={selectedHost} tab={tab} onContainer={act.container} background={stat} />
         ) : (
           <p className="muted">{t("Live status is off in Settings.")}</p>
         )}
       </div>
       <div className="inline managementInspectorTools">
-        <button className="border" onClick={() => act.files(host)}>
-          <Folder />
-          {t("Files")}
-        </button>
+        {protocolsForCategory(host, "files").length > 0 && (
+          <button className="border" onClick={() => act.files(host)}>
+            <Folder />
+            {t("Files")}
+          </button>
+        )}
         {protocolsForCategory(host, "desktop").length > 0 && (
           <button className="border" onClick={() => act.desktop(host)}>
             <MonitorIcon />
             {t("Desktop")}
           </button>
         )}
-        <button className="border" onClick={() => act.monitor(host)}>
-          <ActivityIcon />
-          {t("Monitor")}
-        </button>
-        <button className="primary" onClick={() => act.open(host)}>
-          <Terminal />
-          {t("Terminal")}
-        </button>
+        {canMonitor && (
+          <button className="border" onClick={() => act.monitor(host)}>
+            <ActivityIcon />
+            {t("Monitor")}
+          </button>
+        )}
+        {protocolsForCategory(host, "terminal").length > 0 && (
+          <button className="primary" onClick={() => act.terminal(host)}>
+            <Terminal />
+            {t("Terminal")}
+          </button>
+        )}
       </div>
     </aside>
   )
@@ -558,9 +569,7 @@ function useCardWindow(count: number) {
       const width = cards.getBoundingClientRect().width
       if (!width) return
       const nextColumns = cardColumns(width)
-      const maxTop = Math.max(0, cards.scrollHeight - grid.clientHeight)
-      const restoredTop = Math.min(Math.max(0, homePosition.top), maxTop)
-      if (grid.scrollTop !== restoredTop) grid.scrollTop = restoredTop
+      // Restore once on mount. A scroll event already carries the new position.
       let top = Math.max(0, grid.scrollTop)
       const changed = !!columns && columns !== nextColumns
       if (changed) {
@@ -705,7 +714,7 @@ export function Home(props: HomeProps) {
                     )}
                     {m?.os && <SystemBadge metric={m} />}
                     <span className="grow" />
-                    {displayProtocol === "ssh" ? (
+                    {terminalProtocols.has(displayProtocol) ? (
                       <button
                         className="icon"
                         title={t("Open Terminal")}

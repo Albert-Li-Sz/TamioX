@@ -40,6 +40,8 @@ import { hostPort, relativeTime, rowTarget, ruleForCommand, serverColumns, serve
 import { forwardLabel } from "./forwardModel"
 import {
   countryFlag,
+  categoriesFor,
+  categoryNames,
   enabledProtocols,
   kinds,
   pct,
@@ -170,18 +172,6 @@ function HiddenDetail({ label, length }: { label: string; length: number }) {
       className="serverMask"
       style={{ width: Math.max(4, Math.min(length, 36)) + "ch" }}
     />
-  )
-}
-
-function ServerAddress({ address }: { address: string }) {
-  if (address.length <= 16) return <>{address}</>
-  const characters = Array.from(address)
-  // Keep the domain suffix or final IPv6 segments readable when the middle is clipped.
-  return (
-    <span className="serverEndpoint">
-      <span>{characters.slice(0, -8).join("")}</span>
-      <span>{characters.slice(-8).join("")}</span>
-    </span>
   )
 }
 
@@ -347,7 +337,7 @@ function ServerList(props: ManageProps) {
                     </td>
                     <td className="serverAddress" title={addressDetail} aria-label={address}>
                       {redact === "none"
-                        ? <ServerAddress address={address} />
+                        ? <span className="serverEndpoint">{address}</span>
                         : <HiddenDetail label={address} length={h.address.length} />}
                     </td>
                     <td className="serverIdentity" hidden={!columns.identity} title={identity}>{identity}</td>
@@ -368,15 +358,11 @@ function ServerList(props: ManageProps) {
                     </td>
                     <td className="serverTools">
                       <div className="actions" onClick={(e) => e.stopPropagation()}>
-                        <button tabIndex={-1} className="border" onClick={() => act.files(h)}>
-                          {t("Files")}
-                        </button>
-                        <button tabIndex={-1} className="border" onClick={() => act.monitor(h)}>
-                          {t("Monitor")}
-                        </button>
-                        <button tabIndex={-1} className="border" onClick={() => act.open(h)}>
-                          {t("Terminal")}
-                        </button>
+                        {categoriesFor(h).map((category) => (
+                          <button key={category} tabIndex={-1} className="border" onClick={() => act[category](h)}>
+                            {t(categoryNames[category])}
+                          </button>
+                        ))}
                       </div>
                     </td>
                   </tr>

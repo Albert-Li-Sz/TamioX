@@ -19,13 +19,14 @@ import { Modal } from "./EditorFrame"
 import { sshCommand, forwardCommand } from "./editorCommands"
 import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
 import { hostPort, matchesHost, selectedRange, toggleVisible } from "./managementModel"
-import type { Host, Forward } from "./model"
+import { hostForProtocol, protocolsForCategory, type Host, type Forward } from "./model"
 import type { MonitorProps } from "./Monitor"
 
 type MenuEvent = MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>
 
 export interface ServerActions {
   open: (host: Host) => void
+  terminal: (host: Host) => void
   files: (host: Host) => void
   desktop: (host: Host) => void
   monitor: (host: Host) => void
@@ -281,13 +282,20 @@ export function useHostSelection(hosts: Host[], { act, selected, select }: HostS
   }
 
   const entries: MenuAction[] = [
-    { label: t("Open Terminals"), icon: Terminal, run: () => act.openMany(chosen) },
+    ...(chosen.every((h) => protocolsForCategory(h, "terminal").length)
+      ? [{ label: t("Open Terminals"), icon: Terminal, run: () => act.openMany(chosen) }] : []),
     {
       label: t("Copy Addresses"),
       icon: Copy,
       run: () => void clipboard.copy(chosen.map((h) => h.address).join("\n")),
     },
-    { label: t("Copy SSH Commands"), icon: CodeXml, run: () => void clipboard.copySSH(chosen) },
+    ...(chosen.every((h) => protocolsForCategory(h, "monitor").length)
+      ? [{
+          label: t("Copy SSH Commands"),
+          icon: CodeXml,
+          run: () => void clipboard.copySSH(chosen.map((h) => hostForProtocol(h, "ssh"))),
+        }]
+      : []),
     { label: t("Delete"), danger: true, icon: Trash2, run: () => act.removeMany(chosen) },
     { label: t("Deselect All"), icon: X, run: () => select([]) },
   ]
@@ -401,10 +409,11 @@ export function TerminalPicker({
   close: () => void
 }) {
   const [selected, setSelected] = useState(new Set<string>())
-  const chosen = hosts.filter((h) => selected.has(h.id))
+  const available = hosts.filter((h) => protocolsForCategory(h, "terminal").length)
+  const chosen = available.filter((h) => selected.has(h.id))
   return (
     <Modal title={t("Open Terminals")} wide close={close}>
-      <ServerChoices hosts={hosts} selected={selected} setSelected={setSelected} terminal />
+      <ServerChoices hosts={available} selected={selected} setSelected={setSelected} terminal />
       <footer>
         <span className="grow">{t("{count} selected").replace("{count}", String(chosen.length))}</span>
         <button className="border" onClick={close}>

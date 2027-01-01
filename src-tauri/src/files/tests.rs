@@ -284,6 +284,65 @@ fn generic_replace_preserves_the_previous_file_when_copy_is_cancelled() -> Resul
 }
 
 #[test]
+fn replace_unmodified_file() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root_path = root.path().canonicalize()?;
+    let source_dir = root_path.join("source");
+    let target_dir = root_path.join("target");
+    fs::create_dir(&source_dir)?;
+    fs::create_dir(&target_dir)?;
+    let source_path = source_dir.join("file.txt");
+    let target_path = target_dir.join("file.txt");
+    fs::write(&source_path, b"new contents")?;
+    fs::write(&target_path, b"previous contents")?;
+    let source = GenericPane::Local { path: source_dir };
+    let target = GenericPane::Local {
+        path: target_dir.clone(),
+    };
+    let entry = source.entry(&source_path)?;
+    let expected_target = target.entry(&target_path)?;
+    fn report(_: Pulse<'_>) -> Result<()> {
+        Ok(())
+    }
+    let mut report = report;
+    generic_replace_tree(
+        &source,
+        &target,
+        &source_path,
+        &target_path,
+        &entry,
+        &expected_target,
+        &mut report,
+    )?;
+    assert_eq!(fs::read(target_path)?, b"new contents");
+    assert_eq!(fs::read_dir(target_dir)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn move_over_unmodified_file() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root_path = root.path().canonicalize()?;
+    let source_dir = root_path.join("source");
+    let target_dir = root_path.join("target");
+    fs::create_dir(&source_dir)?;
+    fs::create_dir(&target_dir)?;
+    let source_path = source_dir.join("file.txt");
+    let target_path = target_dir.join("file.txt");
+    fs::write(&source_path, b"new contents")?;
+    fs::write(&target_path, b"previous contents")?;
+    let target = GenericPane::Local {
+        path: target_dir.clone(),
+    };
+    let expected_target = target.entry(&target_path)?;
+    generic_replace_rename(&target, &source_path, &target_path, &expected_target)?;
+    assert!(!source_path.exists());
+    assert_eq!(fs::read(target_path)?, b"new contents");
+    assert_eq!(fs::read_dir(target_dir)?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn generic_replace_keeps_a_destination_changed_after_review() -> Result<()> {
     let root = tempfile::tempdir()?;
     let root_path = root.path().canonicalize()?;

@@ -1081,7 +1081,8 @@ impl Document {
             }
             let (auth, identity, credential) =
                 login_value.unwrap_or((Auth::Pending, String::new(), None));
-            let mut routed = host.clone();
+            // Each edit replaces the complete record, including the preceding routes.
+            let mut routed = vault.host(&host.id)?.clone();
             if let Some(connection) = routed
                 .connections
                 .iter_mut()

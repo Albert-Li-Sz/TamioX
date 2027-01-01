@@ -322,6 +322,51 @@ mod tests {
     use crate::store::{HostConnection, Protocol};
 
     #[test]
+    fn secondary_sftp_initial_listing() -> Result<()> {
+        let mut vault = Vault::default();
+        let mut host = Host {
+            id: uuid::Uuid::new_v4().to_string(),
+            address: "files.example".into(),
+            username: "user".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh],
+            auth: Auth::None,
+            ..Default::default()
+        };
+        host.normalize_connections();
+        let selected = host.for_protocol(Protocol::Ssh);
+        let fingerprint = crate::keys::fingerprint(b"fixture");
+        vault
+            .catalog
+            .known
+            .insert(selected.endpoint(), fingerprint.clone());
+        let binding = Binding {
+            host: host.id.clone(),
+            endpoint: selected.endpoint(),
+            username: selected.username.clone(),
+            fingerprint,
+            session: None,
+            account: None,
+            protocol: None,
+        };
+        let mut location = Location {
+            host: Some(host.id.clone()),
+            binding: Some(binding),
+            path: String::new(),
+            protocol: Some(Protocol::Ssh),
+        };
+        vault.catalog.hosts.push(host);
+        let browsers = Browsers::default();
+        let remote = browsers.authorize(Some(&vault), &location, true)?.unwrap();
+        assert_eq!(remote.login.host.protocol, Protocol::Ssh);
+        // The UI must specify SSH when its binding differs from the default route.
+        location.protocol = None;
+        assert!(browsers.authorize(Some(&vault), &location, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn secondary_protocol_binding_matches_its_enabled_profile() {
         let mut host = Host {
             id: "11111111-1111-4111-8111-111111111111".into(),

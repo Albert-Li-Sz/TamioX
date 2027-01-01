@@ -170,6 +170,23 @@ impl Host {
         protocols
     }
 
+    // Local proxy and agent permissions belong to the SSH endpoint even if
+    // another protocol is the default action for this device.
+    fn ssh_or_default(&self) -> std::borrow::Cow<'_, Self> {
+        if self.protocol != Protocol::Ssh && self.enabled_protocols().contains(&Protocol::Ssh) {
+            std::borrow::Cow::Owned(self.for_protocol(Protocol::Ssh))
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
+    fn uses_identity(&self, id: &str) -> bool {
+        (self.auth == Auth::Identity && self.identity == id)
+            || self.connections.iter().any(|route| {
+                route.auth == Some(Auth::Identity) && route.identity.as_deref() == Some(id)
+            })
+    }
+
     /// Fill missing per-protocol profiles while preserving values already
     /// entered for a capability. This is also used when a host is first saved,
     /// so backups and in-memory edits have the same canonical shape.
@@ -279,6 +296,11 @@ impl Host {
                     host.identity.clear();
                 }
             }
+        }
+        if protocol != Protocol::Ssh && self.enabled_protocols().contains(&Protocol::Ssh) {
+            host.startup.clear();
+            host.proxy.clear();
+            host.integration = false;
         }
         host
     }
@@ -658,6 +680,10 @@ impl Vault {
         crate::ssh::Login::from_vault(self, id)
     }
 
+    pub fn ssh_login(&self, id: &str) -> Result<crate::ssh::Login> {
+        self.login_for_protocol(id, Protocol::Ssh)
+    }
+
     pub fn login_for_protocol(&self, id: &str, protocol: Protocol) -> Result<crate::ssh::Login> {
         let host = self.host(id)?;
         ensure!(
@@ -669,11 +695,12 @@ impl Vault {
 
     fn permissions(&self, id: &str) -> Result<LocalPermissions> {
         if let Ok(host) = self.host(id) {
+            let host = host.ssh_or_default();
             Ok(LocalPermissions {
-                proxy: !host.proxy.is_empty() && crate::ssh::proxy_permitted(self, host),
+                proxy: !host.proxy.is_empty() && crate::ssh::proxy_permitted(self, &host),
                 socket: !host.agent_socket.is_empty()
                     && crate::ssh::agent_permitted(self, id, &host.agent_socket),
-                auto: host.auth == Auth::Auto && crate::ssh::auto_permitted(self, host),
+                auto: host.auth == Auth::Auto && crate::ssh::auto_permitted(self, &host),
             })
         } else {
             let identity = self
@@ -850,7 +877,7 @@ impl Vault {
         // Check credentials and permissions without contacting the server.
         // Removing a pin must still work after a login becomes invalid.
         if let Edit::Pin { id, pinned: true } = &edit {
-            self.login(id)?;
+            self.ssh_login(id)?;
         }
         match edit {
             Edit::Host(host) => {
@@ -1101,7 +1128,7 @@ impl Vault {
                 } else {
                     h.identity.clear();
                 }
-                if h.auth == Auth::Agent {
+                if h.ssh_or_default().auth == Auth::Agent {
                     check_agent(&h.agent_socket, &mut h.agent_key)?;
                 } else {
                     h.agent_socket.clear();
@@ -1112,19 +1139,26 @@ impl Vault {
                 if old.is_none() {
                     self.check_new_id(&id)?;
                 }
-                let same_target = old.is_some_and(|v| {
-                    v.address == h.address && v.port == h.port && v.username == h.username
+                let route = h.ssh_or_default();
+                let prior = old.map(Host::ssh_or_default);
+                let same_route = prior.as_ref().is_some_and(|old| {
+                    old.protocol == route.protocol
+                        && old.address == route.address
+                        && old.port == route.port
+                        && old.username == route.username
+                        && old.proxy == route.proxy
                 });
-                let same_route = same_target && old.is_some_and(|v| v.proxy == h.proxy);
                 let keep_socket = same_route
-                    && old.is_some_and(|v| {
-                        v.auth == Auth::Agent
-                            && h.auth == Auth::Agent
-                            && v.agent_socket == h.agent_socket
-                            && v.agent_key == h.agent_key
+                    && prior.as_ref().is_some_and(|old| {
+                        old.auth == Auth::Agent
+                            && route.auth == Auth::Agent
+                            && old.agent_socket == route.agent_socket
+                            && old.agent_key == route.agent_key
                     });
-                let keep_auto =
-                    same_route && old.is_some_and(|v| v.auth == Auth::Auto && h.auth == Auth::Auto);
+                let keep_auto = same_route
+                    && prior
+                        .as_ref()
+                        .is_some_and(|old| old.auth == Auth::Auto && route.auth == Auth::Auto);
                 let selected_protocol = credential_protocol.unwrap_or(h.protocol);
                 let selected_auth = if credential_protocol.is_some() {
                     h.for_protocol(selected_protocol).auth
@@ -1150,14 +1184,14 @@ impl Vault {
                     self.local.remove(&format!("auto:{id}"));
                 }
                 if approved {
-                    if !h.proxy.is_empty() {
-                        crate::ssh::permit_proxy(self, &h)?;
+                    if !route.proxy.is_empty() {
+                        crate::ssh::permit_proxy(self, &route)?;
                     }
-                    if h.auth == Auth::Agent && !h.agent_socket.is_empty() {
-                        crate::ssh::permit_agent(self, &id, &h.agent_socket)?;
+                    if route.auth == Auth::Agent && !route.agent_socket.is_empty() {
+                        crate::ssh::permit_agent(self, &id, &route.agent_socket)?;
                     }
-                    if h.auth == Auth::Auto {
-                        crate::ssh::permit_auto(self, &h)?;
+                    if route.auth == Auth::Auto {
+                        crate::ssh::permit_auto(self, &route)?;
                     }
                 }
                 upsert(&mut self.catalog.hosts, h, |item| item.id == id);
@@ -1268,11 +1302,27 @@ impl Vault {
                 let mut host = self.host(&copy.id)?.clone();
                 // A private login gets its own encrypted entry. A shared
                 // identity remains shared, without exposing either to IPC.
-                let secret = self.copied_secret(&copy.id, &host.auth)?;
+                host.normalize_connections();
+                let mut credentials = Vec::new();
+                for protocol in host.enabled_protocols() {
+                    let key = Self::protocol_credential_key(&host.id, protocol);
+                    let auth = host.for_protocol(protocol).auth;
+                    if let Some(secret) = self.copied_secret(&key, &auth)? {
+                        credentials.push((protocol, secret));
+                    }
+                }
                 host.id = copy.new_id;
                 host.name = copy.name;
                 host.pinned = false;
-                self.edit(Edit::Host(host), secret)?;
+                let primary = host.protocol;
+                let secret = credentials
+                    .iter()
+                    .position(|(p, _)| *p == primary)
+                    .map(|index| credentials.swap_remove(index).1);
+                self.edit_protocol(Edit::Host(host.clone()), secret, false, primary)?;
+                for (protocol, secret) in credentials {
+                    self.edit_protocol(Edit::Host(host.clone()), Some(secret), false, protocol)?;
+                }
             }
             Edit::CopyIdentity(copy) => {
                 self.check_new_id(&copy.new_id)?;
@@ -1339,7 +1389,7 @@ impl Vault {
             } => {
                 let host = self.host_mut(&id)?;
                 ensure!(
-                    endpoint.is_none_or(|v| v == host.endpoint()),
+                    endpoint.is_none_or(|v| v == host.ssh_or_default().endpoint()),
                     "Server changed."
                 );
                 host.last_used = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
@@ -1362,7 +1412,7 @@ impl Vault {
                 );
                 let mut expected: BTreeMap<_, _> = hosts.iter().map(|h| (&h.id, h)).collect();
                 ensure!(expected.len() == hosts.len(), CHANGED);
-                let affected = |h: &&Host| h.auth == Auth::Identity && h.identity == id;
+                let affected = |h: &&Host| h.uses_identity(&id);
                 for host in self.catalog.hosts.iter().filter(affected) {
                     let prior = expected.remove(&host.id).context(CHANGED)?;
                     ensure!(
@@ -1374,10 +1424,21 @@ impl Vault {
                 }
                 ensure!(expected.is_empty(), CHANGED);
                 for host in &mut self.catalog.hosts {
+                    if !host.uses_identity(&id) {
+                        continue;
+                    }
+                    host.pinned = false;
                     if host.auth == Auth::Identity && host.identity == id {
                         host.identity.clear();
                         host.auth = Auth::Pending;
-                        host.pinned = false;
+                    }
+                    for route in &mut host.connections {
+                        if route.auth == Some(Auth::Identity)
+                            && route.identity.as_deref() == Some(&id)
+                        {
+                            route.auth = Some(Auth::Pending);
+                            route.identity = None;
+                        }
                     }
                 }
                 self.edit(Edit::Delete(id), None)?;
@@ -1393,9 +1454,7 @@ impl Vault {
             Edit::Delete(id) => {
                 let c = &mut self.catalog;
                 ensure!(
-                    !c.hosts
-                        .iter()
-                        .any(|h| h.identity == id && h.auth == Auth::Identity),
+                    !c.hosts.iter().any(|h| h.uses_identity(&id)),
                     "This identity is still in use"
                 );
                 for rule in &mut c.forwards {
@@ -1424,7 +1483,12 @@ impl Vault {
                 username,
                 fingerprint,
             } => {
-                let host = self.host(&id)?;
+                let base = self.host(&id)?;
+                ensure!(
+                    base.enabled_protocols().contains(&Protocol::Ssh),
+                    "Server changed."
+                );
+                let host = base.for_protocol(Protocol::Ssh);
                 ensure!(
                     username.as_ref().is_none_or(|user| user == &host.username),
                     "Server changed."
@@ -1973,6 +2037,130 @@ mod tests {
     }
 
     #[test]
+    fn ssh_settings_are_confined_to_the_verified_ssh_route() -> Result<()> {
+        let mut vault = Vault::default();
+        let record = Host {
+            protocol: Protocol::Ftp,
+            protocols: vec![
+                Protocol::Ftp,
+                Protocol::Ssh,
+                Protocol::Serial,
+                Protocol::Telnet,
+            ],
+            port: 21,
+            auth: Auth::None,
+            proxy: "example %h %p".into(),
+            startup: "ssh-only".into(),
+            integration: true,
+            ..host("multi")
+        };
+        let id = record.id.clone();
+        vault.edit_protocol(Edit::Host(record), None, true, Protocol::Ssh)?;
+        for protocol in [Protocol::Ftp, Protocol::Serial, Protocol::Telnet] {
+            let route = vault.login_for_protocol(&id, protocol)?.host;
+            assert!(route.proxy.is_empty() && route.startup.is_empty() && !route.integration);
+        }
+        let route = vault.ssh_login(&id)?.host;
+        assert_eq!(route.port, 22);
+        assert_eq!(route.startup, "ssh-only");
+        assert!(route.integration && !route.proxy.is_empty());
+        assert!(vault.permissions(&id)?.proxy);
+        let mut edited = vault.host(&id)?.clone();
+        edited
+            .connections
+            .iter_mut()
+            .find(|p| p.protocol == Protocol::Ssh)
+            .unwrap()
+            .port = 2222;
+        vault.edit_protocol(Edit::Host(edited), None, false, Protocol::Ssh)?;
+        assert!(!vault.permissions(&id)?.proxy);
+        assert!(vault.ssh_login(&id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_ssh_trust_uses_ssh_endpoint() -> Result<()> {
+        let mut vault = Vault::default();
+        let host = Host {
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh],
+            port: 21,
+            auth: Auth::None,
+            ..host("multi")
+        };
+        let id = host.id.clone();
+        vault.edit(Edit::Host(host), None)?;
+        let ssh = vault.host(&id)?.for_protocol(Protocol::Ssh);
+        assert_eq!(ssh.port, 22);
+        vault.edit(
+            Edit::Trust {
+                id,
+                username: Some(ssh.username.clone()),
+                endpoint: ssh.endpoint(),
+                fingerprint: crate::keys::fingerprint(b"fixture"),
+            },
+            None,
+        )?;
+        assert!(vault.catalog.known.contains_key(&ssh.endpoint()));
+        vault.edit(
+            Edit::Touch {
+                id: ssh.id.clone(),
+                endpoint: Some(ssh.endpoint()),
+                banner: None,
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_identity_clears_secondary_login() -> Result<()> {
+        let mut vault = Vault::default();
+        let identity = Identity {
+            id: Uuid::new_v4().to_string(),
+            name: "Shared".into(),
+            auth: Auth::Agent,
+            ..Default::default()
+        };
+        vault.edit(Edit::Identity(identity.clone()), None)?;
+        let host = Host {
+            protocol: Protocol::Ftp,
+            protocols: vec![Protocol::Ftp, Protocol::Ssh],
+            port: 21,
+            auth: Auth::None,
+            connections: vec![HostConnection {
+                protocol: Protocol::Ssh,
+                port: 22,
+                username: Some("user".into()),
+                auth: Some(Auth::Identity),
+                identity: Some(identity.id.clone()),
+                ..Default::default()
+            }],
+            ..host("multi")
+        };
+        let id = host.id.clone();
+        vault.edit(Edit::Host(host), None)?;
+        let result = vault.edit(
+            Edit::RemoveIdentity {
+                id: identity.id.clone(),
+                name: identity.name.clone(),
+                hosts: Vec::new(),
+            },
+            None,
+        );
+        assert!(result.is_err());
+        let request = json!({"kind":"removeidentity", "data":{
+            "id": identity.id, "name": identity.name,
+            "hosts": [removal_host(vault.host(&id)?)]
+        }});
+        vault.edit(serde_json::from_value(request)?, None)?;
+        let ssh = vault.host(&id)?.for_protocol(Protocol::Ssh);
+        assert_eq!(ssh.auth, Auth::Pending);
+        assert!(ssh.identity.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn legacy_hosts_expose_their_default_protocol_as_a_capability() {
         let host = Host {
             protocol: Protocol::Telnet,
@@ -2044,6 +2232,32 @@ mod tests {
                 .map(|connection| connection.webdav_scheme),
             Some(WebdavScheme::Http)
         );
+    }
+
+    #[test]
+    fn copy_ftp_host() -> Result<()> {
+        let mut vault = Vault::default();
+        let mut host = host("ftp");
+        host.protocol = Protocol::Ftp;
+        host.protocols = vec![Protocol::Ftp];
+        host.port = 1145;
+        host.auth = Auth::Password;
+        let id = host.id.clone();
+        vault.edit_protocol(
+            Edit::Host(host),
+            Some(Credential {
+                value: uuid::Uuid::new_v4().to_string(),
+                passphrase: String::new(),
+            }),
+            false,
+            Protocol::Ftp,
+        )?;
+        let copy = uuid::Uuid::new_v4().to_string();
+        let request =
+            serde_json::json!({"kind":"copyhost","data":{"id":id,"newId":copy,"name":"B"}});
+        vault.edit(serde_json::from_value(request)?, None)?;
+        assert!(vault.login_for_protocol(&copy, Protocol::Ftp).is_ok());
+        Ok(())
     }
 
     #[test]

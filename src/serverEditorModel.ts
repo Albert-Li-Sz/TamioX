@@ -45,7 +45,20 @@ export function serverAuthOptions(protocol: Protocol): [Auth, string][] {
 
 // Inputs for saved secrets always start empty. Their presence is enough to
 // detect a change, without retaining another copy of any new login material.
-export function serverSnapshot(data: FormData) {
+export function serverSnapshot(data: FormData, profiles?: string) {
+  if (profiles !== undefined) {
+    // Compare controlled fields across all tabs. The mounted tab alone cannot
+    // tell whether the user changed an inactive profile.
+    const common = ["name", "group", "tags", "comment", "preset"]
+    const credentials = ["value", "passphrase", "privateKeyDraft", "clearPassphrase"]
+    return JSON.stringify([
+      profiles,
+      common.map((key) => data.get(key)),
+      credentials.map((key) => Boolean(data.get(key))),
+      data.get("agentSocket") ?? "",
+      data.get("agentKey") ?? "",
+    ])
+  }
   return JSON.stringify(
     Array.from(data, ([field, value]) => [
       field,

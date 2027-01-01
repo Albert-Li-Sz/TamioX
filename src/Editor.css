@@ -127,6 +127,9 @@
   width: 100%;
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
+.editorForm .serverAuthMethods .segments:has(> button:nth-of-type(2):last-of-type) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .editorForm .serverAuthMethods .segments button {
   padding-inline: 4px;
   white-space: normal;

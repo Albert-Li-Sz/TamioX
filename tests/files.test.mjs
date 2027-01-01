@@ -360,6 +360,23 @@ test("file navigation establishes a backend session only on first read and never
   }
 })
 
+test("catalog refresh validates each active transfer against its own protocol", () => {
+  const ftp = { protocol: "ftp", port: 21, username: "ftp-user", auth: "password" }
+  const mixed = { ...primary, protocol: "ssh", protocols: ["ssh", "ftp"], connections: [ftp] }
+  const pane = verified([{ ...mixed, ...ftp }])
+  const destination = {
+    host: primary.id, path: "/", protocol: "ftp",
+    binding: { ...pane.get(primary.id), session: "ftp-session", account: "ftp-user" },
+  }
+  const job = request("upload", { to: destination })
+  assert.equal(validTransfer(job, verified([mixed])), true)
+  assert.equal(validTransfer(job, verified([mixed], {})), true)
+  assert.equal(validTransfer(job, verified([primary])), false)
+  assert.equal(validTransfer(job, verified([{ ...mixed, connections: [{ ...ftp, port: 2121 }] }])), false)
+  assert.equal(validLocation({ ...destination, protocol: "ssh" }, pane), false)
+  assert.equal(validLocation({ ...remote, protocol: "ssh" }, verified([mixed])), true)
+})
+
 test("file navigation keeps the selected protocol on every listed folder", () => {
   const ftpHost = { ...primary, protocol: "ftp", port: 21, username: "ftp-user" }
   const ftpBase = verified([ftpHost], {}).get("a")

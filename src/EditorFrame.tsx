@@ -112,6 +112,7 @@ export function EditorFrame({
   changed,
   submitting,
   server,
+  serverDraft,
   cancelSubmit,
 }: {
   action: EditorAction
@@ -126,6 +127,7 @@ export function EditorFrame({
   changed?: () => void
   submitting?: string
   server?: "new" | "edit"
+  serverDraft?: string
   cancelSubmit?: () => Promise<boolean>
 }) {
   const { busy, error, ask, run } = action
@@ -137,7 +139,7 @@ export function EditorFrame({
   const [cancelError, setCancelError] = useState("")
   const canClose = !cancelling && (!busy || !!cancelSubmit)
   useLayoutEffect(() => {
-    if (server) initial.current = serverSnapshot(new FormData(formRef.current!))
+    if (server) initial.current = serverSnapshot(new FormData(formRef.current!), serverDraft)
   }, [server])
   function markChanged() {
     if (!server) setDirty(true)
@@ -148,7 +150,7 @@ export function EditorFrame({
     // Disabled fieldsets do not participate in FormData. Use the exact draft
     // that was submitted when closing during an outstanding verification.
     const modified = server
-      ? initial.current !== (busy ? submitted.current : serverSnapshot(new FormData(formRef.current!)))
+      ? initial.current !== (busy ? submitted.current : serverSnapshot(new FormData(formRef.current!), serverDraft))
       : dirty
     if (busy && cancelSubmit) {
       setCancelling(true)
@@ -193,7 +195,7 @@ export function EditorFrame({
         if (busy || cancelling) return
         setCancelError("")
         const data = new FormData(e.currentTarget)
-        if (server) submitted.current = serverSnapshot(data)
+        if (server) submitted.current = serverSnapshot(data, serverDraft)
         const intent = (e.nativeEvent as SubmitEvent).submitter?.getAttribute("value") ?? ""
         void run(() => submit(data, intent))
       }}

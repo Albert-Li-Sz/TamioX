@@ -32,6 +32,7 @@ import {
   endpoint,
   fileProtocols,
   protocolsForCategory,
+  protocolCategory,
   type Protocol,
   type Catalog,
   type Forward,
@@ -229,8 +230,12 @@ function App() {
     if ((data.generation ?? 0) < (current.current.generation ?? 0)) return
     reconcileFileTransfers(data)
     const dirty = new Set<string>()
-    const next = new Map(data.hosts.map((h) => [h.id, h]))
-    for (const h of current.current.hosts) {
+    const next = new Map(
+      data.hosts.filter((h) => enabledProtocols(h).includes("ssh")).map((h) => [h.id, routedHost(h, "ssh")]),
+    )
+    for (const original of current.current.hosts) {
+      if (!enabledProtocols(original).includes("ssh")) continue
+      const h = routedHost(original, "ssh")
       const fresh = next.get(h.id)
       if (
         !fresh ||
@@ -350,7 +355,7 @@ function App() {
     setCatalog(next.generation != null || before === current.current ? next : await load())
   }
   function setPin(host: Host, pinned = !host.pinned) {
-    if (pinned && !canPinHost(catalog, host)) return report("Set up login")
+    if (pinned && !canPinHost(catalog, routedHost(host, "ssh"))) return report("Set up login")
     void editBackground("pin", { id: host.id, pinned }).catch(report)
   }
 
@@ -360,6 +365,7 @@ function App() {
     const target = current.current.hosts.find((host) => host.id === h.id)
     if (!target) return undefined
     const selected = h.protocol ?? protocol(target)
+    if (!enabledProtocols(target).includes(selected)) return undefined
     const route = routedHost(target, selected)
     return endpoint(route) === endpoint(h) && route.username === h.username && loginOptions(h) === loginOptions(route)
       ? route
@@ -370,8 +376,8 @@ function App() {
   }
   function openSavedHost(h: Host) {
     const selected = protocol(h)
-    if (fileProtocols.has(selected)) return showFiles(h, selected)
-    if (desktopProtocols.has(selected)) return showDesktop(h, selected)
+    if (protocolCategory[selected] === "files") return showFiles(h, selected)
+    if (protocolCategory[selected] === "desktop") return showDesktop(h, selected)
     enable(routedHost(h, selected), () => shell(h, { protocol: selected }))
   }
   function routedHost(host: Host, selected: Protocol) {
@@ -396,7 +402,7 @@ function App() {
       return false
     }
     if (target.auth === "pending") {
-      setDraft({ kind: "host", item: target })
+      setupLogin(target)
       return false
     }
     if (current.current.known[key]) return true
@@ -434,8 +440,13 @@ function App() {
     checking.current.set(key, check)
     return check
   }
+  function setupLogin(h: Host) {
+    const item = current.current.hosts.find((host) => host.id === h.id)
+    if (item) setDraft({ kind: "host", item, protocol: protocol(h) })
+  }
   function enable(h: Host, fn: () => void) {
     setMenu(undefined)
+    if (h.auth === "pending") return setupLogin(h)
     if (protocol(h) !== "ssh") {
       fn()
       return
@@ -492,7 +503,7 @@ function App() {
   }
   function monitor(h: Host) {
     if (!protocolsForCategory(h, "monitor").length) return report("Monitoring is available for SSH servers only.")
-    enable(h, () => {
+    enable(routedHost(h, "ssh"), () => {
       setMonitors((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
       go(monitorRoute(h.id))
     })
@@ -501,6 +512,8 @@ function App() {
     const chosen = rememberedProtocol(h, "desktop", selected)
     if (!chosen || !desktopProtocols.has(chosen) || !protocolsForCategory(h, "desktop").includes(chosen))
       return report("Desktop sessions are not available for this protocol.")
+    const selectedHost = routedHost(h, chosen)
+    if (selectedHost.auth === "pending") return setupLogin(selectedHost)
     const route = desktopRoute(h.id, chosen)
     setDesktops((prev) => (prev.includes(route) ? prev : [...prev, route]))
     go(route)
@@ -556,13 +569,14 @@ function App() {
         ),
       )
     const h = current.current.hosts.find((h) => h.id === s.host)
-    if (h && (s.binding?.protocol ?? "ssh") === "ssh") touch(h, banner)
+    if (h && (s.binding?.protocol ?? "ssh") === "ssh") touch(routedHost(h, "ssh"), banner)
   }
   function touch(h: Host, banner?: string) {
     void editBackground("touch", { id: h.id, endpoint: endpoint(h), banner }).catch(report)
   }
   function directoryChanged(h: string, path: string, account?: string) {
-    const host = current.current.hosts.find((item) => item.id === h)
+    const base = current.current.hosts.find((item) => item.id === h)
+    const host = base && enabledProtocols(base).includes("ssh") && routedHost(base, "ssh")
     if (!host || !account || !loginAccounts(host, current.current.identities).has(account)) return
     setDirectories((old) =>
       old[h]?.path === path && old[h].account === account
@@ -607,7 +621,10 @@ function App() {
     }
     const item = items[0]
     if ("auth" in item && !("address" in item)) {
-      const users = catalog.hosts.filter((h) => h.auth === "identity" && h.identity === item.id)
+      const users = catalog.hosts.filter((h) =>
+        (h.auth === "identity" && h.identity === item.id) ||
+        h.connections?.some((route) => route.auth === "identity" && route.identity === item.id),
+      )
       ask(() => ({
         title: t("Delete") + " · " + identityName(item, t),
         label: t("Delete"),
@@ -713,7 +730,10 @@ function App() {
     )
   }
   async function openTerminal(h: Host, another = false) {
-    if (opening.current.has(h.id)) return
+    const selected = defaultProtocolForCategory(h, "terminal")
+    if (!selected || opening.current.has(h.id)) return
+    const target = routedHost(h, selected)
+    if (target.auth === "pending") return setupLogin(target)
     opening.current.add(h.id)
     try {
       const active = preferred(h)
@@ -728,7 +748,7 @@ function App() {
         })))
       )
         return
-      if (await ensureVerified(h)) shell(h, { force: another })
+      if (await ensureVerified(target)) shell(h, { force: another, protocol: selected })
     } finally {
       opening.current.delete(h.id)
     }
@@ -750,7 +770,11 @@ function App() {
     }))
   }
   const act: ServerActions = {
-    open: (h) => void openTerminal(h),
+    open: (h) => {
+      if (protocolCategory[protocol(h)] === "terminal") void openTerminal(h)
+      else openSavedHost(h)
+    },
+    terminal: (h) => void openTerminal(h),
     files: showFiles,
     desktop: showDesktop,
     monitor,
@@ -905,7 +929,10 @@ function App() {
     if (name === "session" && shells.some((s) => s.id === id)) return go(id)
     const h = current.current.hosts.find((h) => h.id === id)
     if (!h) return
-    if (name === "host") void openTerminal(h, true)
+    if (name === "host") {
+      if (protocolCategory[protocol(h)] === "terminal") void openTerminal(h, true)
+      else openSavedHost(h)
+    }
     if (name === "monitor") monitor(h)
   }
 
@@ -1144,7 +1171,8 @@ function App() {
           )
         })}
         {monitors.map((id) => {
-          const host = hosts.find((h) => h.id === id)
+          const base = hosts.find((h) => h.id === id)
+          const host = base && enabledProtocols(base).includes("ssh") ? routedHost(base, "ssh") : undefined
           const pin = host && catalog.known[endpoint(host)]
           return (
             <div key={id} className="monitorRoute" hidden={page !== monitorRoute(id)}>
@@ -1201,7 +1229,9 @@ function App() {
           host={menu}
           act={act}
           close={() => setMenu(undefined)}
-          forget={catalog.known[endpoint(menu)] ? () => forget(menu) : undefined}
+          forget={enabledProtocols(menu).includes("ssh") && catalog.known[endpoint(routedHost(menu, "ssh"))]
+            ? () => forget(routedHost(menu, "ssh"))
+            : undefined}
           existing={preferred(menu)}
           go={go}
           newTerminal={() => void openTerminal(menu, true)}

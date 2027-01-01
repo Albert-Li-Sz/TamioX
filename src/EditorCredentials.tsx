@@ -245,12 +245,15 @@ export function ServerCredentials({
           )}
         </div>
       )}
-      {auth === "none" && (
+      {auth === "none" && protocol === "ssh" && (
         <small>
           {t("Use only if the server lets you sign in without a password or key, such as Tailscale SSH.")}
         </small>
       )}
-      {protocol === "nfs" && (
+      {protocol === "nfs" && auth === "none" && (
+        <small>{t("NFS uses the local AUTH_SYS identity and does not need a password.")}</small>
+      )}
+      {protocol === "nfs" && auth === "password" && (
         <small className="danger">
           {t("NFS account/password login requires Kerberos. The current NFS transport cannot use this credential.")}
         </small>
@@ -271,7 +274,7 @@ export function ServerCredentials({
             <small>{t("No usable identities. Check usernames and device approvals.")}</small>
           )}
         </div>
-      ) : auth !== "pending" && username && (auth !== "identity" || identity) ? (
+      ) : protocol !== "nfs" && auth !== "pending" && username && (auth !== "identity" || identity) ? (
         <small className="credentialTarget">
           {t("Sign in as")}{" "}
           <bdi>

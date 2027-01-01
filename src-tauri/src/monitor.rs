@@ -322,7 +322,7 @@ impl LiveOwner {
             }
             drop(state);
             let vault = snapshot(&app)?;
-            let current = vault.login(&self.0.host_id)?;
+            let current = vault.ssh_login(&self.0.host_id)?;
             if !monitor_enabled(&vault) || !self.0.matches(&current, true) {
                 return Ok(());
             }
@@ -497,7 +497,7 @@ impl LiveMetrics {
         // inherited from shared and automatic identities.
         self.retain(|slot| {
             vault
-                .login(&slot.host_id)
+                .ssh_login(&slot.host_id)
                 .is_ok_and(|login| slot.matches(&login, true))
         });
     }
@@ -536,7 +536,7 @@ pub(crate) fn live_metrics(
         return None;
     }
     let vault = snapshot(app).ok()?;
-    if &vault.login(&login.host.id).ok()? != login {
+    if &vault.ssh_login(&login.host.id).ok()? != login {
         return None;
     }
     let background = background && monitor_enabled(&vault);
@@ -561,7 +561,7 @@ pub(crate) fn live_metrics(
     let reading = slot.read(active)?;
     let latest = snapshot(app).ok()?;
     if !active()
-        || &latest.login(&login.host.id).ok()? != login
+        || &latest.ssh_login(&login.host.id).ok()? != login
         || !slot.matches(login, background && monitor_enabled(&latest))
     {
         return None;
@@ -606,7 +606,7 @@ pub fn monitor_stream(
                 matches!(interval, 3..=3600),
                 "Invalid monitoring interval"
             );
-            let login = snapshot(&app)?.login(&host)?;
+            let login = snapshot(&app)?.ssh_login(&host)?;
             if session::stopped(rx) {
                 return Ok(());
             }
@@ -645,7 +645,7 @@ pub fn monitor_stream(
                     let next = store.revision()?;
                     if next.is_none() || next != revision {
                         ensure!(
-                            store.snapshot()?.login(&host)?.session_identity() == identity,
+                            store.snapshot()?.ssh_login(&host)?.session_identity() == identity,
                             "The server has changed. Refresh the list."
                         );
                         revision = next;
@@ -721,7 +721,7 @@ pub async fn monitor_action(
     blocking(move || {
         ensure!(confirmed, "Confirm the action first.");
         let command = action_command(&action)?;
-        let login = snapshot(&app)?.login(&source.host)?;
+        let login = snapshot(&app)?.ssh_login(&source.host)?;
         ensure!(
             login.host.address == source.address
                 && login.host.port == source.port
@@ -740,7 +740,7 @@ pub async fn monitor_action(
             // A long sample can delay an action. Recheck the reviewed target
             // after waiting for the channel and before sending any command.
             ensure!(
-                snapshot(&app)?.login(&source.host)? == login,
+                snapshot(&app)?.ssh_login(&source.host)? == login,
                 "The server has changed. Refresh the list."
             );
             ssh.set_timeout(60_000);
@@ -798,7 +798,7 @@ pub fn monitor_shell(
         .clone()
         .start(id, events, move |rx, events| {
             let vault = snapshot(&app)?;
-            let login = expected.bind(vault.login(&host)?)?;
+            let login = expected.bind(vault.ssh_login(&host)?)?;
             let startup = vault
                 .catalog
                 .snippets

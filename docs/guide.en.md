@@ -1,6 +1,6 @@
 # TamioX updates and MCP audit
 
-This guide covers TamioX v0.8.2. See the [installation guide](../README.en.md#download-and-install)
+This guide covers TamioX v0.8.3. See the [installation guide](../README.en.md#download-and-install)
 for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
 for the full set of desktop features.
 
@@ -13,6 +13,11 @@ and custom presets provide different starting suggestions, and every item can
 still be adjusted. The default connection controls the route opened by the
 overview and sidebar tools. Enabling a capability never bypasses credentials
 or host-key verification.
+
+**Connect** opens the workspace for the selected protocol. For the primary SSH
+profile, TamioX verifies the connection before saving and opening a terminal.
+For attached profiles, TamioX saves the profile first. Save each login before
+switching tabs. Unsaved password and private key inputs clear on a switch.
 
 ## Install updates
 
@@ -57,7 +62,7 @@ can keep running after the connection closes.
 | Windows MSI | Use the copy installed by Windows Installer. A copied executable needs a manual update. Windows may ask for administrator approval. If the installer requires a Windows restart, TamioX leaves that restart to you. |
 | Linux AppImage | Run an executable, writable AppImage you own in a private writable directory. Avoid links. TamioX keeps the previous version next to it as `TamioX-previous-*.AppImage`. To recover, quit the app and launch the previous copy. |
 | Linux DEB | Updating a DEB installation requires APT, `pkexec` and approval at the desktop authorization prompt. If unavailable, or if new dependencies must be downloaded, locate the verified DEB and [install it manually](../README.en.md#download-and-install). |
-| macOS DMG | Open the verified disk image, quit TamioX and drag the new copy into Applications. The default Mac distribution uses an ad hoc signature and requires manual installation. The update manifest signature is independent of Apple notarization. |
+| macOS DMG | Open the verified disk image, quit TamioX and drag the new copy into Applications. The default Mac distribution uses an ad hoc signature and requires manual installation. For eligible signed and notarized builds in Applications, select Install on quit if the update dialog offers it. The update manifest signature is independent of Apple notarization. |
 
 If you cancelled a prompt or the installation result is unclear, check the
 installed version under **Settings → About** before trying again.

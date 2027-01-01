@@ -581,15 +581,15 @@ function aboutGroups(
         },
         {
           title: "Tamio",
-          description: "missuo/tamio · 原始作者 MOE AI LLC",
+          description: "missuo/tamio · " + t("Original author") + " MOE AI LLC",
         },
         {
           title: "catussh",
-          description: "mizorewww/catussh · 原始作者 mizorewww 与 catussh contributors",
+          description: "mizorewww/catussh · " + t("Original authors") + " mizorewww, catussh contributors",
         },
         {
           title: "Rayon",
-          description: "Lakr233/Rayon · 原始作者 Lakr Aream",
+          description: "Lakr233/Rayon · " + t("Original author") + " Lakr Aream",
         },
         {
           title: "Terminal",
@@ -619,7 +619,7 @@ function aboutGroups(
             </button>
           ),
         },
-        { title: "Dedication", description: "献给每一位日夜奋斗的运维兄弟。" },
+        { title: "Dedication", description: t("Dedicated to everyone working day and night in operations.") },
       ],
     },
   ]

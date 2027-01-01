@@ -91,6 +91,21 @@ test("restoring all server fields clears the discard prompt without copying cred
   }
 })
 
+test("all protocol drafts contribute to the close prompt without including secret values", () => {
+  const ssh = new FormData()
+  ssh.set("auth", "password")
+  ssh.set("port", "22")
+  const serial = new FormData()
+  serial.set("serialDevice", "/dev/ttyFAKE")
+  const before = JSON.stringify({ ports: [22], baud: 115200 })
+  const changed = JSON.stringify({ ports: [22], baud: 9600 })
+  assert.equal(serverSnapshot(ssh, before), serverSnapshot(serial, before))
+  assert.notEqual(serverSnapshot(ssh, before), serverSnapshot(ssh, changed))
+  ssh.set("value", "synthetic-input")
+  assert.notEqual(serverSnapshot(ssh, before), serverSnapshot(serial, before))
+  assert.ok(!serverSnapshot(ssh, before).includes("synthetic-input"))
+})
+
 test("cancelling a verification releases the editor and isolates any subsequent verification", async () => {
   const pending = new Map()
   const verify = (id) => new Promise((resolve) => pending.set(id, resolve))

@@ -51,7 +51,9 @@ export function stream(
   const started = call<void>(cmd, { id, events, ...args })
   started.catch((e) => on({ type: "end", value: String(e) }))
   return () => {
-    void started.then(() => call("input", { id })).catch(() => {})
+    void started.then(() =>
+      cmd === "desktop_start" ? call("desktop_input", { id, input: { kind: "stop" } }) : call("input", { id }),
+    ).catch(() => {})
   }
 }
 export const load = () =>

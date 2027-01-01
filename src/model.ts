@@ -242,15 +242,16 @@ export function connectionFor(host: Pick<Host, "protocol" | "protocols" | "conne
 }
 
 export function hostForProtocol(host: Host, protocol: Protocol): Host {
-  const connection = connectionFor(host, protocol)
+  const primary = protocol === (host.protocol ?? "ssh")
+  const connection = host.connections?.find((item) => item.protocol === protocol)
   return {
     ...host,
     protocol,
-    port: connection.port || protocolPorts[protocol],
-    folder: connection.folder ?? (protocol === host.protocol ? host.folder : ""),
-    username: connection.username ?? (protocol === host.protocol ? host.username : ""),
-    auth: connection.auth ?? (protocol === host.protocol ? host.auth : protocol === "serial" ? "none" : "password"),
-    identity: connection.identity ?? (protocol === host.protocol ? host.identity : ""),
+    port: connection?.port || (primary ? host.port : protocolPorts[protocol]),
+    folder: connection?.folder ?? (primary ? host.folder : ""),
+    username: connection?.username ?? (primary ? host.username : ""),
+    auth: connection?.auth ?? (primary ? host.auth : protocol === "serial" ? "none" : "password"),
+    identity: connection?.identity ?? (primary ? host.identity : ""),
   }
 }
 

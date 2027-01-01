@@ -381,7 +381,7 @@
   text-overflow: ellipsis;
 }
 .managementName :is(.serverLabel, .managementTag),
-.serverEndpoint > span:first-child {
+.serverEndpoint {
   display: block;
   overflow-wrap: anywhere;
   white-space: normal;
@@ -401,13 +401,10 @@
   background: var(--pill);
 }
 .serverEndpoint {
-  display: flex;
-}
-.serverEndpoint > span:last-child {
-  flex: none;
+  text-wrap: balance;
 }
 .managementServers .serverAddress {
-  width: 145px;
+  width: 160px;
 }
 .managementServers .serverIdentity {
   width: 120px;
@@ -439,6 +436,7 @@
   width: 238px;
 }
 .managementServers .actions {
+  flex-wrap: wrap;
   gap: 4px;
 }
 .managementServers .actions button,

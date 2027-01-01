@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   Activity,
+  Monitor,
   KeyRound,
   Copy,
   CopyPlus,
@@ -23,6 +24,7 @@ import { ForwardToolbar, ServerToolbar, SlidingSegments, labels } from "./Home"
 import type { MenuAction, ServerActions, useMenu } from "./ManagementControls"
 import {
   categoriesFor,
+  hostForProtocol,
   kinds,
   protocolLabel,
   protocolsForCategory,
@@ -355,26 +357,32 @@ export function HostActions({
   remove: () => void
 }) {
   const entries: MenuAction[] = []
+  const capabilities = categoriesFor(host)
   if (menu.contextual) {
-    entries.push(
-      {
-        label: t("Open Terminal"),
-        icon: SquareTerminal,
-        run: () => (existing ? go(existing) : act.open(host)),
-      },
-      { label: t("Open Files"), icon: Folder, run: () => act.files(host) },
-      { label: t("Open Monitor"), icon: Activity, run: () => act.monitor(host) },
-    )
+    if (capabilities.includes("terminal")) entries.push({
+      label: t("Open Terminal"),
+      icon: SquareTerminal,
+      run: () => (existing ? go(existing) : act.terminal(host)),
+    })
+    if (capabilities.includes("files")) entries.push({ label: t("Open Files"), icon: Folder, run: () => act.files(host) })
+    if (capabilities.includes("desktop")) entries.push({ label: t("Enter desktop"), icon: Monitor, run: () => act.desktop(host) })
+    if (capabilities.includes("monitor")) entries.push({ label: t("Open Monitor"), icon: Activity, run: () => act.monitor(host) })
+  }
+  if (capabilities.includes("terminal")) entries.push({ label: t("New Terminal"), icon: Plus, run: newTerminal })
+  if (capabilities.includes("monitor") || host.pinned) {
+    entries.push({ label: pinLabel(host), icon: host.pinned ? PinOff : Pin, run: () => pin(host) })
   }
   entries.push(
-    { label: t("New Terminal"), icon: Plus, run: newTerminal },
-    { label: pinLabel(host), icon: host.pinned ? PinOff : Pin, run: () => pin(host) },
-    { label: t("Edit…"), icon: Pencil, separator: true, run: change },
+    { label: t("Edit…"), icon: Pencil, separator: entries.length > 0, run: change },
     { label: t("Duplicate"), icon: CopyPlus, run: duplicate },
     { label: t("Copy Address"), icon: Copy, run: () => copy(host.address) },
-    { label: t("Copy SSH Command"), icon: Terminal, run: () => copySSH([host]) },
-    { label: t("Forget Host Key…"), icon: KeyRound, disabled: !forget, run: () => forget?.() },
-    { label: t("Delete…"), danger: true, icon: Trash2, run: remove },
   )
+  if (capabilities.includes("monitor")) {
+    entries.push(
+      { label: t("Copy SSH Command"), icon: Terminal, run: () => copySSH([hostForProtocol(host, "ssh")]) },
+      { label: t("Forget Host Key…"), icon: KeyRound, disabled: !forget, run: () => forget?.() },
+    )
+  }
+  entries.push({ label: t("Delete…"), danger: true, icon: Trash2, run: remove })
   return menu.render(entries, close)
 }

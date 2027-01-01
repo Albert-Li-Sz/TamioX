@@ -1,4 +1,7 @@
 {
+  "Replacement failed. Recover the previous item from the path below.": "替换失败。请从下方路径恢复原项目。",
+  "Replacement completed. Check the temporary folder below.": "替换已完成。请检查下方的临时文件夹。",
+  "Could not reserve a temporary destination": "无法预留临时目标位置。",
   "Source changed, refresh and try again": "源项目已更改，请刷新后重试。",
   "Cannot replace this folder. Choose Keep Both.": "无法替换此文件夹。请选择“保留两份”。",
   "Could not open this file in a text editor.": "无法使用文本编辑器打开此文件。"

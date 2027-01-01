@@ -70,7 +70,8 @@ function decode(data: string) {
 export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const contextRef = useRef<CanvasRenderingContext2D | null>(null)
-  const session = useRef(crypto.randomUUID())
+  const session = useRef<string>("")
+  const lastPoint = useRef({ x: 0, y: 0 })
   const buttonsRef = useRef(0)
   const pendingMove = useRef<{ buttons: number; x: number; y: number } | null>(null)
   const moveFrame = useRef(0)
@@ -82,8 +83,11 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
 
   useEffect(() => {
     if (!active) return
-    const id = session.current
+    const id = crypto.randomUUID()
+    session.current = id
     let current = true
+    const release = () => releasePointer()
+    window.addEventListener("blur", release)
     const onStatus = (value: string) => {
       if (!current) return
       let packet: FrameStatus
@@ -143,32 +147,52 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
     )
     return () => {
       current = false
+      window.removeEventListener("blur", release)
+      session.current = ""
+      buttonsRef.current = 0
       if (moveFrame.current) {
         window.cancelAnimationFrame(moveFrame.current)
         moveFrame.current = 0
       }
       pendingMove.current = null
       cancel()
-      void call("desktop_input", { id, input: { kind: "stop" } }).catch(() => {})
     }
   }, [active, attempt, host.id, protocol])
 
   function send(input: Record<string, unknown>) {
-    void call("desktop_input", { id: session.current, input }).catch((reason) => setError(String(reason)))
+    const id = session.current
+    if (!id) return
+    void call("desktop_input", { id, input }).catch((reason) => {
+      if (session.current === id) setError(String(reason))
+    })
+  }
+
+  function releasePointer() {
+    if (!buttonsRef.current) return
+    buttonsRef.current = 0
+    if (moveFrame.current) window.cancelAnimationFrame(moveFrame.current)
+    moveFrame.current = 0
+    pendingMove.current = null
+    send({ kind: "pointer", buttons: 0, ...lastPoint.current })
   }
 
   function position(event: PointerEvent<HTMLCanvasElement>) {
     const surface = canvas.current
     if (!surface) return { x: 0, y: 0 }
     const rect = surface.getBoundingClientRect()
+    // Full screen can leave margins around the fitted desktop.
+    const scale = Math.min(rect.width / surface.width, rect.height / surface.height)
+    const left = rect.left + (rect.width - surface.width * scale) / 2
+    const top = rect.top + (rect.height - surface.height * scale) / 2
     return {
-      x: Math.max(0, Math.min(surface.width - 1, Math.round(((event.clientX - rect.left) / rect.width) * surface.width))),
-      y: Math.max(0, Math.min(surface.height - 1, Math.round(((event.clientY - rect.top) / rect.height) * surface.height))),
+      x: Math.max(0, Math.min(surface.width - 1, Math.floor((event.clientX - left) / scale))),
+      y: Math.max(0, Math.min(surface.height - 1, Math.floor((event.clientY - top) / scale))),
     }
   }
 
   function pointer(event: PointerEvent<HTMLCanvasElement>, nextButtons = buttonsRef.current, immediate = true) {
     const point = position(event)
+    lastPoint.current = point
     if (immediate) {
       if (moveFrame.current) {
         window.cancelAnimationFrame(moveFrame.current)
@@ -216,6 +240,10 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
           <canvas
             ref={canvas}
             tabIndex={0}
+            style={size.height ? { width: "min(100%, 1600px, " + (100 * size.width / size.height) + "cqh)" } : undefined}
+            onLostPointerCapture={releasePointer}
+            onPointerCancel={releasePointer}
+            onBlur={releasePointer}
             width={size.width || 1280}
             height={size.height || 720}
             onKeyDown={(event) => {
@@ -234,6 +262,7 @@ export function Desktop({ host, protocol, active, onClose }: DesktopProps) {
             }}
             onPointerMove={(event) => pointer(event, buttonsRef.current, false)}
             onPointerDown={(event) => {
+              event.currentTarget.setPointerCapture(event.pointerId)
               const next = buttonsRef.current | (1 << event.button)
               buttonsRef.current = next
               pointer(event, next, true)

@@ -38,7 +38,7 @@ import { isLoginFailure } from "./sshDiagnostics"
 export { Modal } from "./EditorFrame"
 export { IdentityForm } from "./EditorIdentity"
 export { kinds } from "./model"
-export type Draft = { kind: Kind; item?: Item; initial?: Partial<Host> }
+export type Draft = { kind: Kind; item?: Item; initial?: Partial<Host>; protocol?: Protocol }
 export type EditorProps = {
   draft: Draft
   catalog: Catalog
@@ -257,7 +257,7 @@ function ProtocolPicker({
 
 function ServerEditor({
   original,
-  draft: { initial },
+  draft: { initial, protocol: initialProtocol },
   catalog,
   close,
   done,
@@ -268,7 +268,7 @@ function ServerEditor({
   const [identityCatalog, setIdentityCatalog] = useState<Catalog>()
   const identities = (identityCatalog ?? catalog).identities
   const firstKey = identities.find((i) => i.auth === "key" || i.auth === "agent")
-  const [protocol, setProtocol] = useState<Protocol>(base.protocol ?? "ssh")
+  const [protocol, setProtocol] = useState<Protocol>(initialProtocol ?? base.protocol ?? "ssh")
   const [protocols, setProtocols] = useState<Protocol[]>(() => enabledProtocols(base))
   const [defaultProtocol, setDefaultProtocol] = useState<Protocol>(
     base.protocol ?? enabledProtocols(base)[0] ?? "ssh",
@@ -298,7 +298,7 @@ function ServerEditor({
         return [
           value,
           configured.auth ??
-            (value === base.protocol ? base.auth : value === "serial" ? "none" : "password"),
+            (value === base.protocol ? base.auth : value === "serial" || value === "nfs" ? "none" : "password"),
         ]
       }),
     ) as Partial<Record<Protocol, Auth>>
@@ -350,7 +350,25 @@ function ServerEditor({
   const [ftpSecurity, setFtpSecurity] = useState<FtpSecurity>(base.ftpSecurity ?? "required")
   const [keyValid, setKeyValid] = useState(original?.auth === "key")
   const [newIdentity, setNewIdentity] = useState(false)
-  const [address, setAddress] = useState(base.address)
+  const [address, setAddress] = useState(
+    base.protocol === "serial" && (!serial.device || serial.device === base.address) ? "" : base.address,
+  )
+  const protocolTabs = useRef<HTMLDivElement>(null)
+  const [sshDraft, setSshDraft] = useState<ReturnType<typeof savedSshSettings>>()
+  const sshFields = sshDraft ?? {
+    startup: base.startup ?? "",
+    proxy: base.proxy ?? "",
+    integration: base.integration ?? false,
+  }
+  useLayoutEffect(() => {
+    const bar = protocolTabs.current
+    const selected = bar?.querySelector<HTMLElement>("[aria-selected=true]")
+    if (!bar || !selected) return
+    const bounds = bar.getBoundingClientRect()
+    const tab = selected.getBoundingClientRect()
+    if (tab.left < bounds.left) bar.scrollLeft += Math.floor(tab.left - bounds.left)
+    else if (tab.right > bounds.right) bar.scrollLeft += Math.ceil(tab.right - bounds.right)
+  }, [protocol, protocols])
   const [region, setRegion] = useState(base.region ?? "")
   const [connecting, setConnecting] = useState(false)
   const [problem, setProblem] = useState<{ login: boolean; message: string }>()
@@ -380,7 +398,9 @@ function ServerEditor({
     ),
   )
   const identity = auth === "identity" ? identities.find((i) => i.id === identityId) : undefined
-  const credentialOriginal = original ? hostForProtocol(original, protocol) : undefined
+  const credentialOriginal = original && enabledProtocols(original).includes(protocol)
+    ? hostForProtocol(original, protocol)
+    : undefined
   const defaultUser = auth === "auto" ? "" : identity?.username || "root"
   const quickEntry = /@|^ssh\s|:\d+$/i.test(address.trim()) ? quick(address, Number(port)) : null
   const serialMode = protocol === "serial"
@@ -398,9 +418,10 @@ function ServerEditor({
       active = false
     }
   }, [serialMode])
-  const target = serialMode
-    ? serialDevice.trim()
-    : quickEntry?.address ?? address.trim().replace(/^\[([^\]]+)\]$/, "$1")
+  const networkAddress = quickEntry?.address ?? address.trim().replace(/^\[([^\]]+)\]$/, "$1")
+  const target = serialMode ? serialDevice.trim() : networkAddress
+  const hasNetwork = protocols.some((value) => value !== "serial")
+  const hostAddress = hasNetwork ? networkAddress : serialDevice.trim()
   const validSmbFolderValue = protocol !== "smb" || validSmbFolder(folder)
   const loginName = (address.includes("@") && quickEntry?.username) || username.trim() || defaultUser
   const valid =
@@ -413,14 +434,7 @@ function ServerEditor({
   const disabled = action.busy || !valid
 
   function chooseProtocol(next: Protocol) {
-    if (!protocols.includes(next)) return
-    setProtocol(next)
-    if (next === "serial") {
-      setAuths((current) => ({ ...current, [next]: "none" }))
-      if (!serialDevice.trim() && address.trim()) setSerialDevice(address.trim())
-    } else if (next !== "ssh" && ["agent", "auto", "key", "identity", "pending", "none"].includes(auth)) {
-      setAuths((current) => ({ ...current, [next]: "password" }))
-    }
+    if (protocols.includes(next) && next !== protocol) setProtocol(next)
   }
 
   function toggleProtocol(next: Protocol) {
@@ -437,7 +451,7 @@ function ServerEditor({
   }
 
   useEffect(() => {
-    const value = target
+    const value = hasNetwork ? networkAddress : ""
     if (!value) {
       setRegion("")
       return
@@ -473,7 +487,7 @@ function ServerEditor({
       live = false
       window.clearTimeout(timer)
     }
-  }, [target])
+  }, [hasNetwork, networkAddress])
 
   function parseAddress(value: string) {
     const parsed = quick(value, Number(port))
@@ -506,10 +520,10 @@ function ServerEditor({
   async function submit(data: FormData, intent: string) {
     if (!valid) return
     setProblem(undefined)
-    const secret = readSecret(data, auth)
+    const secret = serialMode ? undefined : readSecret(data, auth)
     const originalConnection = original ? connectionFor(original, protocol) : undefined
     const originalAuth = originalConnection?.auth ?? (protocol === original?.protocol ? original?.auth : undefined)
-    const method = serverAuth(auth, originalAuth, !!secret, !!identity)
+    const method = serialMode ? "none" : serverAuth(auth, originalAuth, !!secret, !!identity)
     // Monitoring and pinning may update the catalog while this sheet is open.
     const current = original && catalog.hosts.find((h) => h.id === original.id)
     const existingConnections = new Map((base.connections ?? []).map((connection) => [connection.protocol, connection]))
@@ -540,14 +554,13 @@ function ServerEditor({
           ? quickEntry.port
           : Number(ports[defaultProtocol]) || protocolPorts[defaultProtocol]
     const defaultFolder = folders[defaultProtocol] ?? ""
-    const routeMethod = defaultProtocol === protocol ? method : defaultMethod
-    if (intent === "connect" && routeMethod === "pending") {
+    if (intent === "connect" && method === "pending") {
       setProblem({
         login: true,
         message: t(
-          (defaultProtocol === protocol ? auth : defaultRawAuth) === "password"
+          auth === "password"
             ? "Enter a password to connect, or save this server and set up login later."
-            : (defaultProtocol === protocol ? auth : defaultRawAuth) === "identity"
+            : auth === "identity"
               ? "Choose an identity"
               : "Choose an authentication method before connecting.",
         ),
@@ -556,15 +569,18 @@ function ServerEditor({
     }
     const connections: ProtocolConnection[] = protocols.map((value) => {
       const prior = existingConnections.get(value)
-      const profileAuth = value === protocol ? method : auths[value] ?? (value === "serial" ? "none" : "password")
+      let profileAuth = serverAuth(auths[value] ?? "password", prior?.auth, false, !!identityIds[value])
+      if (value === defaultProtocol) profileAuth = defaultMethod
+      if (value === protocol) profileAuth = method
+      if (value === "serial") profileAuth = "none"
       return {
         ...(prior ?? {}),
         protocol: value,
         port: Number(ports[value]) || (value === "serial" ? 0 : protocolPorts[value]),
         folder: value === protocol ? folder : folders[value] ?? prior?.folder ?? "",
-        username: usernames[value] ?? prior?.username ?? "",
+        username: value === "serial" ? "" : value === protocol ? loginName : (usernames[value] ?? "").trim(),
         auth: profileAuth,
-        identity: identityIds[value] ?? prior?.identity ?? "",
+        identity: profileAuth === "identity" ? identityIds[value] ?? "" : "",
         ...(value === "serial"
           ? {
               device: serialDevice.trim(),
@@ -579,16 +595,19 @@ function ServerEditor({
         ...(value === "webdav" ? { webdavScheme } : {}),
       }
     })
-    const sshSettings = savedSshSettings(defaultProtocol === "ssh", current ?? base, {
-      startup: readText(data, "startup"),
-      proxy: readText(data, "proxy"),
-      integration: data.has("integration"),
+    const sshSettings = savedSshSettings(protocol === "ssh" || !!sshDraft, current ?? base, {
+      ...sshFields,
+      proxy: sshFields.proxy.trim(),
     })
+    if (hasNetwork && !validEndpoint(networkAddress)) {
+      setProblem({ login: false, message: t("Enter an IP address or hostname.") })
+      return
+    }
     const host: Host = {
       ...(current ?? base),
-      name: readText(data, "name") || target,
+      name: readText(data, "name") || hostAddress,
       group: readText(data, "group"),
-      address: target,
+      address: hostAddress,
       tags: serverTags(readText(data, "tags")),
       username: defaultProtocol === "serial" ? "" : defaultLoginName,
       port: defaultPort,
@@ -605,8 +624,8 @@ function ServerEditor({
       startup: sshSettings.startup,
       proxy: sshSettings.proxy,
       integration: sshSettings.integration,
-      agentSocket: readText(data, "agentSocket"),
-      agentKey: readText(data, "agentKey"),
+      agentSocket: protocol === "ssh" ? readText(data, "agentSocket") : base.agentSocket,
+      agentKey: protocol === "ssh" ? readText(data, "agentKey") : base.agentKey,
     }
     if (/PRIVATE KEY-----/i.test(host.agentKey ?? "")) throw t("Use only a public key in this field.")
     if (
@@ -621,19 +640,16 @@ function ServerEditor({
       }))
     )
       return
-    const trustProxy = await authorize(action, host, original, !!secret)
+    const permissionRoute = (item: Host) =>
+      item.protocol !== "ssh" && enabledProtocols(item).includes("ssh") ? hostForProtocol(item, "ssh") : item
+    const trustProxy = await authorize(action, permissionRoute(host), original && permissionRoute(original), !!secret)
     if (trustProxy === null) return
-    if (defaultProtocol !== "ssh") {
-      if (intent !== "connect") {
-        done(await edit("host", host, secret, false, protocol))
-      } else {
-        const saved = await edit("host", host, secret, false, protocol)
-        done(saved, saved.hosts.find((item) => item.id === host.id))
-      }
-      return
-    }
-    if (intent !== "connect") {
-      done(await edit("host", host, secret, trustProxy, protocol))
+    // verify_host authenticates the primary SSH route. An attached profile
+    // must save its own credential first, then open that specific route.
+    if (intent !== "connect" || defaultProtocol !== "ssh" || protocol !== "ssh") {
+      const saved = await edit("host", host, secret, trustProxy, protocol)
+      const item = saved.hosts.find((item) => item.id === host.id)
+      done(saved, intent === "connect" && item ? hostForProtocol(item, protocol) : undefined)
       return
     }
     setConnecting(true)
@@ -680,6 +696,11 @@ function ServerEditor({
         title={t(original ? "Edit Server" : "New Server")}
         action={action}
         server={original ? "edit" : "new"}
+        serverDraft={JSON.stringify([
+          address, defaultProtocol, protocols, ports, usernames, auths, identityIds, folders, sshFields,
+          serialDevice, serialBaudRate, serialDataBits, serialParity, serialStopBits, serialFlowControl,
+          ftpSecurity, smbWorkgroup, webdavScheme,
+        ])}
         confirmClose
         changed={() => setProblem(undefined)}
         close={close}
@@ -701,7 +722,11 @@ function ServerEditor({
               disabled={disabled}
               value="connect"
               className="primary"
-              title={t("Check the connection, save, and open a terminal") + " (↩)"}
+              title={
+                (protocol === "ssh" && defaultProtocol === "ssh"
+                  ? t("Check the connection, save, and open a terminal")
+                  : t("Save and connect using the selected protocol")) + " (↩)"
+              }
             >
               {t("Connect")}
             </button>
@@ -719,22 +744,22 @@ function ServerEditor({
           spellCheck={false}
           value={serialMode ? serialDevice : address}
           onBlur={() => {
-            if (quickEntry) parseAddress(address)
+            if (!serialMode && quickEntry) parseAddress(address)
           }}
           onPaste={(e) => {
             const text = e.clipboardData.getData("text")
-            if (/@|^ssh\s|:\d+$/i.test(text.trim()) && parseAddress(text)) e.preventDefault()
+            if (!serialMode && /@|^ssh\s|:\d+$/i.test(text.trim()) && parseAddress(text)) e.preventDefault()
           }}
           onChange={(e) => {
             const text = e.target.value
-            if (text.length - address.length > 1 && /@|^ssh\s/i.test(text) && parseAddress(text)) return
+            if (!serialMode && text.length - address.length > 1 && /@|^ssh\s/i.test(text) && parseAddress(text)) return
             if (serialMode) setSerialDevice(text)
             else setAddress(text)
           }}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || e.nativeEvent.isComposing) return
             e.preventDefault()
-            if (/@|^ssh\s/i.test(address) && parseAddress(address)) return
+            if (!serialMode && /@|^ssh\s/i.test(address) && parseAddress(address)) return
             const button = e.currentTarget.form?.querySelector<HTMLButtonElement>('button[value="connect"]')
             if (!disabled && button) e.currentTarget.form?.requestSubmit(button)
           }}
@@ -797,7 +822,7 @@ function ServerEditor({
                 </div>
               ))}
             </div>
-            <div className="protocolTabs" role="tablist" aria-label={t("Protocol settings")}>
+            <div ref={protocolTabs} className="protocolTabs" role="tablist" aria-label={t("Protocol settings")}>
               {protocols.map((value) => (
                 <button
                   key={value}
@@ -814,7 +839,10 @@ function ServerEditor({
                 </button>
               ))}
             </div>
-            <small>{t("Choose a protocol below to edit its connection settings. SSH and SFTP share one profile.")}</small>
+            <small>
+              {t("Choose a protocol below to edit its connection settings. SSH and SFTP share one profile.")}
+              {protocols.length > 1 && " " + t("Save passwords and keys before switching protocols.")}
+            </small>
           </fieldset>
           <label>
             {t("Device tag")}
@@ -1003,21 +1031,24 @@ function ServerEditor({
             </label>
           )}
         </fieldset>
-        <ServerCredentials
-          auth={auth}
-          setAuth={setAuth}
-          identity={identity}
-          catalog={identityCatalog ?? catalog}
-          setIdentityId={setIdentityId}
-          createIdentity={() => setNewIdentity(true)}
-          original={credentialOriginal}
-          action={action}
-          username={loginName}
-          address={target}
-          protocol={protocol}
-          onKeyValidity={setKeyValid}
-          error={problem?.login && <ServerError message={problem.message} />}
-        />
+        {!serialMode && (
+          <ServerCredentials
+            key={protocol}
+            auth={auth}
+            setAuth={setAuth}
+            identity={identity}
+            catalog={identityCatalog ?? catalog}
+            setIdentityId={setIdentityId}
+            createIdentity={() => setNewIdentity(true)}
+            original={credentialOriginal}
+            action={action}
+            username={loginName}
+            address={target}
+            protocol={protocol}
+            onKeyValidity={setKeyValid}
+            error={problem?.login && <ServerError message={problem.message} />}
+          />
+        )}
         <details className="serverAdvanced" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
           <summary>
             <ChevronRight />
@@ -1029,7 +1060,11 @@ function ServerEditor({
               <>
                 <label>
                   {t("Startup snippet")}
-                  <select name="startup" defaultValue={base.startup}>
+                  <select
+                    name="startup"
+                    value={sshFields.startup}
+                    onChange={(e) => setSshDraft({ ...sshFields, startup: e.target.value })}
+                  >
                     <option value="">{t("None")}</option>
                     {catalog.snippets.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -1045,7 +1080,8 @@ function ServerEditor({
                     placeholder="cloudflared access ssh --hostname %h"
                     spellCheck={false}
                     autoCapitalize="none"
-                    defaultValue={base.proxy}
+                    value={sshFields.proxy}
+                    onChange={(e) => setSshDraft({ ...sshFields, proxy: e.target.value })}
                   />
                 </label>
                 <small>
@@ -1055,7 +1091,13 @@ function ServerEditor({
                 </small>
                 <label>
                   {t("Shell integration")}
-                  <input type="checkbox" role="switch" name="integration" defaultChecked={base.integration} />
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    name="integration"
+                    checked={sshFields.integration}
+                    onChange={(e) => setSshDraft({ ...sshFields, integration: e.target.checked })}
+                  />
                 </label>
                 <small>
                   {t(

@@ -254,7 +254,7 @@ export function FilePane(props: Props) {
   const [connection, setConnection] = useState<FileLocation | undefined>(() => {
     if (!index) return { host: null, path: "" }
     const binding = targets.get(host)
-    return binding ? { host, path: startPath(host), binding, protocol: binding.protocol } : undefined
+    return binding ? { host, path: startPath(host), binding, protocol: binding.protocol ?? "ssh" } : undefined
   })
   const [warning, setWarning] = useState(index && !connection ? serverChanged : "")
   const [approved, setApproved] = useState<{
@@ -290,7 +290,7 @@ export function FilePane(props: Props) {
       reject()
       return
     }
-    setConnection({ host: approved.id, path: startPath(approved.id), binding, protocol: binding.protocol })
+    setConnection({ host: approved.id, path: startPath(approved.id), binding, protocol: binding.protocol ?? "ssh" })
     setApproved(undefined)
   }, [approved, invalid, hosts, targets, reject])
   useLayoutEffect(

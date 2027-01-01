@@ -1,23 +1,5 @@
 import type { JobEvent } from "./api"
-import type { Catalog, Host, Metric } from "./model"
-
-function hasSshCapability(host: Host) {
-  const values = host.protocols?.length ? host.protocols : [host.protocol ?? "ssh"]
-  return values.includes("ssh") || host.protocol === "ssh"
-}
-
-function sshRoute(host: Host): Host {
-  const connection = host.connections?.find((item) => item.protocol === "ssh")
-  return {
-    ...host,
-    protocol: "ssh",
-    port: connection?.port || (host.protocol === "ssh" ? host.port : 22),
-    folder: connection?.folder ?? (host.protocol === "ssh" ? host.folder : ""),
-    username: connection?.username ?? (host.protocol === "ssh" ? host.username : ""),
-    auth: connection?.auth ?? (host.protocol === "ssh" ? host.auth : "password"),
-    identity: connection?.identity ?? (host.protocol === "ssh" ? host.identity : ""),
-  }
-}
+import { enabledProtocols, hostForProtocol, type Catalog, type Host, type Metric } from "./model.ts"
 
 type Targets = Map<string, { host: Host; signature: string }>
 export type MetricSample = { reading: Metric; signature: string }
@@ -51,8 +33,8 @@ export function metricTargets(
     ? catalog.automaticIdentities.map((id) => identities.get(id)).filter(Boolean)
     : catalog.identities.filter((i) => i.automatic).map((i) => [i.name, identities.get(i.id)])
   for (const host of catalog.hosts) {
-    if (!hasSshCapability(host)) continue
-    const sshHost = sshRoute(host)
+    if (!enabledProtocols(host).includes("ssh")) continue
+    const sshHost = hostForProtocol(host, "ssh")
     if (!overview && !host.pinned) continue
     const address = endpoint(sshHost)
     const fingerprint = catalog.known[address]

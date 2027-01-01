@@ -1,6 +1,4 @@
-import type { Host, Identity, Protocol } from "./model"
-
-const fileProtocols = new Set(["ssh", "ftp", "smb", "webdav", "nfs"])
+import { hostForProtocol, protocolsForCategory, type Host, type Identity, type Protocol } from "./model.ts"
 
 export const serverChanged = "The server or its trusted key changed. Reconnect before continuing."
 export const accountChanged = "The SSH account changed. Reopen the connection."
@@ -25,7 +23,7 @@ export function loginOptions(host: Host) {
     profile?.webdavScheme,
     profile?.workgroup,
     host.auth,
-    host.identity,
+    host.identity ?? "",
     host.proxy,
     host.agentSocket,
     host.agentKey,
@@ -81,6 +79,10 @@ export type FileLocation =
     }
 export type VerifiedTargets = ReadonlyMap<string, Binding>
 
+function targetKey(host: string, protocol: Protocol) {
+  return JSON.stringify([host, protocol])
+}
+
 export function fileTargets(
   hosts: Host[],
   known: Record<string, string>,
@@ -88,27 +90,29 @@ export function fileTargets(
   identities: Identity[],
 ): VerifiedTargets {
   const targets = new Map<string, Binding>()
-  for (const host of hosts) {
-    const key = endpoint(host)
-    const protocol = defaultProtocol(host)
-    const fingerprint = fileProtocols.has(protocol)
-      ? protocol === "ssh"
-        ? known[key]
-        : `protocol:${protocol}`
-      : undefined
-    if (!fingerprint) continue
-    const accounts = loginAccounts(host, identities)
-    if (!accounts.size) continue
-    const target: Binding = {
-      host: host.id,
-      endpoint: key,
-      username: host.username,
-      fingerprint,
-      [connectionOptions]: loginOptions(host),
-      [eligibleAccounts]: accounts,
+  for (const base of hosts) {
+    const primary = defaultProtocol(base)
+    for (const protocol of protocolsForCategory(base, "files")) {
+      const host = protocol === primary ? base : hostForProtocol(base, protocol)
+      const key = endpoint(host)
+      const fingerprint = protocol === "ssh" ? known[key] : `protocol:${protocol}`
+      if (!fingerprint) continue
+      const accounts = loginAccounts(host, identities)
+      if (!accounts.size) continue
+      const target: Binding = {
+        host: host.id,
+        endpoint: key,
+        username: host.username,
+        fingerprint,
+        [connectionOptions]: loginOptions(host),
+        [eligibleAccounts]: accounts,
+      }
+      // SSH bindings omit the protocol on the wire for compatibility. Each
+      // pane selects its own default, but the queue validates all routes.
+      if (protocol !== "ssh") target.protocol = protocol
+      targets.set(targetKey(host.id, protocol), target)
+      if (protocol === primary) targets.set(host.id, target)
     }
-    if (protocol !== "ssh") target.protocol = protocol
-    targets.set(host.id, target)
   }
   return targets
 }
@@ -144,7 +148,7 @@ export function terminalFolder(
     return
   const { binding } = location
   if ((binding.session && !binding.account) || !matchesAccount(binding, directory.account)) return
-  return { host: location.host, path: directory.path, binding: { ...binding, account: directory.account } }
+  return { ...location, path: directory.path, binding: { ...binding, account: directory.account } }
 }
 
 // The SFTP pool accepts one bound login at a time for each catalog ID.
@@ -152,6 +156,7 @@ export function replacedSession(previous: FileLocation, next: FileLocation) {
   return (
     previous.host !== null &&
     previous.host === next.host &&
+    previous.binding.protocol === next.binding?.protocol &&
     (previous.binding.session !== next.binding?.session || previous.binding.account !== next.binding?.account)
   )
 }
@@ -160,8 +165,11 @@ export function replacedSession(previous: FileLocation, next: FileLocation) {
 // same ID, a different login, or a replacement host key.
 export function validLocation(location: FileLocation, targets: VerifiedTargets, initial = false) {
   if (location.host === null) return location.binding === undefined
-  const target = targets.get(location.host)
   const binding = location.binding
+  if (!binding) return false
+  const protocol = binding.protocol ?? "ssh"
+  if (location.protocol && location.protocol !== protocol) return false
+  const target = targets.get(targetKey(location.host, protocol))
   return (
     !!target &&
     sameServer(binding, target) &&

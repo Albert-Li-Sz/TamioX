@@ -96,6 +96,59 @@ fn populated() -> Result<Vault> {
 }
 
 #[test]
+fn sync_third_protocol_preserves_ftp() -> Result<()> {
+    let mut source = Vault::default();
+    let host = Host {
+        id: id(),
+        name: "Mixed protocol".into(),
+        address: "files.example".into(),
+        username: "ssh-user".into(),
+        port: 22,
+        auth: Auth::Agent,
+        protocols: vec![Protocol::Ssh, Protocol::Ftp, Protocol::Nfs],
+        connections: vec![
+            HostConnection {
+                protocol: Protocol::Ftp,
+                port: 21,
+                username: Some("ftp-user".into()),
+                auth: Some(Auth::Password),
+                ..Default::default()
+            },
+            HostConnection {
+                protocol: Protocol::Nfs,
+                port: 2049,
+                auth: Some(Auth::None),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let host_id = host.id.clone();
+    source.edit_protocol(
+        Edit::Host(host.clone()),
+        Some(secret()),
+        false,
+        Protocol::Ftp,
+    )?;
+    let all = Kinds::default();
+    let mut document = Document::default();
+    let mut source_state = State::default();
+    let mut receiving_state = State::default();
+    let mut received = Vault::default();
+    document.merge(&mut source, &mut source_state, all, 1)?;
+    let file = serde_json::to_vec(&document)?;
+    document = serde_json::from_slice(&file)?;
+    document.merge(&mut received, &mut receiving_state, all, 2)?;
+
+    assert_eq!(
+        received.host(&host_id)?.for_protocol(Protocol::Ftp).auth,
+        Auth::Password
+    );
+    assert!(received.login_for_protocol(&host_id, Protocol::Ftp).is_ok());
+    Ok(())
+}
+
+#[test]
 fn sync_moves_secondary_protocol_password_with_identities_enabled() -> Result<()> {
     let mut source = Vault::default();
     let host = Host {

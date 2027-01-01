@@ -454,6 +454,7 @@ fn rdp(
         let client = RdpClient::new(config, output_tx).with_auto_reconnect(3);
         let sender = client.input_sender();
         let mut run = Box::pin(client.run());
+        let mut buttons = 0;
         let mut result = Ok(());
         loop {
             tokio::select! {
@@ -534,7 +535,7 @@ fn rdp(
                             sender.request_close();
                             break;
                         }
-                        Some(input) => send_rdp_input(&sender, input)?,
+                        Some(input) => send_rdp_input(&sender, input, &mut buttons)?,
                     }
                 }
             }
@@ -560,7 +561,39 @@ fn rdp_rgba(buffer: Vec<u32>) -> Vec<u8> {
     rgba
 }
 
-fn send_rdp_input(sender: &ironrdp::client::rdp::RdpInputSender, input: Input) -> Result<()> {
+// VNC sends a button mask on every move. RDP needs a separate transition
+// for each button, with DOWN omitted on release.
+fn rdp_pointer_events(previous: u8, buttons: u8, x: u16, y: u16) -> Vec<FastPathInputEvent> {
+    let event = |flags| {
+        FastPathInputEvent::MouseEvent(MousePdu {
+            flags,
+            number_of_wheel_rotation_units: 0,
+            x_position: x,
+            y_position: y,
+        })
+    };
+    let mut events = vec![event(PointerFlags::MOVE)];
+    for (mask, flag) in [
+        (1, PointerFlags::LEFT_BUTTON),
+        (2, PointerFlags::MIDDLE_BUTTON_OR_WHEEL),
+        (4, PointerFlags::RIGHT_BUTTON),
+    ] {
+        if (previous ^ buttons) & mask != 0 {
+            events.push(event(if buttons & mask != 0 {
+                flag | PointerFlags::DOWN
+            } else {
+                flag
+            }));
+        }
+    }
+    events
+}
+
+fn send_rdp_input(
+    sender: &ironrdp::client::rdp::RdpInputSender,
+    input: Input,
+    previous: &mut u8,
+) -> Result<()> {
     match input {
         Input::Key { down, key } => {
             let event = rdp_key_event(down, key)?;
@@ -569,25 +602,11 @@ fn send_rdp_input(sender: &ironrdp::client::rdp::RdpInputSender, input: Input) -
                 .map_err(|error| anyhow::anyhow!("Could not send RDP keyboard input: {error}"))?;
         }
         Input::Pointer { buttons, x, y } => {
-            let mut flags = PointerFlags::MOVE;
-            if buttons & 1 != 0 {
-                flags |= PointerFlags::LEFT_BUTTON | PointerFlags::DOWN;
-            }
-            if buttons & 2 != 0 {
-                flags |= PointerFlags::MIDDLE_BUTTON_OR_WHEEL | PointerFlags::DOWN;
-            }
-            if buttons & 4 != 0 {
-                flags |= PointerFlags::RIGHT_BUTTON | PointerFlags::DOWN;
-            }
-            let event = FastPathInputEvent::MouseEvent(MousePdu {
-                flags,
-                number_of_wheel_rotation_units: 0,
-                x_position: x,
-                y_position: y,
-            });
+            let events = rdp_pointer_events(*previous, buttons, x, y);
             sender
-                .try_send(RdpInputEvent::FastPath(vec![event].into()))
+                .try_send(RdpInputEvent::FastPath(events.into()))
                 .map_err(|error| anyhow::anyhow!("Could not send RDP pointer input: {error}"))?;
+            *previous = buttons;
         }
         Input::Resize { width, height } => {
             sender
@@ -659,6 +678,26 @@ fn rdp_key_event(down: bool, key: u32) -> Result<FastPathInputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_drag_releases_the_pressed_button_once() {
+        let flags = |previous, buttons| {
+            rdp_pointer_events(previous, buttons, 40, 50)
+                .into_iter()
+                .map(|event| {
+                    let FastPathInputEvent::MouseEvent(mouse) = event else {
+                        panic!("expected pointer input")
+                    };
+                    mouse.flags
+                })
+                .collect::<Vec<_>>()
+        };
+        use PointerFlags as F;
+        assert_eq!(flags(0, 1), [F::MOVE, F::LEFT_BUTTON | F::DOWN]);
+        assert_eq!(flags(1, 1), [F::MOVE]);
+        assert_eq!(flags(1, 0), [F::MOVE, F::LEFT_BUTTON]);
+        assert_eq!(flags(5, 0), [F::MOVE, F::LEFT_BUTTON, F::RIGHT_BUTTON]);
+    }
 
     #[test]
     fn converts_little_endian_rgb565_pixels() {
