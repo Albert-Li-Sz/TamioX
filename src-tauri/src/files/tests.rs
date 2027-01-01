@@ -221,7 +221,8 @@ fn generic_replace_preserves_the_previous_file_when_copy_is_rejected() -> Result
         path: target_dir.clone(),
     };
     let entry = source.entry(&source_path)?;
-    let expected_target = target.entry(&target_path)?;
+    let target_entry = target.entry(&target_path)?;
+    let expected_target = target.review_replacement(&target_path, &target_entry)?;
     fn report(_: Pulse<'_>) -> Result<()> {
         Ok(())
     }
@@ -232,7 +233,7 @@ fn generic_replace_preserves_the_previous_file_when_copy_is_rejected() -> Result
         &source_path,
         &target_path,
         &entry,
-        &expected_target,
+        expected_target,
         &mut report,
     )
     .is_err());
@@ -259,7 +260,8 @@ fn generic_replace_preserves_the_previous_file_when_copy_is_cancelled() -> Resul
         path: target_dir.clone(),
     };
     let entry = source.entry(&source_path)?;
-    let expected_target = target.entry(&target_path)?;
+    let target_entry = target.entry(&target_path)?;
+    let expected_target = target.review_replacement(&target_path, &target_entry)?;
     fn cancel_bytes(pulse: Pulse<'_>) -> Result<()> {
         match pulse {
             Pulse::Bytes(_) => anyhow::bail!("cancelled"),
@@ -273,7 +275,7 @@ fn generic_replace_preserves_the_previous_file_when_copy_is_cancelled() -> Resul
         &source_path,
         &target_path,
         &entry,
-        &expected_target,
+        expected_target,
         &mut report,
     )
     .is_err());
@@ -300,7 +302,8 @@ fn replace_unmodified_file() -> Result<()> {
         path: target_dir.clone(),
     };
     let entry = source.entry(&source_path)?;
-    let expected_target = target.entry(&target_path)?;
+    let target_entry = target.entry(&target_path)?;
+    let expected_target = target.review_replacement(&target_path, &target_entry)?;
     fn report(_: Pulse<'_>) -> Result<()> {
         Ok(())
     }
@@ -311,7 +314,7 @@ fn replace_unmodified_file() -> Result<()> {
         &source_path,
         &target_path,
         &entry,
-        &expected_target,
+        expected_target,
         &mut report,
     )?;
     assert_eq!(fs::read(target_path)?, b"new contents");
@@ -334,8 +337,9 @@ fn move_over_unmodified_file() -> Result<()> {
     let target = GenericPane::Local {
         path: target_dir.clone(),
     };
-    let expected_target = target.entry(&target_path)?;
-    generic_replace_rename(&target, &source_path, &target_path, &expected_target)?;
+    let target_entry = target.entry(&target_path)?;
+    let expected_target = target.review_replacement(&target_path, &target_entry)?;
+    generic_replace_rename(&target, &source_path, &target_path, expected_target)?;
     assert!(!source_path.exists());
     assert_eq!(fs::read(target_path)?, b"new contents");
     assert_eq!(fs::read_dir(target_dir)?.count(), 1);
@@ -359,22 +363,35 @@ fn generic_replace_keeps_a_destination_changed_after_review() -> Result<()> {
         path: target_dir.clone(),
     };
     let entry = source.entry(&source_path)?;
-    let expected_target = target.entry(&target_path)?;
+    let target_entry = target.entry(&target_path)?;
+    let expected_target = target.review_replacement(&target_path, &target_entry)?;
+    // Fast in-place writes can keep the same timestamp on Windows. Force the
+    // collision so this check does not depend on the test runner's clock.
+    let modified = fs::metadata(&target_path)?.modified()?;
     fs::write(&target_path, b"concurrent update")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target_path)?
+        .set_times(fs::FileTimes::new().set_modified(modified))?;
+    assert!(target.entry(&target_path)? == target_entry);
     fn report(_: Pulse<'_>) -> Result<()> {
         Ok(())
     }
     let mut report = report;
-    assert!(generic_replace_tree(
+    let error = generic_replace_tree(
         &source,
         &target,
         &source_path,
         &target_path,
         &entry,
-        &expected_target,
+        expected_target,
         &mut report,
     )
-    .is_err());
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Destination changed, refresh and try again"
+    );
     assert_eq!(fs::read(target_path)?, b"concurrent update");
     assert_eq!(fs::read_dir(target_dir)?.count(), 1);
     Ok(())

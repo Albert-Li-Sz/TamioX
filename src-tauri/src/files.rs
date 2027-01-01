@@ -418,7 +418,44 @@ enum GenericPane {
     },
 }
 
+struct ReplacementTarget<'a> {
+    entry: &'a Entry,
+    digest: Option<[u8; 32]>,
+}
+
 impl GenericPane {
+    // Two in-place writes can share a file ID, size and modification time.
+    // Read only local files selected for replacement, never an entire listing.
+    fn review_replacement<'a>(
+        &self,
+        path: &Path,
+        entry: &'a Entry,
+    ) -> Result<ReplacementTarget<'a>> {
+        let digest = if matches!(self, Self::Local { .. }) && !entry.dir && !entry.link {
+            use std::io::Read;
+
+            let mut file = local::reader(path, entry)?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 64 * 1024];
+            let mut remaining = entry.size;
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                remaining = remaining
+                    .checked_sub(count as u64)
+                    .context("Destination changed, refresh and try again")?;
+                hash.update(&buffer[..count]);
+            }
+            ensure!(remaining == 0, "Destination changed, refresh and try again");
+            Some(hash.finalize().into())
+        } else {
+            None
+        };
+        Ok(ReplacementTarget { entry, digest })
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Local { path } | Self::Remote { path, .. } => path,
@@ -525,7 +562,7 @@ fn generic_replace_tree(
     source: &Path,
     target: &Path,
     entry: &Entry,
-    expected_target: &Entry,
+    expected_target: ReplacementTarget<'_>,
     report: &mut dyn for<'a> FnMut(Pulse<'a>) -> Result<()>,
 ) -> Result<()> {
     let staging = generic_temporary_sibling(to, target, "staging")?;
@@ -553,7 +590,7 @@ fn generic_replace_rename(
     side: &GenericPane,
     source: &Path,
     target: &Path,
-    expected_target: &Entry,
+    expected_target: ReplacementTarget<'_>,
 ) -> Result<()> {
     let staging = generic_temporary_sibling(side, target, "staging")?;
     side.mkdir(&staging)?;
@@ -565,7 +602,7 @@ fn install_replacement(
     staging: &Path,
     source: &Path,
     target: &Path,
-    expected: &Entry,
+    expected: ReplacementTarget<'_>,
 ) -> Result<()> {
     // Keep the basename unchanged. Remote version stamps and hidden flags can
     // depend on it, and the old name may itself be "content".
@@ -574,7 +611,7 @@ fn install_replacement(
         let previous = directory.join(target.file_name().context("Missing filename")?);
         side.mkdir(&directory)?;
         ensure!(
-            side.lookup(target)?.as_ref() == Some(expected),
+            side.lookup(target)?.as_ref() == Some(expected.entry),
             "Destination changed, refresh and try again"
         );
         side.rename(target, &previous)?;
@@ -589,7 +626,8 @@ fn install_replacement(
     };
     let install = || -> Result<()> {
         ensure!(
-            side.lookup(&previous)?.as_ref() == Some(expected),
+            side.lookup(&previous)?.as_ref() == Some(expected.entry)
+                && side.review_replacement(&previous, expected.entry)?.digest == expected.digest,
             "Destination changed, refresh and try again"
         );
         side.rename(source, target)
@@ -782,17 +820,14 @@ fn generic_transfer(
         }
     }
     ensure!(!move_item || same_remote, "Moves require the same server");
+    let replacement = match (collision, existing.as_ref()) {
+        (Collision::Replace, Some(item)) => Some(target_side.review_replacement(&target, item)?),
+        _ => None,
+    };
     if move_item {
         ensure!(source_side.entry(&source)? == entry, "Source changed");
-        if collision == Collision::Replace && existing.is_some() {
-            generic_replace_rename(
-                &target_side,
-                &source,
-                &target,
-                existing
-                    .as_ref()
-                    .context("Destination changed, refresh and try again")?,
-            )?;
+        if let Some(expected) = replacement {
+            generic_replace_rename(&target_side, &source, &target, expected)?;
         } else {
             source_side.rename(&source, &target)?;
         }
@@ -821,7 +856,7 @@ fn generic_transfer(
                         &child_source,
                         &child_target,
                         &child,
-                        &old,
+                        target_side.review_replacement(&child_target, &old)?,
                         report,
                     )?;
                 }
@@ -836,16 +871,14 @@ fn generic_transfer(
                 )?;
             }
         }
-    } else if collision == Collision::Replace && existing.is_some() {
+    } else if let Some(expected) = replacement {
         generic_replace_tree(
             &source_side,
             &target_side,
             &source,
             &target,
             &entry,
-            existing
-                .as_ref()
-                .context("Destination changed, refresh and try again")?,
+            expected,
             report,
         )?;
     } else {
@@ -877,7 +910,15 @@ fn generic_transfer_tree_merge(
             if child.dir {
                 generic_transfer_tree_merge(from, to, &child_source, &child_target, report)?;
             } else {
-                generic_replace_tree(from, to, &child_source, &child_target, &child, &old, report)?;
+                generic_replace_tree(
+                    from,
+                    to,
+                    &child_source,
+                    &child_target,
+                    &child,
+                    to.review_replacement(&child_target, &old)?,
+                    report,
+                )?;
             }
         } else {
             generic_copy_tree(from, to, &child_source, &child_target, &child, report)?;
