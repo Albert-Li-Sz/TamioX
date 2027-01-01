@@ -3,7 +3,7 @@
 The `main` branch targets macOS, Windows and Linux. The desktop interface uses
 React and TypeScript in Tauri 2. Rust owns SSH, local PTYs, file operations,
 the encrypted vault and MCP. This guide tracks the development branch.
-For released builds, see the [v0.9.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.0/docs/desktop.md).
+For released builds, see the [v0.9.1 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.1/docs/desktop.md).
 See the [user guide](guide.zh-CN.md) and [Tamio 0.3.3 comparison](parity.md)
 for the feature inventory and differences from the original Mac client.
 
@@ -35,6 +35,9 @@ Run these commands from the repository root.
 ```sh
 npm ci
 npm test
+node scripts/check-i18n.mjs
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+node scripts/third-party-notices.mjs --check
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
@@ -54,6 +57,25 @@ selection, queues and update state. For an explicit translation report run
 the bundled notices with `node scripts/third-party-notices.mjs` and inspect
 the diff. Run `node scripts/third-party-notices.mjs --check` to compare.
 The notice generator needs the corresponding npm and Cargo package sources.
+
+The Desktop workflow runs the shared checks and SSH loopback fixtures on
+Linux. Clippy also runs on Windows to cover platform-specific code. New
+pushes supersede earlier builds on the same branch. Manual builds run
+separately, and signed distribution jobs skip the Rust build cache.
+
+For the scheduled dependency checks, run these commands from the repository root.
+
+```sh
+npm audit --audit-level=high
+cargo install cargo-audit --version 0.23.0 --locked
+node scripts/audit-cargo.mjs
+```
+
+The Rust check shows every advisory and compares the lockfile with Cargo's
+dependency tree for all targets and features, including build and test
+dependencies. Vulnerabilities in that tree fail the check. Optional packages
+present only in the lockfile remain visible. To check every locked package
+regardless of its use, run `cargo audit --file src-tauri/Cargo.lock`.
 
 On macOS run `sh tests/nativeTray.sh` for offscreen AppKit checks. The
 test does not exercise Dock activation, focus changes between apps or a real
@@ -114,7 +136,7 @@ Tauri reads the platform configuration in `src-tauri` and writes packages to
 | Build host | Configuration | Output |
 | --- | --- | --- |
 | Windows | `tauri.windows.conf.json` | `msi/*.msi` |
-| macOS | `tauri.macos.conf.json` | `dmg/*.dmg` |
+| macOS | `tauri.macos.conf.json` | `dmg/*.dmg` and, in CI, `macos/*.tar.gz` for in-app updates |
 | Linux | `tauri.linux.conf.json` | `appimage/*.AppImage` and `deb/*.deb` |
 
 The [Desktop workflow](../.github/workflows/desktop.yml) tests all three
@@ -124,12 +146,33 @@ Two stdio clients check initialization, the list of 24 tools, the hosts resource
 and ping over the platform's transport. These checks use no saved servers.
 Linux uses Xvfb, a private D-Bus session and a temporary keyring.
 Ordinary Mac CI applies an ad hoc signature, mounts the DMG read-only and
-checks the signature, app ID and version. Keep all signing in CI.
+checks the signature, app ID and version. CI archives the verified app on
+that image, then extracts it using the updater and runs the same identity and
+signature checks. Keep all distribution signing in CI.
+
+For a local macOS Launch Services check, run
+`cargo test --manifest-path src-tauri/Cargo.toml --locked launch_services_passes -- --ignored`.
+It launches only a disposable background probe with its own app ID and checks
+that the updater accepts a startup confirmation for the expected version only.
+To check a signed archive without launching it, set `TAMIOX_TEST_ARCHIVE` to its
+absolute path and run
+`cargo test --manifest-path src-tauri/Cargo.toml --locked check_ci_update_archive -- --ignored`.
+Use an archive matching the current project version.
+
+On disposable GitHub-hosted runners, [the upgrade test](../scripts/test-upgrade.py)
+compares the new packages with an older release whose checksum list is pinned
+in the script. It installs successive MSI and DEB packages and checks atomic
+replacement and reversal for AppImage and macOS. For a Mac build without a
+pinned Apple team, it also runs the updater against disposable copies and
+simulates successful and failed first launches after installation on quit.
+The historical Mac baseline uses an ad hoc signature.
 
 ### Sign a distribution
 
-The project signs one manifest covering all four installers. Apple Developer
-ID signing and notarization are optional and independent of this signature.
+The project signs two manifests covering all four installers and the macOS
+app archive. Apple Developer ID signing and notarization are optional and
+independent of these signatures. A Mac build that pins an Apple team requires
+the same team and a successful system assessment for the replacement app.
 
 1. Configure `TAMIOX_UPDATE_PUBLIC_KEY` as a GitHub Actions variable containing
    the Base64 encoding of the Ed25519 public key in DER SPKI format. Store the
@@ -137,16 +180,22 @@ ID signing and notarization are optional and independent of this signature.
    secret. Keep this key pair stable across releases. Installed clients use
    their embedded public key to verify the next release.
 2. Run **Desktop** manually on the `vX.Y.Z` tag matching the project version.
-   Enable `distribution`. This pins the public key in each build, signs
-   `SHA256SUMS` and verifies the signature. By default the Mac app uses an
-   ad hoc signature and the user installs the DMG manually.
+   Enable `distribution`. This pins the public key in each build. CI creates
+   `latest.json` with the app ID, version, filenames, lengths and SHA-256 hashes.
+   It signs the exact bytes of each manifest and verifies both signatures.
+   The default Mac build uses an ad hoc signature. System security prompts
+   can still appear on first launch and after an update.
 3. For an Apple-notarized build, also enable `apple_notarization` on that run.
    Set the `TAMIOX_APPLE_TEAM_ID` variable and the `DEVELOPER_ID_P12`,
    `DEVELOPER_ID_P12_PASSWORD`, `NOTARY_APPLE_ID` and `NOTARY_PASSWORD` secrets
    beforehand. A failed signing or notarization step stops distribution.
-4. Publish the four installers, `SHA256SUMS` and `SHA256SUMS.sig` together from
-   the final verified artifact. The workflow only uploads artifacts. Publishing
-   a GitHub release is a separate step.
+4. Attach the four installers, `TamioX_X.Y.Z_aarch64.tar.gz`, `latest.json`,
+   `latest.json.sig`, `SHA256SUMS` and `SHA256SUMS.sig` from the final verified
+   artifact to the draft release. Keep the last two files for older clients.
+   Publish after all nine assets finish uploading. The workflow itself only
+   uploads artifacts. For a preview, mark the GitHub release as a prerelease
+   and keep the numeric tag for Windows Installer compatibility. Promote the
+   same artifacts to stable or assign a higher version to any rebuild.
 
 CI artifacts may share a version with an earlier release. Identify test builds
 by commit and download stable builds from GitHub Releases.
@@ -208,7 +257,7 @@ by commit and download stable builds from GitHub Releases.
   use v1. Restoring grant history never authorizes a client. Use a temporary
   vault and synthetic output when testing redaction, retention, capacity
   limits and export.
-- **Updates.** Release builds can check GitHub daily. Automatic downloads and
+- **Updates.** Release builds can check GitHub every 12 hours. Automatic downloads and
   automatic installation require separate opt-ins. Builds with a pinned key
   require a valid Ed25519 signature on the manifest and a matching SHA-256
   digest for the selected package. Users on v0.4.0 must manually install

@@ -23,13 +23,13 @@ TamioX 将终端、文件、桌面、监控、端口转发和 MCP 审计放进�
 
 ## 直接下载
 
-以下链接指向 v0.9.0 Release 的安装包。发布清单同时提供 SHA-256 和独立 Ed25519 签名。
+以下链接指向 v0.9.1 Release 的安装包。发布清单同时提供 SHA-256 和独立 Ed25519 签名。
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_x64_en-US.msi) |
-| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_aarch64.dmg) |
-| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.deb) |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_amd64.deb) |
 
 ## 开发、测试与打包
 
@@ -46,7 +46,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-桌面开发和打包说明在 [`docs/desktop.md`](docs/desktop.md)。SSH/SFTP 回环测试可以运行 `python3 scripts/test-loopback.py`。发布流程会在 GitHub Actions 构建 Windows MSI、macOS DMG、Linux AppImage 和 Linux DEB。
+桌面开发和打包说明在 [`docs/desktop.md`](docs/desktop.md)。SSH/SFTP 回环测试可以运行 `python3 scripts/test-loopback.py`。GitHub Actions 会构建 Windows MSI、macOS DMG、Linux AppImage 和 Linux DEB，并从 DMG 生成用于 macOS 应用内更新的完整应用压缩包。
 
 ## 安全说明
 

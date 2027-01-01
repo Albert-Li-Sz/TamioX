@@ -1,6 +1,6 @@
-# TamioX updates and MCP audit
+# TamioX desktop guide
 
-This guide covers TamioX v0.9.0. See the [installation guide](../README.en.md#download-and-install)
+This guide covers TamioX v0.9.1. For the previous release, see the [v0.9.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.0/docs/guide.en.md). See the [download page](https://albert-li-sz.github.io/TamioX/download.html)
 for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
 for the full set of desktop features.
 
@@ -22,30 +22,119 @@ switching tabs. Unsaved password and private key inputs clear on a switch.
 
 ## Server flags and monitor refresh
 
-TamioX displays a flag before the server name when it can identify the region
-of a public IP address. If the region is missing, TamioX sends that public IP
-to ipapi.co for a lookup. It skips hostnames and private addresses and omits
-the flag when the region is unknown.
+Country flags are on by default. TamioX sends an unmatched public IP
+from a saved server to ipapi.co. It stores the result in the local encrypted
+cache. Profiles sharing an IP reuse that result, even after restarting,
+renaming a server, changing its port or moving it between groups. Only a
+new IP with no saved result requires a lookup. Hostnames, private addresses
+and unsaved edits are skipped. If the first lookup fails, toggle flags off
+and on or restart after the network recovers.
+
+Turn off **Country flags** in **Settings → Screen sharing** to hide flags and
+stop lookups. Hiding addresses also hides flags and pauses lookups.
 
 **Overview**, **Processes** and **Containers** share the refresh interval in
 the upper right. The default is 3 seconds. Changing the interval preserves the
 overview history. Click the refresh icon to update the current tab immediately.
 
+In **History and alerts**, review five-minute CPU, memory and disk peaks
+for the last day or week. Gaps indicate missing samples. History stays on
+this device. Set a group threshold or override it for one server. The panel
+shows threshold and recovery events while sampling is active. Optional
+SSH alerts exclude authentication failures and detected local outages.
+Background notifications omit server details.
+
+In **Containers**, select a Compose project and optionally a service.
+Review up to 100 targets before starting stopped containers or stopping
+or restarting running containers. A changed set requires a fresh review.
+Right-click a container for **Resource history** (up to 60 samples while
+visible). Choose **Logs** and use terminal search to find a message.
+
+## Workspaces and sessions
+
+1. Open **Command palette** in the sidebar, or press Command+Shift+P on
+   macOS or Ctrl+Shift+P on Windows and Linux. Search sessions, servers,
+   actions and snippets. Selecting a snippet opens a preview.
+2. In **Environment labels**, select a group. Set a label and color for
+   the group or override the label for a particular server.
+3. Open your sessions. Drag a pane header to an edge to reposition the
+   terminal. Drag the divider to resize, or double-click for equal panes.
+   Open **Workspaces**, name the layout and save it.
+4. At startup, review the previous layout or a named one. Select individual
+   sessions to restore. Cancel to skip reconnection. Restored terminals skip
+   startup snippets and do not replay earlier input.
+5. To keep a program running on a server with tmux installed, choose
+   **tmux sessions**, pick a group and a verified server, and attach to an
+   existing session or start a new one. Press Ctrl+B then D to detach.
+   Reconnecting only attempts to attach to the saved name.
+
+Upgrade all devices before enabling **Named workspaces** in sync settings.
+Older clients cannot read files containing layouts. A shared layout includes
+server references. Paths, tmux commands, credentials and trust decisions stay
+out of the layout. Credential sync is a separate option. Check the received
+layout and select the sessions to open on this device.
+
+## Work with SFTP files
+
+- **Temporary sudo access.** If SFTP denies a directory listing, check
+  the server and path before choosing **Use sudo**. Enter a separate password
+  if prompted. TamioX never saves it or reuses the SSH password. Only this
+  pane gets administrator read and write access. Click **sudo ×**, switch
+  servers, disconnect or close the pane to end access. The server must allow
+  OpenSSH's sftp-server through sudo without a terminal or additional
+  authentication steps. Use regular transfers while elevated. Resumable
+  transfers require leaving sudo first.
+- **Resume a copy.** Pick a destination folder in the opposite pane.
+  Right-click a single file and choose **Resumable copy**. The target must
+  be new. After an interruption, repeat with the same file and folders.
+  TamioX verifies the partial copy and reads back the result to compare
+  SHA-256 hashes. This uses extra bandwidth. If the source has changed,
+  discard the partial copy before starting over.
+- **Edit text.** Double-click a regular UTF-8 file up to 1 MiB. Search, preview
+  changes and save in place, or use **Save as** to create a separate file in
+  the current folder. If another writer has changed the original, save a copy
+  or discard your edits and reload. The editor preserves a UTF-8 BOM and LF
+  or CRLF endings. It rejects binary files, mixed line endings and links.
+- **Compare folders.** Check top-level entries by size and modification
+  time. Reverse the direction to see the other side. For equal-sized files
+  up to 64 MiB, select **SHA-256** to compare their contents. Select the items
+  to copy. Review links, name conflicts and existing directories separately.
+
+## Batch runs and task timelines
+
+**Run first, then pause** runs the command on the first server. Check its
+result before continuing with the remaining targets. The failure limit
+stops new work from starting. Review confirmed failures before retrying.
+Check the server directly if a command timed out or the connection dropped.
+
+In **MCP Audit**, select a group and server. **Task timeline** shows loaded
+steps matching your current filter. The view is read-only. Cleared or
+filtered records may leave gaps.
+
 ## Install updates
 
 **Moving from v0.3.0 or v0.4.0 requires one manual upgrade.** Those releases
 only check the SHA-256 digest of the installer. Install a build with the
-project's update public key to verify future releases. Such builds also
-check the Ed25519 signature on `SHA256SUMS`. A missing or invalid signature
-or a mismatched package digest stops the update.
+project's update public key to verify future releases. New clients verify
+the Ed25519 signature on `latest.json` and check the platform, version,
+size and SHA-256 digest. Older releases use a signed `SHA256SUMS` file.
+An invalid or incomplete new manifest stops the update.
 
-Open **Settings → About** to check for a new release. Fresh release builds
-check daily. Background downloads require a separate opt-in. You can also
-download a single update from the update dialog.
+Open **Settings → About** to check for a new release. By default, TamioX
+checks every 12 hours. Background downloads require a separate opt-in.
+On retry, TamioX resumes interrupted downloads when the server supports
+byte ranges and verifies the entire file.
+
+The default **Update channel** includes stable releases only. Choose
+**Stable and preview releases** to try prereleases. Switching channels turns
+off automatic installation. Returning to stable never downgrades the app.
+**Skip this version** silences its sidebar notice and stops automatic downloads
+and installation for that version. Check manually and choose **Restore
+reminders** to undo it.
 
 ### Choose when to install
 
-On supported Windows and Linux installations, choose a **Default installation
+On supported macOS, Windows and Linux installations, choose a **Default installation
 option** in **Settings → About → Updates**. The initial selection is **Install
 on quit**.
 
@@ -62,10 +151,16 @@ Enabling background downloads alone leaves installation under your control.
 Cancelling a scheduled installation pauses automatic installation for that
 version. You can still install it manually.
 
-TamioX waits for file transfers, batch commands and MCP tasks to finish.
-Review any SSH sessions and forwards before disconnecting. To interrupt work,
-choose an immediate restart and confirm the affected tasks. Remote commands
-can keep running after the connection closes.
+TamioX waits for file transfers (including terminal `rz` and `sz`), batch
+commands and MCP tasks to finish. To install sooner, review the affected
+tasks, terminals, file sessions, monitors, remote desktops and port forwards.
+Remote commands can keep running after the connection closes.
+
+TamioX checks the package, available space and install location before
+stopping work. If a check fails, your tasks keep running. At startup, the
+updater clears cached installers for the current and older versions and
+partial downloads untouched for seven days. Newer downloads and recovery
+copies are kept.
 
 ### Finish installation
 
@@ -74,7 +169,9 @@ can keep running after the connection closes.
 | Windows MSI | Use the copy installed by Windows Installer. A copied executable needs a manual update. Windows may ask for administrator approval. If the installer requires a Windows restart, TamioX leaves that restart to you. |
 | Linux AppImage | Run an executable, writable AppImage you own in a private writable directory. Avoid links. TamioX keeps the previous version next to it as `TamioX-previous-*.AppImage`. To recover, quit the app and launch the previous copy. |
 | Linux DEB | Updating a DEB installation requires APT, `pkexec` and approval at the desktop authorization prompt. If unavailable, or if new dependencies must be downloaded, locate the verified DEB and [install it manually](../README.en.md#download-and-install). |
-| macOS DMG | Open the verified disk image, quit TamioX and drag the new copy into Applications. The default Mac distribution uses an ad hoc signature and requires manual installation. For eligible signed and notarized builds in Applications, select Install on quit if the update dialog offers it. The update manifest signature is independent of Apple notarization. |
+| macOS in-app update | Keep a copy you own in the system or personal Applications folder. The folder must be writable. TamioX downloads the complete app archive, verifies its identifier, version and code signature, and replaces the app after a normal exit. With **Update and restart**, TamioX attempts to restore the old app if launch fails or the new interface does not confirm startup within 60 seconds. |
+| macOS install on quit | The app stays closed. At the next launch, once the startup check begins, TamioX attempts to restore the old app if the process exits early or the interface does not report readiness within 60 seconds. If macOS blocks the process before it starts, automatic recovery cannot run. With TamioX closed, copy `TamioX.app` from the adjacent `TamioX Recovery-<number>` folder back to its original location. |
+| macOS DMG | Use the disk image for first installation, upgrading an older updater or manual replacement. Quit TamioX and drag the new copy into Applications. The project signature is independent of Apple notarization. macOS may still prompt you before opening an unnotarized app. |
 
 If you cancelled a prompt or the installation result is unclear, check the
 installed version under **Settings → About** before trying again.

@@ -23,13 +23,13 @@ TamioX puts terminals, files, desktops, monitoring, port forwarding and MCP audi
 
 ## Direct downloads
 
-These links point to the v0.9.0 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
+These links point to the v0.9.1 release assets. The release also includes SHA-256 checksums and an independent Ed25519 signature.
 
 | Platform | Package |
 | --- | --- |
-| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_x64_en-US.msi) |
-| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_aarch64.dmg) |
-| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.0/TamioX_0.9.0_amd64.deb) |
+| Windows x64 | [MSI](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_x64_en-US.msi) |
+| macOS Apple Silicon | [DMG](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_aarch64.dmg) |
+| Linux x64 | [AppImage](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_amd64.AppImage) · [DEB](https://github.com/Albert-Li-Sz/TamioX/releases/download/v0.9.1/TamioX_0.9.1_amd64.deb) |
 
 ## Development, testing and packaging
 
@@ -46,7 +46,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-Desktop development and packaging are documented in [`docs/desktop.md`](docs/desktop.md). Run `python3 scripts/test-loopback.py` for the SSH/SFTP loopback check. GitHub Actions builds Windows MSI, macOS DMG, Linux AppImage and Linux DEB release artifacts.
+Desktop development and packaging are documented in [`docs/desktop.md`](docs/desktop.md). Run `python3 scripts/test-loopback.py` for the SSH/SFTP loopback check. GitHub Actions builds Windows MSI, macOS DMG, Linux AppImage and Linux DEB packages. It also archives the app from the DMG for in-app macOS updates.
 
 ## Security
 

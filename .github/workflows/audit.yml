@@ -1,0 +1,53 @@
+name: Audit dependencies
+
+on:
+  push:
+    branches: [main]
+    paths: ['package*.json', 'src-tauri/Cargo.*', 'scripts/audit-cargo.mjs', '.github/workflows/audit.yml']
+  pull_request:
+    paths: ['package*.json', 'src-tauri/Cargo.*', 'scripts/audit-cargo.mjs', '.github/workflows/audit.yml']
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm:
+    name: Audit npm dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm audit --audit-level=high
+
+  cargo:
+    name: Audit Cargo dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-bin: false
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: node scripts/audit-cargo.mjs
