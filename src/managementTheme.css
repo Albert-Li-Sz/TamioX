@@ -1,0 +1,264 @@
+/* Workspace views retain the base theme. Only management surfaces opt in. */
+:root {
+  --action-blue: #194afb;
+  --page-inset: 24px;
+  --admin-canvas: #fff;
+  --admin-sidebar: linear-gradient(165deg, #fbf9f7e6, #f5f6fce6);
+  --admin-surface: #fff;
+  --admin-pill: #eff1f5;
+  --admin-selection: #e9ecf2;
+  --admin-segment: #fff;
+  --admin-ink: #171b24;
+  --admin-secondary: #50596a;
+  --admin-tertiary: #636d7c;
+  --admin-accent: var(--action-blue);
+  --admin-line: #e1e5eb;
+  --admin-row: #e6eeff;
+  --admin-panel: #f7f8fa;
+  --admin-sunken: #f6f7f9;
+  --admin-hover: #f4f6fa;
+  --audit-good: #13743c;
+  --audit-warning: #9b5500;
+  --audit-danger: #bf2b36;
+}
+:root[data-theme="dark"] {
+  --action-blue: #2c59df;
+  --admin-canvas: #17191e;
+  --admin-sidebar: linear-gradient(165deg, #25252ae6, #20242de6);
+  --admin-surface: #23262d;
+  --admin-pill: #191c23;
+  --admin-selection: #333945;
+  --admin-segment: #454956;
+  --admin-ink: #f5f5f7;
+  --admin-secondary: #b8bdc8;
+  --admin-tertiary: #a2a7b3;
+  --admin-accent: #9dbaff;
+  --admin-line: #373c47;
+  --admin-row: #253b63;
+  --admin-panel: #20232a;
+  --admin-sunken: #1f2023;
+  --admin-hover: #2b3039;
+  --audit-good: #5cd792;
+  --audit-warning: #ffb340;
+  --audit-danger: #ff8688;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --action-blue: #2c59df;
+    --admin-canvas: #17191e;
+    --admin-sidebar: linear-gradient(165deg, #25252ae6, #20242de6);
+    --admin-surface: #23262d;
+    --admin-pill: #191c23;
+    --admin-selection: #333945;
+    --admin-segment: #454956;
+    --admin-ink: #f5f5f7;
+    --admin-secondary: #b8bdc8;
+    --admin-tertiary: #a2a7b3;
+    --admin-accent: #9dbaff;
+    --admin-line: #373c47;
+    --admin-row: #253b63;
+    --admin-panel: #20232a;
+    --admin-sunken: #1f2023;
+    --admin-hover: #2b3039;
+    --audit-good: #5cd792;
+    --audit-warning: #ffb340;
+    --audit-danger: #ff8688;
+  }
+}
+
+:root:not([data-hud="true"]) .layout[data-management] {
+  background: var(--admin-canvas);
+}
+:where(
+  .layout[data-management] > .appSidebar,
+  .workspaceToolbar:not(.sessionBar),
+  .management.page,
+  .settingsPage,
+  .auditPage,
+  .editorSheet,
+  dialog:has(.mcpApproval)
+) {
+  --surface: var(--admin-surface);
+  --pill: var(--admin-pill);
+  --segment: var(--admin-segment);
+  --selected: var(--admin-selection);
+  --line: var(--admin-line);
+  --secondary: var(--admin-secondary);
+  --tertiary: var(--admin-tertiary);
+  --ink: var(--admin-ink);
+  --accent: var(--admin-accent);
+  --solid: var(--action-blue);
+  --row: var(--admin-row);
+  --panel: var(--admin-panel);
+  --sunken: var(--admin-sunken);
+  --hover: var(--admin-hover);
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 12px;
+  --edge: inset 0 0 0 1px var(--line);
+  --glass-border: var(--line);
+  --glass-dialog: color-mix(in srgb, var(--surface) 95%, transparent);
+  color: var(--ink);
+}
+.auditPage, dialog:has(.mcpApproval) {
+  --good: var(--audit-good);
+  --danger: var(--audit-danger);
+  --warning: var(--audit-warning);
+}
+:where(.workspaceToolbar:not(.sessionBar), .management, .settingsPage, .auditPage, .editorSheet) button {
+  font-weight: 500;
+}
+:where(.workspaceToolbar:not(.sessionBar), .management, .settingsPage, .auditPage, .editorSheet) svg.lucide {
+  stroke-width: 1.6;
+}
+:where(.management, .auditPage, .settingsPage) h1 {
+  font-size: 24px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.4px;
+}
+:is(.management, .auditPage) .card {
+  box-shadow: var(--edge);
+}
+.layout[data-management] .gridScroll,
+.auditPage.page {
+  padding: 12px var(--page-inset) 24px;
+}
+
+/* The session toolbar uses the original fixed title and its own command column. */
+.workspaceToolbar:not(.sessionBar) {
+  padding-inline: var(--page-inset);
+}
+.workspaceToolbar:not(.sessionBar) .new {
+  border-radius: var(--radius-sm);
+}
+.workspaceToolbar:not(.sessionBar) .search,
+.workspaceToolbar:not(.sessionBar) .search:focus-within {
+  background: var(--surface);
+  box-shadow: var(--edge);
+  height: 32px;
+}
+:where(.workspaceToolbar:not(.sessionBar), .settingsPage, .auditPage, .editorSheet) input::placeholder {
+  color: var(--tertiary);
+  opacity: 1;
+}
+.workspaceToolbar:not(.sessionBar) > .segments {
+  min-height: 32px;
+}
+:is(.workspaceToolbar:not(.sessionBar), .editorSheet, .management, .settingsPage) .segments {
+  color: var(--secondary);
+}
+:is(.workspaceToolbar:not(.sessionBar), .editorSheet, .management, .settingsPage) .segments button.active {
+  color: var(--ink);
+}
+:is(.workspaceToolbar:not(.sessionBar), .editorSheet, .management, .settingsPage) .slidingSegments::before,
+:is(.editorSheet, .management, .settingsPage) .segments:not(.slidingSegments) button.active {
+  box-shadow: var(--shadow-xs);
+}
+:is(.workspaceToolbar:not(.sessionBar), .editorSheet, .management, .settingsPage) .segments button:focus-visible,
+.layout[data-management] .navScroll button:focus-visible {
+  outline-offset: -2px;
+}
+
+:root .layout[data-management] nav.appSidebar {
+  background: var(--admin-sidebar);
+  box-shadow: var(--edge);
+  --sidebar-leading: 12px;
+  --sidebar-gap: 12px;
+}
+:root:not([data-list-size="small"], [data-list-size="large"]) .layout[data-management] .appSidebar {
+  --sidebar-row: 36px;
+  --sidebar-icon: 18px;
+}
+.layout[data-management] .appSidebar > button:not(.icon, .updateNotice),
+.layout[data-management] .appSidebar .navScroll > button {
+  padding: 6px 12px;
+  gap: var(--sidebar-gap);
+  min-height: var(--sidebar-row, 36px);
+  font-weight: 500;
+}
+.layout[data-management] .appSidebar button:not(.icon) > svg.lucide {
+  color: var(--secondary);
+  opacity: 1;
+  width: var(--sidebar-icon, 18px);
+  height: var(--sidebar-icon, 18px);
+  stroke-width: 1.5;
+}
+.layout[data-management] .appSidebar button small {
+  opacity: 1;
+  color: var(--secondary);
+  background: var(--surface);
+  box-shadow: var(--edge);
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.layout[data-management] .appSidebar button.chosen,
+.layout[data-management] .appSidebar button.chosen svg.lucide {
+  color: var(--ink);
+  font-weight: 600;
+}
+.layout[data-management] .appSidebar h3 {
+  padding: 0 8px 6px 12px;
+  margin: 8px 0 0;
+  color: var(--tertiary);
+}
+
+@media (max-width: 899px) {
+  :root { --page-inset: 16px; }
+  .layout[data-management], .layout[data-management].collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .layout[data-management].collapsed .appSidebar { display: none; }
+  .layout[data-management] > .main { grid-row: 2; }
+  .layout[data-management] nav.appSidebar {
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 8px;
+    margin-bottom: 0;
+    overflow-x: auto;
+  }
+  .layout[data-management] .appSidebar .navTop {
+    height: 36px;
+    padding-inline: 0 8px;
+  }
+  :root[data-native-sidebar="true"] .layout[data-management] .appSidebar .navTop { padding-left: 72px; }
+  .layout[data-management] .appSidebar .navScroll {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    overflow-x: auto;
+    min-width: 120px;
+    padding: 4px;
+  }
+  .layout[data-management] .appSidebar button:not(.icon), .layout[data-management] .appSidebar h3, .layout[data-management] .appSidebar .session {
+    width: auto;
+    flex: none;
+    white-space: nowrap;
+  }
+  .layout[data-management] .appSidebar h3 {
+    margin: 0;
+    padding: 0 8px;
+    align-items: center;
+  }
+  .layout[data-management] .appSidebar .session bdi {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root[data-list-size] .layout[data-management] .appSidebar .session bdi { white-space: nowrap; }
+}
+@media (max-width: 680px) {
+  .workspaceToolbar:not(.sessionBar) {
+    padding-block: 8px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .workspaceToolbar:not(.sessionBar) .groups { max-width: 100%; }
+  .workspaceToolbar:not(.sessionBar) .search { flex: 1 1 140px; }
+}

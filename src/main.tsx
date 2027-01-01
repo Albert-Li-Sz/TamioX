@@ -1,4 +1,5 @@
 import "./style.css"
+import "./managementTheme.css"
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { TemporaryVaultNotice, VaultRecovery } from "./Backup"
@@ -984,7 +985,7 @@ function App() {
 
   const hosts = catalog.hosts
   return (
-    <main className={"layout" + (sidebar ? "" : " collapsed")}>
+    <main className={"layout" + (sidebar ? "" : " collapsed")} data-management={main || undefined}>
       <UpdateDialog />
       <Sidebar
         collapsed={!sidebar}
