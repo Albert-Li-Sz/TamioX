@@ -141,7 +141,7 @@ export const newHost = (): Host => ({
   name: "",
   group: "",
   tags: "",
-  auth: "agent",
+  auth: "password",
   identity: "",
   folder: "",
   comment: "",
@@ -384,7 +384,7 @@ export function parseConfig(text: string, existing: Host[]): Host[] {
       case "host":
         current = values
           .filter((n) => /^[a-zA-Z0-9_.:-]+$/.test(n))
-          .map((name) => ({ ...newHost(), name, address: name }))
+          .map((name) => ({ ...newHost(), auth: "agent" as const, name, address: name }))
         result.push(...current)
         break
       case "hostname":

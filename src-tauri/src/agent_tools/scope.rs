@@ -80,7 +80,17 @@ pub(super) fn forward(a: &Vault, b: &Vault, expected: &Forward) -> Result<()> {
         ensure!(b.host(&expected.host).is_err(), CHANGED);
         return Ok(());
     }
-    server(a, b, &expected.host)
+    forward_server(a, b, &expected.host)
+}
+
+fn forward_server(a: &Vault, b: &Vault, id: &str) -> Result<()> {
+    server(a, b, id)?;
+    let h = a.host(id)?;
+    if h.enabled_protocols().contains(&crate::store::Protocol::Ssh) {
+        ensure!(a.ssh_login(id).ok() == b.ssh_login(id).ok(), CHANGED);
+        login(a, b, &h.for_protocol(crate::store::Protocol::Ssh))?;
+    }
+    Ok(())
 }
 
 pub(super) fn execution(a: &Vault, b: &Vault, plan: &Plan) -> Result<()> {
@@ -163,7 +173,7 @@ pub(super) fn change(a: &Vault, b: &Vault, change: &Change) -> Result<()> {
         }
         Change::Forward(f, _) => {
             b.check_new_id(&f.id)?;
-            server(a, b, &f.host)?;
+            forward_server(a, b, &f.host)?;
         }
         Change::DeleteForward(id) => forward(a, b, records::forward(a, id)?)?,
     }

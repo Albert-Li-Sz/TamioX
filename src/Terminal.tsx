@@ -13,7 +13,7 @@ import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
 import { Minus, PanelRight, Plus, RotateCw, Search, X } from "lucide-react"
-import { call, stream, t } from "./api"
+import { call, choosePath, choosePaths, stream, t, type TerminalTransfer } from "./api"
 import { pct, type Metric, type Snippet } from "./model"
 import { metricBytes } from "./monitorModel"
 import type { SessionState } from "./sessionModel"
@@ -53,6 +53,7 @@ export interface Shell {
 interface TerminalProps {
   shell: Shell
   active: boolean
+  visible: boolean
   snippets: Snippet[]
   label?: string
   font?: number
@@ -96,6 +97,7 @@ function retryMessage(retry: Disconnected["retry"], seconds = retrySeconds) {
 function TerminalPaneView({
   shell,
   active,
+  visible,
   snippets,
   label,
   font,
@@ -120,6 +122,7 @@ function TerminalPaneView({
   const [ready, setReady] = useState(false)
   const [title, setTitle] = useState("")
   const [notice, notify] = useState("")
+  const [transfer, setTransfer] = useState<(TerminalTransfer & { id: string })>()
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null)
   const [zoom, setZoom] = useState<number>()
   const [showSnippets, setShowSnippets] = useState(panelShown)
@@ -382,6 +385,18 @@ function TerminalPaneView({
           if (shell.host) log(attempt.serial ? t("Reconnected") : t("Connected"))
         }
         switch (event.type) {
+          case "transfer": {
+            const value = event.value
+            if (value.phase === "progress" || value.phase === "choose") {
+              setTransfer({ ...value, id })
+            } else {
+              setTransfer(undefined)
+              if (value.phase === "done") notify(t("ZMODEM transfer complete"))
+              if (value.phase === "error") notify(t("ZMODEM transfer failed") + " · " + t(value.error))
+              if (canPrompt()) term.focus()
+            }
+            break
+          }
           case "data":
             queueOutput(Uint8Array.from(atob(event.value), (c) => c.charCodeAt(0)))
             break
@@ -426,6 +441,7 @@ function TerminalPaneView({
             const retry = terminalRetry(!!shell.host, status, connected.current ? 0 : attempt.retries)
             connected.current = false
             ended = true
+            setTransfer(undefined)
             setReady(false)
             runtime.cancelPending()
             clipboard.cancel()
@@ -557,7 +573,7 @@ function TerminalPaneView({
   return (
     <section
       className="terminalPane"
-      hidden={!active}
+      hidden={!visible}
       onKeyDown={(e) => {
         if ((e.target as Element).closest(".termRoot") || e.nativeEvent.isComposing) return
         if (
@@ -572,6 +588,7 @@ function TerminalPaneView({
     >
       <div className="termColumn">
         <div className="termSurface">
+          {transfer && <TransferBar key={transfer.token} transfer={transfer} active={active} label={identity} notify={notify} />}
           {end && (
             <DisconnectedBanner
               remote={!!shell.host}
@@ -628,11 +645,64 @@ function TerminalPaneView({
 export const TerminalPane = memo(TerminalPaneView, (previous, next) =>
   previous.shell === next.shell &&
   previous.active === next.active &&
+  previous.visible === next.visible &&
   previous.snippets === next.snippets &&
   previous.label === next.label &&
   previous.font === next.font &&
   previous.metric === next.metric,
 )
+
+function TransferBar({ transfer, active, label, notify }: {
+  transfer: TerminalTransfer & { id: string }
+  active: boolean
+  label: string
+  notify: (message: string) => void
+}) {
+  const { id, token, phase, upload, name, bytes, total } = transfer
+  const title = t(upload ? "Choose files to upload" : "Save received file")
+  const prompted = useRef(false)
+  const [choosing, setChoosing] = useState(false)
+  async function respond(paths: string[]) {
+    await call("input", { id, transfer: { token, paths } }).catch((error) => notify(String(error)))
+  }
+  async function choose() {
+    setChoosing(true)
+    try {
+      const options = { title: title + " · " + label }
+      if (upload) await respond(await choosePaths("file", options))
+      else {
+        const path = await choosePath("save", { ...options, defaultPath: name })
+        await respond(path ? [path] : [])
+      }
+    } catch (e) {
+      notify(String(e))
+      await respond([])
+    } finally {
+      setChoosing(false)
+    }
+  }
+  useEffect(() => {
+    if (phase !== "choose" || prompted.current) return
+    prompted.current = true
+    // Background sessions must not open native dialogs over a different server.
+    if (active && document.hasFocus() && !document.querySelector("dialog[open]")) void choose()
+  }, [phase, active])
+  return (
+    <div className="terminalTransfer inline" role="status">
+      <strong>{upload ? "rz ↑" : "sz ↓"}</strong>
+      <bdi className="grow" title={name}>{name}</bdi>
+      {phase === "choose" ? (
+        <button className="primary" disabled={choosing} onClick={() => void choose()}>{title}</button>
+      ) : (
+        <>
+          <progress max={total || 1} value={total ? bytes : undefined} />
+          <small>{metricBytes(bytes)}{total != null && " / " + metricBytes(total)}</small>
+        </>
+      )}
+      <button className="border" onClick={() => void respond([])}>{t("Cancel")}</button>
+    </div>
+  )
+}
 
 function DisconnectedBanner({
   remote,

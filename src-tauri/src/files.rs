@@ -218,7 +218,7 @@ fn safe_remote_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn safe_name(name: &str) -> Result<()> {
+pub(crate) fn safe_name(name: &str) -> Result<()> {
     safe_remote_name(name)?;
     #[cfg(windows)]
     {

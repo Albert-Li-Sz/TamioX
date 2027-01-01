@@ -16,6 +16,7 @@ use std::{
 use tauri::ipc::Channel;
 
 mod shell;
+pub mod zmodem;
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
@@ -29,12 +30,14 @@ pub enum Event {
         identity: Option<String>,
     },
     Progress(u64),
+    Transfer(zmodem::Notice),
     Ready,
     End(String),
 }
 pub enum Input {
     Data(Vec<u8>),
     Size(u16, u16),
+    Transfer(zmodem::Choice),
     Stop,
 }
 #[derive(Default, Clone)]
@@ -309,6 +312,8 @@ struct Pending {
     resize: Option<(u16, u16)>,
     starting: bool,
     stopped: bool,
+    transferring: bool,
+    choice: Option<zmodem::Choice>,
 }
 
 impl Pending {
@@ -335,7 +340,9 @@ impl Pending {
                     self.stopped = true;
                     return false;
                 }
-                Ok(Input::Data(bytes)) => self.push(bytes),
+                Ok(Input::Data(bytes)) if !self.transferring => self.push(bytes),
+                Ok(Input::Data(_)) => {}
+                Ok(Input::Transfer(choice)) => self.choice = Some(choice),
                 Ok(Input::Size(cols, rows)) => self.resize = Some((cols, rows)),
                 Err(TryRecvError::Empty) => return true,
             }
@@ -485,6 +492,7 @@ fn pump(
     let mut buf = [0; 16384];
     let mut keepalive = Instant::now();
     let mut ready = !pending.starting;
+    let mut bridge = zmodem::Bridge::default();
     if ready {
         events.send(Event::Ready)?;
     }
@@ -492,6 +500,7 @@ fn pump(
         if channel.eof() {
             break;
         }
+        bridge.tick(pending, &mut |event| Ok(events.send(event)?))?;
         if let Some((cols, rows)) = pending.resize {
             match channel.request_pty_size(cols.into(), rows.into(), None, None) {
                 Ok(()) => pending.resize = None,
@@ -516,7 +525,7 @@ fn pump(
             Ok(0) if channel.eof() => break,
             Ok(0) => {}
             Ok(n) => {
-                events.send(Event::Data(STANDARD.encode(&buf[..n])))?;
+                bridge.feed(&buf[..n], pending, &mut |event| Ok(events.send(event)?))?;
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

@@ -64,12 +64,16 @@ import {
   ownersFor,
   recentAfterClose,
   reconnectable,
+  otherPane,
+  type Split,
   type Owner,
   type RouteKind,
   type SessionState,
 } from "./sessionModel"
 import { Sidebar } from "./Sidebar"
 import type { SettingsSection } from "./Settings"
+import { TerminalDeck } from "./TerminalDeck"
+import { SourcePicker } from "./ServerPicker"
 import type { Shell } from "./Terminal"
 import { checkForUpdates, plannedUpdate, UpdateDialog, useUpdateChecks } from "./Updates"
 import { useUpdateWait } from "./UpdateWait"
@@ -80,7 +84,7 @@ const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.T
 const DesktopPane = lazy(() => import("./Desktop").then((m) => ({ default: m.Desktop })))
 const FilesPane = lazy(() => import("./Files").then((m) => ({ default: m.Files })))
 const SettingsPage = lazy(() => import("./Settings").then((m) => ({ default: m.SettingsPage })))
-const Audit = lazy(() => import("./Audit").then((m) => ({ default: m.Audit })))
+const Audit = lazy(() => import("./AuditHome").then((m) => ({ default: m.Audit })))
 const EditorModal = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })))
 const ImportModal = lazy(() => import("./Import").then((m) => ({ default: m.Import })))
 const BatchSnippetModal = lazy(() => import("./BatchSnippet").then((m) => ({ default: m.BatchSnippet })))
@@ -158,6 +162,10 @@ function App() {
     [catalog, shells, files, monitors, desktops],
   )
   const owner = useMemo(() => owners.find((o) => o.routes.some((r) => r.id === page)), [owners, page])
+  const [split, setSplit] = useState<Split>()
+  const [splitting, setSplitting] = useState(false)
+  const partner = otherPane(split, page)
+  const visibleSplit = partner && shells.some((s) => s.id === partner) ? split : undefined
   const selectedShell = useMemo(() => shells.find((s) => s.id === page), [shells, page])
   const main = mainPlaces.includes(page)
   const manage = Object.hasOwn(kindsMap, page)
@@ -464,7 +472,8 @@ function App() {
       container,
       account,
       protocol: selected,
-    }: { force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
+      splitFrom,
+    }: { splitFrom?: string; force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
   ) {
     const routed = h && selected ? routedHost(h, selected) : h
     const id = crypto.randomUUID()
@@ -489,7 +498,8 @@ function App() {
       directory,
     }
     setShells((old) => [...old, next])
-    if (!h || force || getPreferences().openSession) go(id)
+    if (splitFrom) setSplit({ first: splitFrom, second: id, stacked: false, ratio: 50 })
+    if (!h || splitFrom || force || getPreferences().openSession) go(id)
   }
   function showFiles(h: Host, selected?: Protocol) {
     const chosen = rememberedProtocol(h, "files", selected)
@@ -537,10 +547,10 @@ function App() {
       if (tool === "monitor") monitor(h)
     }
   }
-  function duplicateShell(o: Owner, id?: string) {
+  function duplicateShell(o: Owner, id?: string, splitFrom?: string) {
     const host = o.host
     if (!host) {
-      if (o.routes.some((r) => r.shell && !r.shell.host)) shell()
+      if (o.routes.some((r) => r.shell && !r.shell.host)) shell(undefined, { splitFrom })
       else report("Server unavailable")
       return
     }
@@ -548,7 +558,7 @@ function App() {
     if (!route?.shell || !canReconnect(route.shell)) return report("Server changed.")
     const selected = (route.shell.binding?.protocol as Protocol | undefined) ?? protocol(host)
     enable(routedHost(host, selected), () =>
-      shell(host, { force: true, account: route.shell?.binding?.account, protocol: selected }),
+      shell(host, { force: true, account: route.shell?.binding?.account, protocol: selected, splitFrom }),
     )
   }
   function canReconnect(s: Shell) {
@@ -607,7 +617,7 @@ function App() {
   function startForward(rule: Forward, next = current.current) {
     const h = next.hosts.find((h) => h.id === rule.host)
     if (!h) return report("Server unavailable")
-    enable(h, () => void forwards.start(rule.id).catch(report))
+    enable(routedHost(h, "ssh"), () => void forwards.start(rule.id).catch(report))
   }
   function toggle(rule: Forward) {
     if (forwards.active[rule.id]) void forwards.stop(rule.id).catch(report)
@@ -831,7 +841,8 @@ function App() {
     finishClose(closing)
   }
   function finishClose(closing: Set<string>) {
-    const next = fallbackPage(page, closing, lastPlace.current)
+    const next = partner && closing.has(page) && !closing.has(partner) ? partner : fallbackPage(page, closing, lastPlace.current)
+    setSplit((old) => old && (closing.has(old.first) || closing.has(old.second)) ? undefined : old)
     setShells((old) => old.filter((s) => !closing.has(s.id)))
     setFiles((old) => old.filter((id) => !closing.has(id)))
     setMonitors((old) => old.filter((id) => !closing.has(monitorRoute(id))))
@@ -1002,6 +1013,9 @@ function App() {
             catalog={catalog}
             owner={owner}
             canDuplicate={!selectedShell || canReconnect(selectedShell)}
+            split={visibleSplit}
+            openSplit={() => setSplitting(true)}
+            changeSplit={setSplit}
             selectTool={selectTool}
             duplicate={duplicateShell}
             close={(id) => void closeSessions([id])}
@@ -1089,7 +1103,7 @@ function App() {
         )}
         {page === "audit" && loaded && (
           <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
-            <Audit sidebarCollapsed={!sidebar} onToggleSidebar={toggleSidebar} temporary={catalog.temporary} />
+            <Audit hosts={hosts} sidebarCollapsed={!sidebar} onToggleSidebar={toggleSidebar} temporary={catalog.temporary} />
           </Suspense>
         )}
         {page === "settings" && loaded && (
@@ -1108,11 +1122,14 @@ function App() {
           </Suspense>
         )}
         <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
-          {shells.map((s) => (
+          <TerminalDeck shells={shells} page={page} split={visibleSplit} update={setSplit} focus={go}
+            label={terminalLabel} close={(id) => void closeSessions([id])}>
+            {(s, shown) => (
             <TerminalPane
               key={s.id}
               shell={s}
               active={!background && page === s.id}
+              visible={!background && shown}
               canReconnect={canReconnect}
               snippets={catalog.snippets}
               font={prefs.font}
@@ -1127,8 +1144,32 @@ function App() {
               onTitle={(title) => setTitles((old) => (old[s.id] === title ? old : { ...old, [s.id]: title }))}
               onState={(state) => setStates((old) => (old[s.id] === state ? old : { ...old, [s.id]: state }))}
             />
-          ))}
+            )}
+          </TerminalDeck>
         </Suspense>
+        {splitting && selectedShell && owner && (
+          <SourcePicker
+            hosts={hosts.filter((h) => protocolsForCategory(h, "terminal").length)}
+            close={() => setSplitting(false)}
+            shortcuts={
+              <div className="inline">
+                {selectedShell.host && <button className="border" disabled={!canReconnect(selectedShell)}
+                  onClick={() => { setSplitting(false); duplicateShell(owner, page, page) }}>
+                  {t("Same server")}
+                </button>}
+                <button className="border" onClick={() => { setSplitting(false); shell(undefined, { splitFrom: page }) }}>
+                  {t("Local Terminal")}
+                </button>
+              </div>
+            }
+            choose={(id) => {
+              setSplitting(false)
+              const target = hosts.find((h) => h.id === id)
+              const selected = target && rememberedProtocol(target, "terminal")
+              if (target && selected) enable(routedHost(target, selected), () => shell(target, { protocol: selected, splitFrom: page }))
+            }}
+          />
+        )}
         {files.map((route) => {
           const parsed = parseProtocolRoute(route, "files")
           if (!parsed) return null

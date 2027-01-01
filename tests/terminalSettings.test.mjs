@@ -171,7 +171,7 @@ test("shortcut parsing normalizes physical keys and preserves delimiters in argu
   assert.equal(parseBindings("cmd+k=unknown\nsuper+x=scroll_to_row:-1\nctrl+b=constructor").size, 0)
   assert.equal(defaultBindings(true).get("alt+super+s").action, "toggle_snippets")
   assert.equal(defaultBindings(false).get("ctrl+alt+s").action, "toggle_snippets")
-  assert.equal(defaultBindings(false).has("ctrl+c"), false)
+  assert.equal(defaultBindings(false).get("ctrl+c")?.action, "copy_to_clipboard")
   assert.equal(effectiveBindings("ctrl+shift+c=unbind").get("ctrl+shift+c").action, "unbind")
   const swapped = { key: "z", code: "KeyY", altKey: true, ctrlKey: true }
   assert.equal(keyTrigger(swapped), "ctrl+alt+z")
@@ -486,4 +486,37 @@ test("prompt jumps retain one OSC marker per scrollback line and ignore the alte
   guard.dispose()
   assert.equal(markers, 0)
   assert.equal(callbacks.size, 0)
+})
+
+test("Ctrl+C copies a selection without sending an interrupt and still stops a command without a selection", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  try {
+    for (const platform of ["Win32", "Linux", "MacIntel"]) {
+      Object.defineProperty(globalThis, "navigator", { value: { platform }, configurable: true })
+      const { handleTerminalKey } = await import("../src/terminalKeyboard.ts?" + platform)
+      let selected = true
+      let copied = 0
+      const term = { hasSelection: () => selected }
+      function press(mods, keybind = "") {
+        const event = key("KeyC", mods)
+        const pass = handleTerminalKey(term, event, { keybind }, { copy: () => copied++ })
+        assert.equal(!event.prevented, pass)
+        return pass
+      }
+      const mac = platform === "MacIntel"
+      const copy = mac ? { metaKey: true } : { ctrlKey: true }
+      assert.equal(press(copy), false, platform)
+      assert.equal(copied, 1)
+      selected = false
+      if (!mac) assert.equal(press({ ...copy, repeat: true }), false, "auto-repeat must not interrupt")
+      assert.equal(press({ ctrlKey: true }), true)
+      selected = true
+      assert.equal(press({ ctrlKey: true }, "ctrl+c=unbind"), true)
+      assert.equal(press(mac ? copy : { ctrlKey: true, shiftKey: true }), false)
+      assert.equal(copied, 2)
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original)
+    else delete globalThis.navigator
+  }
 })

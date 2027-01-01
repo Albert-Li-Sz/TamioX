@@ -2,6 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   Activity,
+  Columns2,
+  Rows2,
+  Maximize2,
   Monitor,
   KeyRound,
   Copy,
@@ -35,7 +38,7 @@ import {
   type Protocol,
 } from "./model"
 import { displayName } from "./preferences"
-import type { Owner, RouteKind } from "./sessionModel"
+import type { Owner, RouteKind, Split } from "./sessionModel"
 
 function pinLabel(host: Host) {
   const mac = navigator.platform.startsWith("Mac")
@@ -51,6 +54,9 @@ interface Props {
   catalog: Catalog
   owner?: Owner
   canDuplicate: boolean
+  split?: Split
+  openSplit: () => void
+  changeSplit: (split?: Split) => void
   selectTool: (owner: Owner, tool: RouteKind, protocol?: Protocol) => void
   duplicate: (owner: Owner, route?: string) => void
   close: (id: string) => void
@@ -76,6 +82,9 @@ export function WorkspaceToolbar({
   catalog,
   owner,
   canDuplicate,
+  split,
+  openSplit,
+  changeSplit,
   selectTool,
   duplicate,
   close,
@@ -166,7 +175,7 @@ export function WorkspaceToolbar({
       ? recentProtocols[activeMenuKey] ?? (localStorage.getItem(`recent-protocol:${activeMenuKey}`) as Protocol | null)
       : null
   return (
-    <header data-tauri-drag-region="" className="workspaceToolbar">
+    <header data-tauri-drag-region="" className={owner ? "workspaceToolbar sessionBar" : "workspaceToolbar"}>
       {!sidebar && (
         <button
           title={t("Toggle Sidebar") + (navigator.platform.startsWith("Mac") ? " · ⌃⌘S" : " · Ctrl+Shift+S")}
@@ -197,91 +206,107 @@ export function WorkspaceToolbar({
           ))}
         </SlidingSegments>
       )}
-      <span data-tauri-drag-region="" className="grow" />
+      {!owner && <span data-tauri-drag-region="" className="grow" />}
       {owner ? (
         <>
-          <strong>
-            <bdi>
-              {!canDuplicate
-                ? t("Server changed.")
-                : host
-                  ? displayName(host)
-                  : !owner.routes[0].shell || owner.routes[0].shell.host
-                    ? t("Server unavailable")
-                    : t("Local Terminal")}
-            </bdi>
-          </strong>
-          {host && (
-            <SlidingSegments containerRef={chooserRef}>
-              {categoriesFor(host).map((tool) => {
-                const choices = protocolsForCategory(host, tool)
-                return (
-                  <div className="protocolChooser" key={tool}>
-                    <button
-                      title={t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
-                      className={route?.tool === tool ? "active" : ""}
-                      aria-haspopup={choices.length > 1 ? "menu" : undefined}
-                      aria-expanded={choices.length > 1 ? chooser?.tool === tool : undefined}
-                      onClick={(event) => {
-                        if (choices.length <= 1) chooseProtocol(tool, choices[0])
-                        else {
-                          const trigger = event.currentTarget
-                          setChooser((old) => (old?.tool === tool ? undefined : { tool, trigger }))
-                        }
-                      }}
-                    >
-                      {t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
-                    </button>
-                  </div>
-                )
-              })}
-            </SlidingSegments>
-          )}
-          {chooser &&
-            activeMenuChoices.length > 1 &&
-            createPortal(
-              <div
-                ref={menuRef}
-                className="protocolMenu"
-                role="menu"
-                style={{
-                  left: menuPosition?.left ?? chooser.trigger.getBoundingClientRect().left,
-                  top: menuPosition?.top ?? chooser.trigger.getBoundingClientRect().bottom + 6,
-                }}
-              >
-                {activeMenuChoices.map((protocol) => (
-                  <button
-                    key={protocol}
-                    role="menuitem"
-                    className={activeMenuRemembered === protocol ? "chosen" : ""}
-                    onClick={() => chooseProtocol(chooser.tool, protocol)}
-                  >
-                    {t(protocolLabel(protocol, chooser.tool))}
-                  </button>
-                ))}
-              </div>,
-              document.body,
+          <div className="sessionHeading" data-tauri-drag-region="">
+            <strong title={host && displayName(host)}>
+              <bdi>
+                {!canDuplicate
+                  ? t("Server changed.")
+                  : host
+                    ? displayName(host)
+                    : !owner.routes[0].shell || owner.routes[0].shell.host
+                      ? t("Server unavailable")
+                      : t("Local Terminal")}
+              </bdi>
+            </strong>
+            {host && (
+              <SlidingSegments containerRef={chooserRef}>
+                {categoriesFor(host).map((tool) => {
+                  const choices = protocolsForCategory(host, tool)
+                  return (
+                    <div className="protocolChooser" key={tool}>
+                      <button
+                        title={t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
+                        className={route?.tool === tool ? "active" : ""}
+                        aria-haspopup={choices.length > 1 ? "menu" : undefined}
+                        aria-expanded={choices.length > 1 ? chooser?.tool === tool : undefined}
+                        onClick={(event) => {
+                          if (choices.length <= 1) chooseProtocol(tool, choices[0])
+                          else {
+                            const trigger = event.currentTarget
+                            setChooser((old) => (old?.tool === tool ? undefined : { tool, trigger }))
+                          }
+                        }}
+                      >
+                        {t(tool === "terminal" ? "Terminal" : tool === "files" ? "Files" : tool === "desktop" ? "Desktop" : "Monitor")}
+                      </button>
+                    </div>
+                  )
+                })}
+              </SlidingSegments>
             )}
-          <span className="grow" data-tauri-drag-region="" />
-          {route?.tool === "terminal" && <span id="terminal-tools" />}
-          {host && route?.tool === "monitor" && (
-            <button className="icon" title={pinLabel(host)} onClick={() => pin(host)}>
-              {host.pinned ? <PinOff /> : <Pin />}
+            {chooser &&
+              activeMenuChoices.length > 1 &&
+              createPortal(
+                <div
+                  ref={menuRef}
+                  className="protocolMenu"
+                  role="menu"
+                  style={{
+                    left: menuPosition?.left ?? chooser.trigger.getBoundingClientRect().left,
+                    top: menuPosition?.top ?? chooser.trigger.getBoundingClientRect().bottom + 6,
+                  }}
+                >
+                  {activeMenuChoices.map((protocol) => (
+                    <button
+                      key={protocol}
+                      role="menuitem"
+                      className={activeMenuRemembered === protocol ? "chosen" : ""}
+                      onClick={() => chooseProtocol(chooser.tool, protocol)}
+                    >
+                      {t(protocolLabel(protocol, chooser.tool))}
+                    </button>
+                  ))}
+                </div>,
+                document.body,
+              )}
+          </div>
+          <div className="sessionCommands">
+            {route?.tool === "terminal" && <span id="terminal-tools" />}
+            {route?.shell && (split ? (
+              <>
+                <button className="icon" title={t(split.stacked ? "Place side by side" : "Stack vertically")}
+                  onClick={() => changeSplit({ ...split, stacked: !split.stacked })}>
+                  {split.stacked ? <Columns2 /> : <Rows2 />}
+                </button>
+                <button className="icon" title={t("Exit split view")} onClick={() => changeSplit()}>
+                  <Maximize2 />
+                </button>
+              </>
+            ) : (
+              <button className="icon" title={t("Split terminal")} onClick={openSplit}><Columns2 /></button>
+            ))}
+            {host && route?.tool === "monitor" && (
+              <button className="icon" title={pinLabel(host)} onClick={() => pin(host)}>
+                {host.pinned ? <PinOff /> : <Pin />}
+              </button>
+            )}
+            {route?.shell && (
+              <button
+                className="icon"
+                disabled={!canDuplicate}
+                title={t("Duplicate Terminal")}
+                onClick={() => duplicate(owner, page)}
+              >
+                <CopyPlus />
+              </button>
+            )}
+            <button className="icon" title={t("Close Session")} onClick={() => close(page)}>
+              <X />
             </button>
-          )}
-          {route?.shell && (
-            <button
-              className="icon"
-              disabled={!canDuplicate}
-              title={t("Duplicate Terminal")}
-              onClick={() => duplicate(owner, page)}
-            >
-              <CopyPlus />
-            </button>
-          )}
-          <button className="icon" title={t("Close Session")} onClick={() => close(page)}>
-            <X />
-          </button>
+          </div>
         </>
       ) : (
         <>

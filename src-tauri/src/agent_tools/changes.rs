@@ -106,7 +106,7 @@ impl Change {
                 let fresh = store.snapshot()?;
                 scope::forward(approved, &fresh, &rule)?;
                 ensure!(active(), "Cancelled");
-                forward::start_mcp(app, rule.clone(), fresh.login(&rule.host)?)
+                forward::start_mcp(app, rule.clone(), fresh.ssh_login(&rule.host)?)
             })();
             result = launch_result(approved, &rule, attempt);
         }
@@ -542,6 +542,11 @@ fn forward_label(rule: &Forward) -> String {
 pub(super) fn port_forward(vault: &Vault, tool: &str, args: &Value) -> Result<Plan> {
     if tool == "add_port_forward" {
         let h = records::host(vault, field(args, "host"))?;
+        ensure!(
+            h.enabled_protocols().contains(&Protocol::Ssh),
+            "Connection protocol is not enabled"
+        );
+        let h = h.for_protocol(Protocol::Ssh);
         let destination = field(args, "target_host");
         ensure!(records::valid_endpoint(destination), "Invalid target_host");
         let mut rule = Forward {
@@ -570,14 +575,20 @@ pub(super) fn port_forward(vault: &Vault, tool: &str, args: &Value) -> Result<Pl
         return Plan::new(
             vault,
             Change::Forward(rule, start).action(),
-            &[h],
+            &[&h],
             summary,
             detail,
             force,
         );
     }
     let rule = records::forward(vault, field(args, "forward"))?;
+    let ssh;
     let hosts = match vault.host(&rule.host) {
+        Ok(h) if h.enabled_protocols().contains(&Protocol::Ssh) => {
+            ssh = h.for_protocol(Protocol::Ssh);
+            vec![&ssh]
+        }
+        Ok(_) if tool == "start_port_forward" => bail!("Connection protocol is not enabled"),
         Ok(h) => vec![h],
         Err(_) if tool != "start_port_forward" => vec![],
         Err(_) => bail!("Assign a server to this rule in TamioX before starting it."),

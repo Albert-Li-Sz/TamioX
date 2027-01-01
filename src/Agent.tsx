@@ -11,6 +11,7 @@ import {
 import { listen } from "@tauri-apps/api/event"
 import { ChevronRight, ShieldCheck, Sparkles } from "lucide-react"
 import { call, desktop, language, load, t, writeClipboard } from "./api"
+import { GroupSelect } from "./ServerPicker"
 import { Modal } from "./EditorFrame"
 import { displayName, usePreferences } from "./preferences"
 import { formatPlan } from "./mcpPlan"
@@ -62,7 +63,7 @@ async function readStatus(): Promise<Status> {
   const data = await call<Omit<Status, "deadline"> & { remainingMs: number | null }>("agent_status")
   return { ...data, deadline: start + (data.remainingMs ?? 0) }
 }
-const AgentContext = createContext<ReturnType<typeof useDesktopData<Status>> | null>(null)
+export const AgentContext = createContext<ReturnType<typeof useDesktopData<Status>> | null>(null)
 
 // The event carries no request details. Always reread native state, and ignore
 // delayed replies when another event or a local decision superseded them.
@@ -144,6 +145,8 @@ function Approval({
   const [error, setError] = useState("")
   const [resolved, setResolved] = useState(false)
   const [durationHours, setDurationHours] = useState("1")
+  const [choice, choose] = useState("once")
+  const [confirmed, confirmAlways] = useState(false)
   const [left, setLeft] = useState(() => approvalSeconds(deadline, performance.now()))
   useEffect(() => {
     let timer: number | undefined
@@ -176,8 +179,8 @@ function Approval({
       refresh()
     }
   }
-  const hours = Number(durationHours)
-  const validDuration = Number.isFinite(hours) && hours >= 1 && hours <= 720
+  const hours = Number(choice === "custom" ? durationHours : choice)
+  const validDuration = Number.isInteger(hours) && hours >= 1 && hours <= 720
   return (
     <Modal
       title={t("Review MCP request")}
@@ -248,38 +251,39 @@ function Approval({
         )}
       </div>
       <footer className="mcpDecisions">
-        <button className="primary" disabled={busy || !left} onClick={() => void decide("once")}>
-          {t("Allow once")}
-        </button>
         {remember && (
-          <>
-            <label className="mcpDuration">
-              <span>{t("Hours")}</span>
-              <input
-                type="number"
-                min="1"
-                max="720"
-                step="1"
-                value={durationHours}
-                aria-label={t("Authorization duration in hours")}
-                onChange={(event) => setDurationHours(event.target.value)}
-              />
-              <button
-                className="border"
-                disabled={busy || !left || !validDuration}
-                onClick={() => void decide("timed", Math.round(hours * 3_600_000))}
-              >
-                {t("Set duration")}
-              </button>
-            </label>
-            <button className="border" disabled={busy || !left} onClick={() => void decide("always")}>
-              {t("Always Allow")}
-            </button>
-          </>
+          <div className="grantChoices" role="group" aria-label={t("Access duration")}>
+            {[["once", "Once"], ["1", "1 hour"], ["4", "4 hours"], ["custom", "Custom"], ["always", "Always Allow"]].map(([id, label]) => (
+              <button type="button" key={id} aria-pressed={choice === id} disabled={busy || !left}
+                onClick={() => { choose(id); confirmAlways(false) }}>{t(label)}</button>
+            ))}
+          </div>
         )}
-        <button className="border" disabled={busy || !left} onClick={() => void decide("deny")}>
-          {t("Deny")}
-        </button>
+        {choice === "custom" && (
+          <label className="inline">
+            {t("Hours")}
+            <input type="number" min="1" max="720" step="1" value={durationHours}
+              aria-label={t("Authorization duration in hours")}
+              onChange={(event) => setDurationHours(event.target.value)} />
+            <small>1–720</small>
+          </label>
+        )}
+        {choice === "always" && (
+          <label className="inline">
+            <input type="checkbox" checked={confirmed} onChange={(e) => confirmAlways(e.target.checked)} />
+            {t("Allow this client version on all servers until revoked.")}
+          </label>
+        )}
+        <div className="inline">
+          <button className="border" disabled={busy || !left} onClick={() => void decide("deny")}>{t("Deny")}</button>
+          <span className="grow" />
+          <button className="primary"
+            disabled={busy || !left || (choice === "always" ? !confirmed : choice !== "once" && !validDuration)}
+            onClick={() => void (choice === "always" || choice === "once" ? decide(choice) : decide("timed", hours * 3_600_000))}>
+            {choice === "once" ? t("Allow once") : choice === "always" ? t("Always Allow") :
+              validDuration ? t("Allow for {hours} h").replace("{hours}", String(hours)) : t("Set duration")}
+          </button>
+        </div>
       </footer>
     </Modal>
   )
@@ -884,7 +888,13 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
     }
     return names
   }, [data, redact, preferenceLanguage])
-  const server = host ?? (names.has(selected) ? selected : "")
+  const [group, setGroup] = useState<string>()
+  const [removed, setRemoved] = useState(false)
+  const saved = data.hosts.filter((h) => names.has(h.id))
+  const byId = new Map(saved.map((h) => [h.id, h.group || ""]))
+  const missing = names.size > byId.size
+  const inGroup = (id: string) => removed ? !byId.has(id) : group !== undefined && byId.get(id) === group
+  const server = host ?? (names.has(selected) && inGroup(selected) ? selected : "")
   const matching = useMemo(
     () => groupActivity(data.activity ?? [], server, query, names),
     [data, server, query, names],
@@ -943,18 +953,27 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
   return (
     <div className="mcpActivity">
       {!host && (
+        <Row title={t("Group")}>
+          <GroupSelect hosts={saved} value={removed ? undefined : group}
+            change={(value) => { setGroup(value); setSelected(""); setRemoved(false) }} />
+          {missing && <button className="border" aria-pressed={removed}
+            onClick={() => { setRemoved(!removed); setSelected("") }}>{t("Removed servers")}</button>}
+        </Row>
+      )}
+      {!host && (
         <Row
           title={t("Server")}
           help={t("Filter by server to see complete tasks, including steps on other servers.")}
         >
           <select
             aria-label={t("Server")}
+            disabled={!removed && group === undefined}
             value={server}
             onChange={(e) => setSelected(e.currentTarget.value)}
             title={names.get(server) || t("All Servers")}
           >
             <option value="">{t("All Servers")}</option>
-            {[...names]
+            {[...names].filter(([id]) => inGroup(id))
               .sort((a, b) => a[1].localeCompare(b[1], language, { numeric: true }))
               .map(([id, name]) => (
                 <option key={id} value={id}>

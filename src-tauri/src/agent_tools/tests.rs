@@ -425,6 +425,36 @@ fn auto_login_never_claims_to_be_root() -> Result<()> {
 }
 
 #[test]
+fn forwarding_reviews_the_ssh_endpoint_of_a_multi_protocol_host() -> Result<()> {
+    use crate::store::{HostConnection, Protocol};
+    let mut v = fixture()?;
+    let h = v
+        .catalog
+        .hosts
+        .iter_mut()
+        .find(|h| h.address == "web.test")
+        .unwrap();
+    h.protocol = Protocol::Ftp;
+    h.port = 21;
+    h.protocols = vec![Protocol::Ftp, Protocol::Ssh];
+    h.connections = vec![HostConnection {
+        protocol: Protocol::Ssh,
+        port: 2222,
+        username: Some("tunnel".into()),
+        ..Default::default()
+    }];
+    let plan = prepare(
+        &v,
+        "add_port_forward",
+        &json!({
+            "host":"web.test", "bind_port":0, "target_host":"app.test","target_port":80
+        }),
+    )?;
+    assert!(plan.targets[0].contains("tunnel@web.test:2222"));
+    Ok(())
+}
+
+#[test]
 fn forward_status_reports_only_live_listeners() -> Result<()> {
     let mut v = fixture()?;
     let rule = apply(

@@ -77,7 +77,10 @@ impl Route {
             vault.catalog.forwards.contains(&rule) && rule.host == login.host.id,
             "Port forwarding settings changed. Try again."
         );
-        let host = vault.host(&rule.host)?.clone();
+        // Compare the saved SSH route before resolving shared credentials.
+        let host = vault
+            .host(&rule.host)?
+            .for_protocol(crate::store::Protocol::Ssh);
         let identities = identities(&vault.catalog, &host).cloned().collect();
         Ok(Self {
             rule,
@@ -89,10 +92,13 @@ impl Route {
 
     fn current(&self, catalog: &Catalog) -> bool {
         catalog.forwards.contains(&self.rule)
-            && catalog
-                .hosts
-                .iter()
-                .any(|h| ssh::same_connection(h, &self.host))
+            && catalog.hosts.iter().any(|h| {
+                h.enabled_protocols().contains(&crate::store::Protocol::Ssh)
+                    && ssh::same_connection(
+                        &h.for_protocol(crate::store::Protocol::Ssh),
+                        &self.host,
+                    )
+            })
             && identities(catalog, &self.host).eq(&self.identities)
             && catalog.known.get(&self.host.endpoint()) == Some(&self.pin)
     }
@@ -318,7 +324,7 @@ pub fn start_mcp(app: &AppHandle, rule: Forward, login: ssh::Login) -> Result<St
         let vault = snapshot(app)?;
         let route = Route::new(&vault, rule, &login)?;
         ensure!(
-            vault.login(&route.rule.host)? == login,
+            vault.ssh_login(&route.rule.host)? == login,
             "Port forwarding settings changed. Try again."
         );
         (route, vault.catalog)
@@ -425,7 +431,7 @@ fn serve(
             route.current(&vault.catalog),
             "Port forwarding settings changed. Try again."
         );
-        let login = vault.login(&route.rule.host)?;
+        let login = vault.ssh_login(&route.rule.host)?;
         if let Some(approved) = initial.take() {
             ensure!(
                 approved == login,
@@ -497,7 +503,7 @@ pub async fn start_forward(app: AppHandle, rule: String) -> Reply<Status> {
             .find(|f| f.id == rule)
             .context("Missing port forward")?
             .clone();
-        let login = vault.login(&rule.host)?;
+        let login = vault.ssh_login(&rule.host)?;
         let route = Route::new(&vault, rule, &login)?;
         drop(vault);
         launch(&app, route, login, None)

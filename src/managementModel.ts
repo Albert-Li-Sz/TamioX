@@ -127,3 +127,13 @@ export function uptime(seconds: number, locale: "en" | "zh") {
     })
     .join(" ")
 }
+
+export function serverGroups<T extends { group: string }>(servers: T[]) {
+  const groups = new Map<string, T[]>()
+  for (const server of servers) {
+    const group = server.group || ""
+    if (!groups.has(group)) groups.set(group, [])
+    groups.get(group)!.push(server)
+  }
+  return new Map([...groups].sort(([a], [b]) => a && b ? a.localeCompare(b) : Number(!a) - Number(!b)))
+}

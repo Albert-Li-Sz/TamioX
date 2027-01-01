@@ -45,6 +45,7 @@ const states = new Map([
   ["revoked", "Authorization revoked"],
   ["invalid", "Invalid request"],
   ["granted", "Access granted"],
+  ["extended", "Authorization extended"],
   ["expired", "Expired"],
   ["superseded", "Client changed"],
   ["disabled", "MCP disabled"],
@@ -58,7 +59,7 @@ const decisions = new Map([
 
 function scope(record: AuditRecord) {
   if (record.scope === "hour") return t("Allow for 1 Hour")
-  if (record.scope === "timed") return t("Set duration")
+  if (record.scope === "timed") return t("Timed access")
   if (record.scope === "always") return t("Always Allow")
   return ""
 }
@@ -93,7 +94,7 @@ function localTime(day: string, end = false) {
 }
 
 function auditQuery(filters: Filters, grantId = ""): AuditQuery {
-  // Trace the full grant even if the original search covered just one server.
+  // Reset search terms for the trace. The caller keeps the selected server fixed.
   const source = grantId ? empty : filters
   return {
     ...source,
@@ -199,7 +200,6 @@ function FilterFields({
 }) {
   const fields = [
     ["client", t("Client")],
-    ["host", t("Server")],
     ["tool", t("Tool")],
     ["project", t("Project")],
     ["conversation", t("Conversation")],
@@ -278,7 +278,7 @@ function HostList({ record, name }: { record: AuditRecord; name: (h: AuditHost) 
       setBusy(true)
       setError("")
       try {
-        setOutputs(await call<string[]>("audit_outputs", { id: record.id }))
+        setOutputs(await call<string[]>("audit_outputs", { id: record.id, serverId: record.hosts.length === 1 ? record.hosts[0].id : undefined }))
       } catch (e) {
         setError(t(String(e)))
         return
@@ -648,7 +648,7 @@ function AuditDialog({
           {mode === "export" && (
             <>
               <p>{t("All matching records across all pages will be exported.")}</p>
-              <small className="auditScope">{scope || t("All records")}</small>
+              <small className="auditScope">{scope || (query.serverId ? t("Selected server") : t("System records"))}</small>
               {query.host && (
                 <small>{t("Matching operations include results for all targeted servers.")}</small>
               )}
@@ -703,10 +703,14 @@ function AuditDialog({
 }
 
 export function Audit({
+  serverId, title, back,
   sidebarCollapsed,
   onToggleSidebar,
   temporary,
 }: {
+  serverId: string
+  title: string
+  back: () => void
   sidebarCollapsed?: boolean
   onToggleSidebar?: () => void
   temporary?: boolean
@@ -718,7 +722,7 @@ export function Audit({
   const [message, setMessage] = useState("")
   const [verifying, setVerifying] = useState(false)
   const area = useRef<HTMLDivElement>(null)
-  const query = useMemo(() => auditQuery(filters, grant?.grantId), [filters, grant])
+  const query = useMemo(() => ({ ...auditQuery(filters, grant?.grantId), serverId }), [filters, grant, serverId])
   const invalid =
     !Number.isFinite(query.from + query.to) ||
     query.from < 0 ||
@@ -763,12 +767,13 @@ export function Audit({
             <PanelLeft />
           </button>
         )}
+        <button className="accent" onClick={back}><ArrowLeft />{t("Back")}</button>
         {grant ? (
           <button onClick={reset} className="accent">
             <ArrowLeft />
             {t("Back to results")}
           </button>
-        ) : (
+        ) : !serverId ? (
           <SlidingSegments>
             <button
               className={!authorizations ? "active" : ""}
@@ -785,7 +790,7 @@ export function Audit({
               {t("Grant changes")}
             </button>
           </SlidingSegments>
-        )}
+        ) : null}
         <span data-tauri-drag-region="" className="grow" />
         <button className="icon" title={t("Refresh")} onClick={refresh} disabled={busy}>
           <RefreshCw />
@@ -833,7 +838,7 @@ export function Audit({
       <div className="page auditPage" ref={area}>
         <div className="auditHeading">
           <div>
-            <h1>{grant ? t("Grant history") : t("MCP Audit")}</h1>
+            <h1>{grant ? t("Grant history") : t("MCP Audit")} · <bdi>{title}</bdi></h1>
             <small>
               <LockKeyhole aria-hidden />
               {grant

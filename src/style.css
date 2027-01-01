@@ -1808,3 +1808,29 @@ details[open] > summary svg {
   color: var(--secondary);
   font-size: 11px;
 }
+
+/* Reserve the same command column on every route, even when it is empty. */
+.workspaceToolbar.sessionBar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(310px, 1fr);
+  column-gap: 8px;
+}
+.sessionBar > .reveal { grid-column: 1; justify-self: start; }
+.sessionHeading, .sessionCommands {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+}
+.sessionHeading { grid-column: 2; max-width: min(44vw, 510px); }
+.sessionHeading strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sessionCommands { grid-column: 3; justify-content: flex-end; gap: 5px; flex-wrap: wrap; }
+@media (max-width: 1120px) {
+  .sessionHeading { max-width: 38vw; gap: 6px; }
+  .sessionHeading .segments button { padding-inline: 7px; }
+}

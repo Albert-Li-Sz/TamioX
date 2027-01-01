@@ -260,8 +260,11 @@ fn input(
     data: Option<String>,
     binary: Option<Vec<u8>>,
     size: Option<(u16, u16)>,
+    transfer: Option<session::zmodem::Choice>,
 ) -> Reply<()> {
-    let msg = if let Some(data) = data {
+    let msg = if let Some(choice) = transfer {
+        Input::Transfer(choice)
+    } else if let Some(data) = data {
         Input::Data(data.into_bytes())
     } else if let Some(data) = binary {
         Input::Data(data)
@@ -416,8 +419,10 @@ fn main() {
             agent::decide,
             agent::agent_set_enabled,
             agent::agent_revoke,
+            agent::agent_extend,
             agent::agent_clear_activity,
             audit::commands::audit_list,
+            audit::commands::audit_servers,
             audit::commands::audit_verify,
             audit::commands::audit_outputs,
             audit::commands::audit_set_policy,

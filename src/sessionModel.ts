@@ -191,3 +191,19 @@ export function desktopShortcut(
   }
   return Object.hasOwn(actions, letter) ? actions[letter] : undefined
 }
+
+export interface Split {
+  first: string
+  second: string
+  stacked: boolean
+  ratio: number
+}
+
+export function splitRatio(value: number) {
+  return Math.min(80, Math.max(20, Math.round(value)))
+}
+
+export function otherPane(split: Split | undefined, page: string) {
+  if (page === split?.first) return split.second
+  if (page === split?.second) return split.first
+}

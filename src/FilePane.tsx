@@ -39,11 +39,10 @@ import {
   Upload,
 } from "lucide-react"
 import { call, t } from "./api"
-import { Modal } from "./EditorFrame"
+import { SourcePicker } from "./ServerPicker"
 import { afterReadError, toggleHiddenShortcut, type DirectoryView } from "./filePaneModel"
-import { hostPort, matchesHost } from "./managementModel"
-import { countryFlag, endpoint, type Host, type Identity, type Protocol } from "./model"
-import { displayName, setPreference, usePreferences } from "./preferences"
+import { endpoint, type Host, type Identity, type Protocol } from "./model"
+import { setPreference, usePreferences } from "./preferences"
 import { copyFilePaths, openLocal, revealLocal } from "./fileNative"
 import {
   accountChanged,
@@ -159,84 +158,6 @@ function SourceTitle({ title }: { title: string }) {
         {compact ? t("Remote") : title}
       </span>
     </div>
-  )
-}
-
-function SourcePicker({
-  hosts,
-  close,
-  choose,
-}: {
-  hosts: Host[]
-  close: () => void
-  choose: (id: string) => void
-}) {
-  const { redact } = usePreferences()
-  const [query, setQuery] = useState("")
-  const [selected, select] = useState<string>()
-  const group = useId()
-  const visible = hosts.filter((host) =>
-    redact === "none"
-      ? matchesHost(host, query)
-      : displayName(host, redact).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
-  )
-  const target = visible.find((host) => host.id === selected) ?? visible[0]
-  return (
-    <Modal title={t("Select a server")} wide close={close}>
-      <div className="managementPicker fb-picker">
-        <div className="inline">
-          <div className="search">
-            <Search />
-            <input
-              type="search"
-              placeholder={t("Search servers")}
-              aria-label={t("Search servers")}
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value)
-                select(undefined)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing && target) {
-                  e.preventDefault()
-                  choose(target.id)
-                }
-              }}
-            />
-          </div>
-        </div>
-        <div className="managementChoices">
-          {!visible.length && <p className="muted">{t("No matches")}</p>}
-          {visible.map((item) => (
-            <label key={item.id} className={item === target ? "chosen" : ""}>
-              <input
-                type="radio"
-                name={group}
-                checked={item === target}
-                onChange={() => select(item.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") choose(item.id)
-                }}
-              />
-              <Server />
-              <span className="grow">
-                <bdi>{displayName(item, redact)}</bdi>
-                {redact === "none" && <small>{hostPort(item.address, item.port)}</small>}
-              </span>
-              {redact === "none" && item.group && <span className="managementTag">{item.group}</span>}
-            </label>
-          ))}
-        </div>
-      </div>
-      <footer>
-        <button className="border" onClick={close}>
-          {t("Cancel")}
-        </button>
-        <button className="primary" disabled={!target} onClick={() => target && choose(target.id)}>
-          {t("Connect")}
-        </button>
-      </footer>
-    </Modal>
   )
 }
 
@@ -379,7 +300,7 @@ function FileBrowser({
   begin,
   highlight,
 }: PaneProps) {
-  const { hiddenFiles, redact } = usePreferences()
+  const { hiddenFiles } = usePreferences()
   const source = connection?.host
   const [view, setView] = useState<DirectoryView>()
   const listing = view?.listing
@@ -696,23 +617,14 @@ function FileBrowser({
           <select
             aria-label={t("Server")}
             value="current"
-            onChange={(e) => connect(e.target.value, location)}
+            onChange={(e) => e.target.value === "pick" ? setPicking(true) : connect(e.target.value, location)}
           >
             {/* A separate label keeps the current source selectable for reopening its home. */}
             <option value="current" hidden disabled>
               {title}
             </option>
             <option value="">{t("Local")}</option>
-            <optgroup label={t("Servers")}>
-              {hosts.map((item) => {
-                const name = displayName(item, redact)
-                return (
-                  <option key={item.id} value={item.id}>
-                    {[countryFlag(item.region ?? ""), name].filter(Boolean).join(" ")}
-                  </option>
-                )
-              })}
-            </optgroup>
+            <option value="pick">{t("Select a server")}…</option>
             <option value="disconnect" disabled={source === undefined}>
               {t(source === undefined ? "No server" : "Disconnect")}
             </option>
@@ -891,7 +803,7 @@ function FileBrowser({
               </small>
               <span className="grow" />
               <button
-                className="border"
+                className="primary"
                 disabled={!canSend}
                 title={
                   onlyLinks
@@ -920,7 +832,7 @@ function FileBrowser({
         </div>
       )}
       {active && picking && (
-        <SourcePicker hosts={hosts} close={() => setPicking(false)} choose={(id) => connect(id, location)} />
+        <SourcePicker hosts={hosts} close={() => setPicking(false)} choose={(id) => { setPicking(false); connect(id, location) }} />
       )}
       {active && menu && <FileMenu position={menu} actions={actions()} close={closeMenu} />}
       {active && edit && (

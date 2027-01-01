@@ -320,3 +320,28 @@
     flex-wrap: wrap;
   }
 }
+
+.auditDirectory.card { padding: 4px; }
+.auditChoice {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 14px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.auditChoice > svg:first-child, .grantCard > svg { color: var(--accent); }
+.auditChoice small, .auditChoice > svg:last-child, .grantCard small { color: var(--secondary); }
+.grantCard {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.grantCard .grow { min-width: min(200px, 100%); overflow-wrap: anywhere; }
+.grantCard small { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.grantTools { flex-basis: 100%; flex-wrap: wrap; }

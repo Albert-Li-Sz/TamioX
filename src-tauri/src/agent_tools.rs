@@ -207,7 +207,7 @@ impl Plan {
                     Some(forward::start_mcp(
                         app,
                         rule.clone(),
-                        vault.login(&rule.host)?,
+                        vault.ssh_login(&rule.host)?,
                     )?)
                 } else {
                     forward::stop(app, &id)?;

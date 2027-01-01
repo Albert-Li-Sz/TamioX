@@ -23,7 +23,17 @@ export function applyLanguage(pref: string | null) {
 applyLanguage(localStorage.getItem("language"))
 export const t = (s: string) =>
   language === "zh" ? (translations[s] ?? translateSshDiagnostic(s, translations)) : s
+export interface TerminalTransfer {
+  token: string
+  phase: "choose" | "progress" | "done" | "error" | "cancelled"
+  upload: boolean
+  name: string
+  bytes: number
+  total: number | null
+  error: string
+}
 export type JobEvent =
+  | { type: "transfer"; value: TerminalTransfer }
   | { type: "data" | "banner" | "account" | "status" | "end"; value: string }
   | { type: "authentication"; value: { username: string; identity: string | null } }
   | { type: "ready" }

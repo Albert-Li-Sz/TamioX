@@ -67,12 +67,29 @@ can keep running after the connection closes.
 If you cancelled a prompt or the installation result is unclear, check the
 installed version under **Settings → About** before trying again.
 
+## Terminal shortcuts
+
+Use **Split terminal** to open a second shell on the same server, a different
+server or this computer. Switch between columns and rows, drag the divider
+or double-click it to reset the ratio. Exiting split view keeps both sessions.
+On Windows and Linux, Ctrl+C copies a selection and sends an interrupt when
+nothing is selected. On macOS, use Command+C to copy.
+
+In an SSH shell with lrzsz installed, type `rz` to upload local files or
+`sz filename` to choose a download destination. The transfer bar includes
+a cancel button. Use the Files view for files of 4 GiB or more.
+
 ## MCP audit
 
-Open **MCP Audit** in the sidebar to review a task across servers. Filter
-by time, client, server, tool or result. Expand the operation to see each
-server's results. Choose **Grant changes** to review authorizations. Manage
-active client permissions under **Settings → MCP**.
+Open **MCP Audit** and choose a group and a server. Search, filters and
+exports apply to that server, including its own results in multi-server tasks.
+Removed servers and system records have separate entries. Retention and
+clearing still apply to the entire vault.
+
+Use **Current authorizations** to revoke access or extend an active timed
+grant by whole hours, up to 30 days remaining. Each grant covers one client
+version across all servers. Timed grants end when MCP stops or TamioX quits.
+Review changes in **System records → Grant changes**.
 
 - **Trace an approval.** Suppose you grant access for one hour at 10:00 and
   revoke it at 10:20. Expand the 10:15 command and choose **View grant history**

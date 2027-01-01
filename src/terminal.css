@@ -77,9 +77,6 @@ section.terminalPane {
   flex: none;
 }
 @media (max-width: 1090px) {
-  .workspaceToolbar:has(#terminal-tools) {
-    gap: 6px;
-  }
   #terminal-tools .termReconnect {
     padding-inline: 7px;
   }
@@ -407,3 +404,60 @@ section.terminalPane {
     padding-block: 6px;
   }
 }
+
+.terminalDeck, .terminalSlot {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+.terminalSlot, .terminalDeck.stacked { flex-direction: column; }
+.terminalDeck.paired { margin: 6px 12px 0; }
+.paired .terminalPane { margin: 0; }
+.splitLabel, .terminalTransfer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.splitLabel bdi, .terminalTransfer bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.splitLabel > span {
+  padding: 1px 6px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: var(--sunken);
+}
+.selected .splitLabel { color: var(--accent); font-weight: 600; }
+.selected .splitLabel > span { color: white; background: var(--accent); }
+.paired .selected .termSurface { box-shadow: 0 0 0 1px var(--accent); }
+.terminalDivider {
+  flex: 0 0 12px;
+  order: 1;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+}
+.terminalDivider::after {
+  content: "";
+  width: 3px;
+  height: 36px;
+  background: var(--line);
+  border-radius: 4px;
+}
+.stacked .terminalDivider { cursor: row-resize; }
+.stacked .terminalDivider::after { width: 36px; height: 3px; }
+.terminalDivider:is(:hover,:focus-visible,:active)::after { background: var(--accent); }
+.terminalTransfer {
+  padding: 7px;
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+.terminalTransfer progress { width: min(120px, 28%); accent-color: var(--accent); }

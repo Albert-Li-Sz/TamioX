@@ -18,6 +18,7 @@ import { call, language, t, writeClipboard } from "./api"
 import { Modal } from "./EditorFrame"
 import { sshCommand, forwardCommand } from "./editorCommands"
 import { displayAddress, displayName, setPreference, usePreferences } from "./preferences"
+import { GroupSelect } from "./ServerPicker"
 import { hostPort, matchesHost, selectedRange, toggleVisible } from "./managementModel"
 import { hostForProtocol, protocolsForCategory, type Host, type Forward } from "./model"
 import type { MonitorProps } from "./Monitor"
@@ -350,16 +351,20 @@ export function ServerChoices({
 }) {
   const [query, setQuery] = useState("")
   const { redact } = usePreferences()
-  const visible = hosts.filter((h) => matchesHost(h, query)).sort(sortByName)
+  const [scope, setScope] = useState<string>()
+  const visible = hosts.filter((h) => (h.group || "") === scope && (redact === "none"
+    ? matchesHost(h, query) : displayName(h, redact).toLowerCase().includes(query.trim().toLowerCase()))).sort(sortByName)
   const eligible = requireLogin ? visible.filter((h) => h.auth !== "pending") : visible
   const all = eligible.length > 0 && eligible.every((h) => selected.has(h.id))
   return (
     <div className="managementPicker">
+      <GroupSelect hosts={hosts} value={scope} disabled={disabled} change={(g) => { setScope(g); setQuery("") }} />
       <div className="inline">
         <div className="search">
           <Search />
           <input
             type="search"
+            disabled={scope === undefined}
             placeholder={t("Search servers")}
             aria-label={t("Search servers")}
             value={query}
@@ -376,7 +381,7 @@ export function ServerChoices({
         </button>
       </div>
       <div className={"managementChoices" + (terminal ? " terminalChoices" : "")}>
-        {!visible.length && <p className="muted">{t("No matches")}</p>}
+        {!visible.length && <p className="muted">{t(scope === undefined ? "Choose a group" : "No matches")}</p>}
         {visible.map((h) => (
           <label key={h.id} className={selected.has(h.id) ? "chosen" : ""}>
             <input
@@ -391,7 +396,7 @@ export function ServerChoices({
               <small>{redact === "none" ? hostPort(h.address, h.port) : displayAddress(h, redact)}</small>
             </span>
             {(terminal || requireLogin) && h.auth === "pending" && <small>{t("Set up login")}</small>}
-            {h.group && <span className="managementTag">{h.group}</span>}
+            {redact === "none" && h.group && <span className="managementTag">{h.group}</span>}
           </label>
         ))}
       </div>

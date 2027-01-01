@@ -107,8 +107,15 @@ impl GrantUse {
         record.grant_id = URL_SAFE_NO_PAD.encode(hash.finalize());
         record.scope = if self.expires_at == 0 {
             "always"
-        } else {
+        } else if self
+            .expires_at
+            .saturating_sub(self.issued_at)
+            .abs_diff(3_600_000)
+            < 1000
+        {
             "hour"
+        } else {
+            "timed"
         }
         .into();
         record.decided_at = self.issued_at;
@@ -202,6 +209,15 @@ pub(super) fn grant_changes(
                 None if old.superseded && reason == End::Superseded => continue,
                 None => reason,
                 Some(g) if !old.superseded && g.superseded => End::Superseded,
+                Some(g) if old.expires != g.expires => {
+                    let mut event = grant_event(g, None, &vault);
+                    event.record.time = millis();
+                    event.record.status = "extended".into();
+                    event.record.summary = "Authorization extended".into();
+                    event.record.decision.clear();
+                    events.push(event);
+                    continue;
+                }
                 _ => continue,
             };
             events.push(grant_event(old, Some(end), &vault));

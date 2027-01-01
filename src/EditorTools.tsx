@@ -1,7 +1,9 @@
 import { useState } from "react"
 import { Eye, EyeOff } from "lucide-react"
 import { edit, t } from "./api"
-import type { Forward, Snippet } from "./model"
+import { enabledProtocols, hostForProtocol, type Forward, type Snippet } from "./model"
+import { matchesHost } from "./managementModel"
+import { GroupSelect } from "./ServerPicker"
 import { displayName, usePreferences } from "./preferences"
 import type { EditorProps } from "./Editor"
 import {
@@ -152,7 +154,13 @@ export function ForwardEditor({
   const [hostId, setHostId] = useState(rule?.host ?? "")
   const [destination, setDestination] = useState(rule?.destination ?? "127.0.0.1")
   const [port, setPort] = useState(String(rule?.port || ""))
-  const host = catalog.hosts.find((h) => h.id === hostId)
+  const servers = catalog.hosts.filter((h) => enabledProtocols(h).includes("ssh")).map((h) => hostForProtocol(h, "ssh"))
+  const [group, setGroup] = useState(() => servers.find((h) => h.id === hostId)?.group)
+  const [search, setSearch] = useState("")
+  const available = servers.filter((h) => (h.group || "") === group && (redact === "none"
+    ? matchesHost(h, search)
+    : displayName(h, redact).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())))
+  const host = available.find((h) => h.id === hostId)
   const approved = useProxyPermission(host)
   const record: Forward = {
     id,
@@ -243,10 +251,21 @@ export function ForwardEditor({
             placeholder="5433"
           />
         </label>
+        <label>{t("Group")}
+          <GroupSelect hosts={servers} value={group} change={(g) => { setGroup(g); setSearch(""); setHostId(""); setReveal(false) }} />
+        </label>
+      </div>
+      <div className="editorPair">
+        <label>
+          {t("Search servers")}
+          <input type="search" disabled={group === undefined} value={search} autoComplete="off"
+            onChange={(e) => { setSearch(e.target.value); setHostId(""); setReveal(false) }} />
+        </label>
         <label>
           {t("Forward through")}
           <select
             name="host"
+            disabled={group === undefined}
             required
             value={hostId}
             title={host ? displayName(host) : undefined}
@@ -256,7 +275,7 @@ export function ForwardEditor({
             }}
           >
             <option value="">{t("Choose a server")}</option>
-            {catalog.hosts.map((h) => (
+            {available.map((h) => (
               <option key={h.id} value={h.id}>
                 {displayName(h)}
               </option>

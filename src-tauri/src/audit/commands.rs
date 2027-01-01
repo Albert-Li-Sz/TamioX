@@ -21,6 +21,7 @@ pub(crate) struct Query {
     text: String,
     client: String,
     host: String,
+    server_id: Option<String>,
     tool: String,
     project: String,
     conversation: String,
@@ -201,6 +202,35 @@ fn facets(records: &[Record]) -> Facets {
     }
 }
 
+// Scope a copy only. The original signed batch and its output order stay intact.
+fn scope_entry(entry: &mut Entry, server: Option<&str>) -> bool {
+    let Some(server) = server else { return true };
+    let record = &mut entry.record;
+    if server.is_empty() {
+        return record.hosts.is_empty();
+    }
+    let Some(index) = record.hosts.iter().position(|host| host.id == server) else {
+        return false;
+    };
+    if record.hosts.len() > 1 {
+        let host = record.hosts.swap_remove(index);
+        if !host.status.is_empty() {
+            record.status.clone_from(&host.status);
+        }
+        record.error.clone_from(&host.error);
+        record.elapsed_ms = host.elapsed_ms;
+        record.hosts = vec![host];
+        if !entry.outputs.is_empty() {
+            entry.outputs = vec![entry
+                .outputs
+                .get_mut(index)
+                .map(std::mem::take)
+                .unwrap_or_default()];
+        }
+    }
+    true
+}
+
 // Limit memory even for very large histories. Never hold the database mutex
 // while an export waits for the filesystem.
 fn visit(
@@ -220,7 +250,14 @@ fn visit(
                 outputs: Vec::new(),
             };
             scrub_audit(&vault, &mut entry);
-            if query.matches(&entry.record) && !consume(seq, entry.record)? {
+            // A grant trace also includes its system-wide issuance and revocation.
+            let lifecycle = !query.grant_id.is_empty()
+                && entry.record.tool == "authorization"
+                && entry.record.hosts.is_empty();
+            if (lifecycle || scope_entry(&mut entry, query.server_id.as_deref()))
+                && query.matches(&entry.record)
+                && !consume(seq, entry.record)?
+            {
                 return Ok(());
             }
         }
@@ -265,11 +302,16 @@ fn export(db: &Store, mut query: Query, path: &Path, include_output: bool) -> Re
     query.before = 0;
     super::maintain(db)?;
     let vault = db.snapshot()?;
+    let server_id = query.server_id.clone();
+    let trace = !query.grant_id.is_empty();
     visit(db, query, |_, record| {
         if include_output {
             let mut entry = super::get(db, &record.id)?.context(CHANGED)?;
             // A newly saved credential can change the length of previously
             // captured text. Compare metadata before redacting the output.
+            if !(trace && record.tool == "authorization" && record.hosts.is_empty()) {
+                ensure!(scope_entry(&mut entry, server_id.as_deref()), CHANGED);
+            }
             let outputs = std::mem::take(&mut entry.outputs);
             scrub_audit(&vault, &mut entry);
             ensure!(entry.record == record, CHANGED);
@@ -312,16 +354,40 @@ pub(crate) async fn audit_verify(app: AppHandle, window: WebviewWindow) -> Reply
 }
 
 #[tauri::command]
+pub(crate) async fn audit_servers(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Reply<std::collections::BTreeMap<String, String>> {
+    blocking(move || {
+        let db = local(&app, &window)?;
+        super::maintain(db)?;
+        let mut servers = std::collections::BTreeMap::new();
+        visit(db, Query::default(), |_, record| {
+            for host in record.hosts {
+                if !host.id.is_empty() {
+                    servers.entry(host.id).or_insert(host.name);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(servers)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn audit_outputs(
     app: AppHandle,
     window: WebviewWindow,
     id: String,
+    server_id: Option<String>,
 ) -> Reply<Vec<String>> {
     blocking(move || {
         let db = local(&app, &window)?;
         super::maintain(db)?;
         let mut entry = super::get(db, &id)?.context(MISSING)?;
         scrub_audit(&db.snapshot()?, &mut entry);
+        ensure!(scope_entry(&mut entry, server_id.as_deref()), MISSING);
         Ok(entry.outputs)
     })
     .await
@@ -418,6 +484,53 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn server_view_scopes_results_filters_and_export() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut record = sample();
+        record.hosts[0].output_bytes = 4;
+        record.hosts[1].output_bytes = 5;
+        put(
+            &db,
+            &Entry {
+                record,
+                outputs: vec!["east".into(), "west!".into()],
+            },
+        )?;
+        let query = || Query {
+            server_id: Some("b".into()),
+            ..Default::default()
+        };
+        let page = list(&db, query())?;
+        assert_eq!(page.records[0].hosts.len(), 1);
+        assert_eq!(page.records[0].hosts[0].id, "b");
+        assert!(list(
+            &db,
+            Query {
+                status: "success".into(),
+                ..query()
+            }
+        )?
+        .records
+        .is_empty());
+        assert!(list(
+            &db,
+            Query {
+                server_id: Some(String::new()),
+                ..query()
+            }
+        )?
+        .records
+        .is_empty());
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("one.jsonl");
+        assert_eq!(export(&db, query(), &file, true)?, 1);
+        let json = fs::read_to_string(file)?;
+        assert!(json.contains("west!") && !json.contains("east") && !json.contains("East"));
+        assert_eq!(list(&db, Query::default())?.records[0].hosts.len(), 2);
+        Ok(())
     }
 
     #[test]

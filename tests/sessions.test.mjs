@@ -1,6 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
+  otherPane,
+  splitRatio,
   ownersFor,
   selectedSessions,
   selectionRows,
@@ -121,4 +123,13 @@ test("desktop shortcuts preserve shell input and work with shifted punctuation",
   for (const key of ["T", "W", "A", "N", "F"])
     assert.equal(pair("Key" + key, key, { shiftKey: false }), undefined)
   assert.equal(pair("KeyT", "T", { metaKey: true, ctrlKey: false }, true, true), undefined)
+})
+
+test("split partners survive focus changes without claiming unrelated routes", () => {
+  const split = { first: "one", second: "two", stacked: false, ratio: 50 }
+  assert.equal(otherPane(split, "one"), "two")
+  assert.equal(otherPane({ ...split, stacked: true }, "two"), "one")
+  assert.equal(otherPane(split, "files-a"), undefined)
+  assert.equal(otherPane(undefined, "two"), undefined)
+  assert.deepEqual([-10, 20, 46.9, 100].map(splitRatio), [20, 20, 47, 80])
 })

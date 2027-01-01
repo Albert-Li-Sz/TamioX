@@ -348,6 +348,7 @@ export function defaultBindings(mac = macKeyboard) {
   const zoom = mac ? "super+" : "ctrl+"
   return parseBindings(
     [
+      ...(mac ? [] : ["performable:ctrl+c=copy_to_clipboard"]),
       modifier + "c=copy_to_clipboard",
       modifier + "v=paste_from_clipboard",
       modifier + "a=select_all",
@@ -837,6 +838,9 @@ function prefixInput(term: Terminal, event: KeyboardEvent) {
   return macKeyboard && !term.options?.macOptionIsMeta ? key : alt + key
 }
 
+// A copy may clear its selection before key repeat. Never turn the same press into SIGINT.
+const copying = new WeakSet<Terminal>()
+
 export function handleTerminalKey(
   term: Terminal,
   event: KeyboardEvent,
@@ -867,6 +871,8 @@ export function handleTerminalKey(
     anchors.delete(term)
     return false
   }
+  if (!event.repeat) copying.delete(term)
+  else if (step === "ctrl+c" && copying.has(term)) return consume()
   const root = lookup(session.root, step, physical, event)
   let node = session.pending && lookup(session.pending, step, physical, event)
   if (session.pending && !node) {
@@ -924,6 +930,7 @@ export function handleTerminalKey(
   if (binding.action === "end_key_sequence" || through) replay()
   else clearPending(session)
   const performed = runBinding(term, binding, hooks, event.key)
+  if (performed && !through && step === "ctrl+c" && binding.action === "copy_to_clipboard") copying.add(term)
   if (
     through ||
     (!performed && (binding.prefixes?.includes("performable") || binding.action === "cursor_key"))

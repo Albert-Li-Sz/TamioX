@@ -118,3 +118,12 @@ test("last use distinguishes unset, recent and relative times in both languages"
   assert.equal(relativeTime(now - 86_400_000, now, zh), "昨天")
   assert.equal(uptime(90060, "en"), "1d 1h")
 })
+
+test("server selection starts at groups, including ungrouped, and never mixes groups", async () => {
+  const { serverGroups } = await import("../src/managementModel.ts")
+  const servers = [{ id:"a",group:"" },{ id:"b",group:"East" },{ id:"c",group:"East" }]
+  const groups = serverGroups(servers)
+  assert.deepEqual(groups.get(""), [servers[0]])
+  assert.deepEqual(groups.get("East"), servers.slice(1))
+  assert.equal(groups.get("missing"), undefined)
+})

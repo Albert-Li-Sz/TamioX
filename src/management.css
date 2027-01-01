@@ -706,3 +706,6 @@
   min-width: 0;
   max-width: 100%;
 }
+
+.managementPicker .serverGroupSelect { width: 100%; min-width: 0; }
+.managementPicker:has(.serverGroupSelect) { grid-template-rows: auto auto minmax(0, 1fr); }

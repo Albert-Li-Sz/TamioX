@@ -122,6 +122,30 @@ pub(super) fn lookup(path: &Path) -> Result<Option<Entry>> {
     }
 }
 
+// System files at a drive root can return a sharing violation or an
+// unsupported file ID even when the directory itself can be enumerated.
+// Listing those rows read-only is safe. Copies must still fail closed.
+fn listed_entry(name: &str, result: io::Result<Entry>, strict: bool) -> Result<Option<Entry>> {
+    match result {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if strict => Err(e.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Entry::unavailable(name, "File attributes unavailable", false).map(Some),
+    }
+}
+
+#[test]
+fn system_files_with_unavailable_attributes_do_not_block_navigation() {
+    for code in [5, 32, 33, 50] {
+        let inaccessible = || Err(io::Error::from_raw_os_error(code));
+        let entry = listed_entry("system", inaccessible(), false)
+            .unwrap()
+            .unwrap();
+        assert!(entry.unavailable.is_some());
+        assert!(listed_entry("system", inaccessible(), true).is_err());
+    }
+}
+
 pub(super) fn contents(path: &Path, strict: bool) -> Result<Vec<Entry>> {
     check_dir(path)?;
     let mut items = Vec::new();
@@ -145,17 +169,9 @@ pub(super) fn contents(path: &Path, strict: bool) -> Result<Vec<Entry>> {
         }
         // Use a metadata-only handle without following reparse points. The
         // file ID is needed to detect a replacement after confirmation.
-        match attributes(&file).and_then(|handle| checked_entry(name, &handle)) {
-            Ok(item) => items.push(item),
-            Err(e) if !strict && e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) if !strict && e.kind() == io::ErrorKind::PermissionDenied => {
-                items.push(Entry::unavailable(
-                    name,
-                    "File attributes unavailable",
-                    strict,
-                )?);
-            }
-            Err(e) => return Err(e.into()),
+        let result = attributes(&file).and_then(|handle| checked_entry(name, &handle));
+        if let Some(entry) = listed_entry(name, result, strict)? {
+            items.push(entry);
         }
     }
     Ok(items)

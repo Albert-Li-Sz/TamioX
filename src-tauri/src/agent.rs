@@ -434,6 +434,32 @@ impl Live {
         self.stop();
         Ok(())
     }
+    fn extend(&mut self, db: &Store, id: &str, previous: u64, hours: u32) -> Result<()> {
+        let mut settings = self.settings.clone().context("MCP unavailable")?;
+        let grant = settings
+            .grants
+            .iter_mut()
+            .find(|g| g.id == id && !g.superseded && g.active())
+            .context("Authorization has changed or expired.")?;
+        let (deadline, epoch) = grant
+            .expires
+            .context("Authorization has changed or expired.")?;
+        ensure!(epoch == previous, "Authorization has changed or expired.");
+        let added = u64::from(hours) * 3_600_000;
+        let maximum = 720 * 3_600_000_u64;
+        ensure!(
+            hours > 0
+                && added + epoch.saturating_sub(millis()) <= maximum
+                && deadline.saturating_duration_since(Instant::now())
+                    + Duration::from_millis(added)
+                    <= Duration::from_millis(maximum),
+            "The remaining authorization cannot exceed 30 days."
+        );
+        grant.expires = Some((deadline + Duration::from_millis(added), epoch + added));
+        settings.save(db, self.settings.as_ref(), trace::End::Expired)?;
+        self.settings = Some(settings);
+        Ok(())
+    }
     fn revoke(&mut self, db: &Store, id: &str) -> Result<()> {
         let mut settings = self.settings.clone().context("MCP unavailable")?;
         settings.grants.retain(|g| g.id != id && g.active());
@@ -579,6 +605,18 @@ pub async fn agent_set_enabled(app: AppHandle, enabled: bool) -> Reply<()> {
         live.set_enabled(crate::store(&app)?, enabled)?;
         state.changed.send_replace(live.generation);
         drop(live);
+        changed(&app);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_extend(app: AppHandle, id: String, previous: u64, hours: u32) -> Reply<()> {
+    crate::blocking(move || {
+        app.state::<Agent>()
+            .lock()
+            .extend(crate::store(&app)?, &id, previous, hours)?;
         changed(&app);
         Ok(())
     })
@@ -1152,6 +1190,29 @@ mod tests {
         live.pending.push_back(timed_out);
         assert!(live.decide(&db, "expired", Decision::Hour).is_err());
         assert!(rx3.recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extend_only_live_timed_access_and_audit_it() -> Result<()> {
+        let db = Store::memory_store()?;
+        let mut live = running();
+        let (entry, _rx) = pending("duration");
+        live.pending.push_back(entry);
+        live.decide(&db, "duration", Decision::Hour)?;
+        let grant = live.settings.as_ref().unwrap().grants[0].clone();
+        let old = grant.expires.unwrap().1;
+        assert!(live.extend(&db, &grant.id, old, 720).is_err());
+        live.extend(&db, &grant.id, old, 4)?;
+        assert!(live.extend(&db, &grant.id, old, 1).is_err());
+        let expires = old + 4 * 3_600_000;
+        assert_eq!(live.status()["grants"][0]["expiresAt"], expires);
+        let records = audit::scan(&db, 0, 10)?;
+        assert_eq!(records[0].1.status, "extended");
+        assert_eq!(records[0].1.grant_id, records[1].1.grant_id);
+        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        live.revoke(&db, &grant.id)?;
+        assert!(live.extend(&db, &grant.id, expires, 1).is_err());
         Ok(())
     }
 

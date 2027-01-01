@@ -129,6 +129,7 @@ fn serial(host: Host, rx: &Receiver<Input>, events: &Channel<Event>) -> Result<(
         loop {
             match rx.try_recv() {
                 Ok(Input::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(Input::Transfer(_)) => {}
                 Ok(Input::Data(data)) => {
                     port.write_all(&data)?;
                     port.flush()?;
@@ -187,6 +188,7 @@ fn telnet(
         loop {
             match rx.try_recv() {
                 Ok(Input::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(Input::Transfer(_)) => {}
                 Ok(Input::Data(data)) => {
                     let escaped = escape_client_data(&data);
                     writer.write_all(&escaped)?;

@@ -131,3 +131,9 @@ test("when the native commit wins, cancelling cannot suppress the saved result",
   commit("saved")
   assert.equal(await verification.result, "saved")
 })
+
+test("new servers start with password login, SSH config imports keep agent login", async () => {
+  const { newHost, parseConfig } = await import("../src/model.ts")
+  assert.equal(newHost().auth, "password")
+  assert.equal(parseConfig("Host sample\n  HostName sample.test", [])[0].auth, "agent")
+})

@@ -41,6 +41,7 @@ export type AuditRecord = {
 
 export type AuditPolicy = { outputDays: number; historyDays: number; limitMib: number }
 export type AuditQuery = {
+  serverId?: string
   text: string
   client: string
   host: string
