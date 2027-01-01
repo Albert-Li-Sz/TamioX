@@ -37,7 +37,7 @@ openssl = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 remotefs = "1.2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 serialport = "4.10.1"
 vnc = "0.4"
 ironrdp = { version = "0.19.0", default-features = false, features = ["client", "pdu", "rustls"] }
