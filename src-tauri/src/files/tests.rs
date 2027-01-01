@@ -1871,3 +1871,24 @@ fn revoked_session_stops_a_running_copy_and_keeps_the_destination_intact() -> Re
     assert_eq!(fs::read(fx.to.path.join("item"))?, b"original");
     fx.assert_clean()
 }
+
+#[cfg(windows)]
+#[test]
+fn local_parent_reaches_the_windows_drive_root() -> Result<()> {
+    let windows = std::env::var_os("SystemRoot").expect("Windows system directory");
+    let mut listing = Pane::local(Path::new(&windows))?.listing()?;
+    for _ in 0..16 {
+        let Some(parent) = listing.parent else {
+            assert_eq!(
+                Path::new(&listing.path),
+                Path::new(&windows).ancestors().last().unwrap()
+            );
+            assert!(Path::new(&listing.path).is_absolute());
+            assert!(!listing.entries.is_empty());
+            return Ok(());
+        };
+        assert!(Path::new(&parent).is_absolute());
+        listing = Pane::local(Path::new(&parent))?.listing()?;
+    }
+    panic!("Navigating up did not reach the drive root");
+}
