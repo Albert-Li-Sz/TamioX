@@ -1369,6 +1369,67 @@ fn sftp_fixture() -> Result<()> {
         fs::remove_dir_all(src)?;
         fs::remove_dir_all(dst)?;
     }
+    let db = crate::store::Store::memory_store()?;
+    db.update(|_| Ok(()))?;
+    let file = "resume-test.bin";
+    let original = vec![0x43; 475_000];
+    for (from, to) in [(&fx.from, &remote), (&remote, &fx.from)] {
+        let source = from.path.join(file);
+        let target = to.path.join(file);
+        fs::write(&source, &original)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+        let expected = Confirmation {
+            source: from.entry(&source)?.version(),
+            target: None,
+        };
+        let key = "partial.v1:fixture";
+        let run = |f: &mut dyn FnMut(Pulse<'_>) -> Result<()>| {
+            transfer::resume::run(&db, key.into(), from, to, file, &expected, f)
+        };
+        assert!(run(&mut |p| {
+            ensure!(!matches!(p, Pulse::Bytes(_)), "Interrupted");
+            Ok(())
+        })
+        .is_err());
+        assert!(!target.exists());
+        let id = db.snapshot()?.local[key]["id"].as_str().unwrap().to_owned();
+        let payload = to.path.join(format!(".tamiox-partial-{id}/payload"));
+        let data = fs::read(&payload)?;
+        assert!(!data.is_empty() && data.len() < original.len());
+        fs::write(&payload, vec![0; data.len()])?;
+        assert!(run(&mut |_| Ok(())).is_err());
+        assert!(!target.exists());
+        fs::write(&payload, &data)?;
+        let mut written = 0;
+        assert!(run(&mut |pulse| {
+            if let Pulse::Bytes(n) = pulse {
+                written += n;
+            }
+            ensure!(
+                !matches!(pulse, Pulse::Check) || written < original.len() as u64,
+                "Stop before verification"
+            );
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(fs::metadata(&payload)?.len(), original.len() as u64);
+        assert_eq!(fs::metadata(&payload)?.permissions().mode() & 0o777, 0o600);
+        run(&mut |_| Ok(()))?;
+        if to.remote.is_some() {
+            assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o400);
+        }
+        assert_eq!(fs::read(&target)?, original);
+        use sha2::Digest;
+        let local_hash = transfer::resume::file_hash(from, file, &expected.source, || Ok(()))?;
+        let copy_hash =
+            transfer::resume::file_hash(to, file, &to.entry(&target)?.version(), || Ok(()))?;
+        assert_eq!(local_hash.finalize(), copy_hash.finalize());
+        assert!(transfer::resume::file_hash(to, file, "wrong", || Ok(())).is_err());
+        assert!(!db.snapshot()?.local.contains_key(key));
+        fs::remove_file(source)?;
+        fs::remove_file(target)?;
+    }
     let doc_path = remote.path.join("notes.txt");
     fs::write(&doc_path, "原文\r\n")?;
     let read_doc = || transfer::document::read(&remote, &doc_path, &remote.entry(&doc_path)?);
@@ -1377,6 +1438,12 @@ fn sftp_fixture() -> Result<()> {
         |rev: &str| transfer::document::save(&remote, "notes.txt", rev, "更新\r\n", || Ok(()));
     fs::write(&doc_path, "变化\r\n")?;
     assert!(write_doc(&original.revision).is_err());
+    assert!(write_doc("").is_err());
+    transfer::document::save(&remote, "copy.txt", "", "副本", || Ok(()))?;
+    let copy = remote.path.join("copy.txt");
+    assert_eq!(fs::read_to_string(&copy)?, "副本");
+    assert_eq!(remote.entry(&copy)?.unix_mode, Some(0o600));
+    fs::remove_file(copy)?;
     assert_eq!(fs::read_to_string(&doc_path)?, "变化\r\n");
     write_doc(&read_doc()?.revision)?;
     assert_eq!(read_doc()?.text, "更新\r\n");

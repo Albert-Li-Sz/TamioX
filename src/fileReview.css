@@ -16,3 +16,7 @@
 .remoteText del, .remoteText ins { display: block; min-width: max-content; text-decoration: none; }
 .remoteText del { background: color-mix(in srgb, var(--danger) 15%, transparent); }
 .remoteText ins { background: color-mix(in srgb, #249976 18%, transparent); }
+.remoteText .wbToken { color: var(--accent); font-weight: 600; }
+.remoteText .wbString { color: #167358; }
+[data-theme=dark] .remoteText .wbString { color: #72d5ad; }
+.remoteText .wbComment { color: var(--muted); font-style: italic; }

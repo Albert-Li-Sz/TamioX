@@ -179,3 +179,18 @@ pub(super) fn writer(path: &Path) -> Result<File> {
     )?;
     Ok(fd.into())
 }
+
+pub(super) fn resume_writer(path: &Path, expected: &Entry) -> Result<File> {
+    let fd = fs::openat(
+        directory(parent(path)?)?,
+        name_of(path)?,
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let stat = fs::fstat(&fd)?;
+    ensure!(
+        stat.st_nlink == 1 && entry(&expected.name, stat).as_ref() == Some(expected),
+        "Source changed"
+    );
+    Ok(fd.into())
+}

@@ -29,6 +29,15 @@ test("layouts keep pane order, active session and positions but not login, clipb
     { first: "t1", second: "t2", stacked: true, ratio: 80 })
 })
 
+test("local alert settings are validated before use and older workspaces remain readable", () => {
+  const base = newBook()
+  const settings = { threshold: 95, seconds: 0, cooldown: 5, muted: false }
+  assert.ok(validBook(base))
+  assert.ok(validBook({ ...base, alerts: { host: settings } }))
+  for (const bad of [null, "bad", { ...settings, threshold: 101 }, { ...settings, seconds: -1 }, { ...settings, cooldown: 0 }])
+    assert.equal(validBook({ ...base, alerts: { host: bad } }), false)
+})
+
 test("file comparison blocks link, device, case and type conflicts", () => {
   const entries = ["a", "A", "CON.txt", "new", "old", "diff"].map(name => ({name, size: 10, modified: 4}))
   const rows = compareEntries([...entries, { name: "link", link: true }],

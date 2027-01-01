@@ -6,6 +6,14 @@ import { changes, compareEntries, decoded } from "./fileReviewModel"
 import type { FileEntry, FileLocation, Listing, FileSource } from "./fileOperations"
 import "./fileReview.css"
 
+function Highlight({ text }: { text: string }) {
+  // Bound the preview DOM and keep untrusted server text in React text nodes.
+  const parts = text.split(/("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|#[^\n]*|\/\/[^\n]*|\b(?:true|false|null|if|then|fi|else|elif|for|do|done|return|function|export|import|const|let|def|class|while|in|from|try|except)\b|\b\d+(?:\.\d+)?\b)/g)
+  return <pre>{parts.map((part, i) => i % 2
+    ? <span key={i} className={/^("|')/.test(part) ? "wbString" : /^(#|\/)/.test(part) ? "wbComment" : "wbToken"}>{part}</span>
+    : part)}</pre>
+}
+
 type TextFile = { revision: string; text: string }
 
 export function RemoteText({ folder, entry, close }: {
@@ -16,6 +24,8 @@ export function RemoteText({ folder, entry, close }: {
   const [busy, wait] = useState(true)
   const [error, fail] = useState("")
   const [query, search] = useState("")
+  const [preview, toggle] = useState(false)
+  const [copyName, as] = useState<string>()
   const [review, show] = useState(false)
   const [discard, warn] = useState(false)
   const editor = useRef<HTMLTextAreaElement>(null)
@@ -24,7 +34,7 @@ export function RemoteText({ folder, entry, close }: {
   const diff = review && changes(format.value, text)
   function leave() {
     if (busy) return
-    if (review) show(false)
+    if (review) { as(undefined); show(false) }
     else if (dirty) warn(true)
     else close()
   }
@@ -33,6 +43,8 @@ export function RemoteText({ folder, entry, close }: {
     fail("")
     try {
       const value = await call<TextFile>("sftp_document", { folder, name: entry.name, revision })
+      as(undefined)
+      toggle(false)
       setDoc(value)
       change(decoded(value.text).value)
       show(false)
@@ -45,7 +57,7 @@ export function RemoteText({ folder, entry, close }: {
     wait(true)
     fail("")
     try {
-      await call("sftp_document", { folder, name: entry.name, revision: doc.revision,
+      await call("sftp_document", { folder, name: copyName ?? entry.name, revision: copyName === undefined ? doc.revision : "",
         text: format.bom + text.replaceAll("\n", format.line) })
       close(true)
     } catch (e) { fail(t(String(e))); wait(false) }
@@ -65,20 +77,27 @@ export function RemoteText({ folder, entry, close }: {
       {error && <p className="danger" role="alert">{error}</p>}
       {doc && (diff ? <>
         <strong>{t("Changes from line")} {diff.line}</strong>
+        {copyName !== undefined && <label className="wbLine">{t("Save as")}
+          <input autoFocus value={copyName} maxLength={255} placeholder={t("New file name")} onChange={e => as(e.target.value)}/>
+          <small>{t("Creates a new file in this folder.")}</small></label>}
         <pre><del>{diff.removed.join("\n")}</del><ins>{diff.added.join("\n")}</ins></pre>
       </> : <>
         <div className="wbLine"><input aria-label={t("Search")} placeholder={t("Search")} value={query}
           onChange={e => search(e.target.value)} onKeyDown={e => { if (e.key === "Enter") find() }}/>
-          <button className="border" onClick={find} disabled={!query || !text.includes(query)}>{t("Find next")}</button></div>
-        <textarea ref={editor} aria-label={entry.name} spellCheck={false} autoCorrect="off"
-          autoCapitalize="off" value={text} readOnly={busy} onChange={e => change(e.target.value)} />
+          {text.length <= 65536 && <button className="border" onClick={() => toggle(!preview)}>{t(preview ? "Edit" : "Syntax preview")}</button>}
+          <button className="border" onClick={find} disabled={preview || !query || !text.includes(query)}>{t("Find next")}</button></div>
+        {preview ? <Highlight text={text}/> : <textarea ref={editor} aria-label={entry.name} spellCheck={false} autoCorrect="off"
+          autoCapitalize="off" value={text} readOnly={busy} onChange={e => change(e.target.value)} />}
       </>)}
     </div>
     <footer>
       <button className="border" disabled={busy} onClick={leave}>{t(review ? "Back" : "Close")}</button>
       {error && <button className="border" disabled={busy} onClick={() => dirty ? warn(true) : void load("")}>{t("Reload")}</button>}
-      <button className="primary" disabled={!dirty || busy} onClick={() => review ? void save() : show(true)}>
-        {t(review ? "Save" : "Review changes")}</button>
+      {review && <button className="border" disabled={busy} onClick={() => as(copyName === undefined ? "" : undefined)}>
+        {t(copyName === undefined ? "Save as" : "Use original name")}</button>}
+      <button className="primary" disabled={!dirty || busy || (copyName !== undefined &&
+        (!copyName.trim() || copyName === entry.name || [".", ".."].includes(copyName) || copyName.includes("/")))} onClick={() => review ? void save() : show(true)}>
+        {t(review ? (copyName === undefined ? "Save" : "Create") : "Review changes")}</button>
     </footer>
     {discard && <Modal title={t("Discard your edits?")} close={() => warn(false)}>
       <footer><button className="border" onClick={() => warn(false)}>{t("Cancel")}</button>
@@ -93,27 +112,46 @@ export function Comparison({ left, right, copy, close }: {
   left: Side; right: Side; close: () => void; copy: (sources: FileSource[], to: FileLocation) => void
 }) {
   const [reverse, flip] = useState(false)
+  const [checking, check] = useState("")
+  const [results, setResults] = useState(new Map<string, string>())
   const [selected, pick] = useState(new Set<string>())
   const [from, to] = reverse ? [right, left] : [left, right]
   const rows = compareEntries(from.listing.entries, to.listing.entries, !!to.listing.caseSensitive,
     !to.folder.host && navigator.platform.startsWith("Win"))
   const sources = rows.filter(r => !r.blocked && selected.has(r.entry.name)).map(r => ({ entry: r.entry, from: from.folder }))
+  const canHash = [from, to].every(({ folder }) => !folder.host || (folder.protocol ?? "ssh") === "ssh")
+  async function compare(name: string, source: string, target: string) {
+    if (checking) return
+    check(name)
+    try {
+      const equal = await call<boolean>("compare_file_contents", { from: from.folder, to: to.folder, name, source, target })
+      setResults(old => new Map(old).set(name, t(equal ? "Identical content" : "Different content")))
+    } catch (e) { setResults(old => new Map(old).set(name, t(String(e)))) }
+    finally { check("") }
+  }
   return <Modal title={t("Compare folders")} wide className="remoteText" close={close}>
     <div className="sheetBody">
       <div>{from.title} · <bdi>{from.folder.path}</bdi> → {to.title} · <bdi>{to.folder.path}</bdi></div>
       <small>{t("Top-level items by size and time. Reverse direction to see the other side. Nothing will be deleted.")}</small>
-      {rows.map(({ entry, blocked, reason }) => <label className="wbLine wbChoice" key={entry.name}>
+      {rows.map(({ entry, target, blocked, reason }) => <div className="wbLine" key={entry.name}>
+        <label className="wbLine wbChoice" style={{ flex: 1, minWidth: 0 }}>
         <input type="checkbox" disabled={blocked} checked={selected.has(entry.name)} onChange={() => {
           const next = new Set(selected)
           if (next.has(entry.name)) next.delete(entry.name)
           else next.add(entry.name)
           pick(next)
         }}/>
-        <bdi>{entry.name}{entry.dir && "/"}</bdi><small>{t(reason)}</small></label>)}
+        <bdi>{entry.name}{entry.dir && "/"}</bdi><small>{results.get(entry.name) ?? t(reason)}</small></label>
+        {canHash && !blocked && !entry.dir && target && entry.size === target.size &&
+          <button className="border" disabled={!!checking || entry.size > 67108864}
+            title={t("Content comparison supports files up to 64 MiB.")}
+            onClick={() => void compare(entry.name, entry.version, target.version)}>
+            {checking === entry.name ? t("Checking…") : "SHA-256"}</button>}
+      </div>)}
     </div>
     <footer>
-      <button className="border" onClick={() => { flip(!reverse); pick(new Set()) }}>{t("Reverse direction")}</button>
-      <button className="primary" disabled={!sources.length} onClick={() => copy(sources, to.folder)}>{t("Copy selected")} · {sources.length}</button>
+      <button className="border" disabled={!!checking} onClick={() => { flip(!reverse); pick(new Set()); setResults(new Map()) }}>{t("Reverse direction")}</button>
+      <button className="primary" disabled={!!checking || !sources.length} onClick={() => copy(sources, to.folder)}>{t("Copy selected")} · {sources.length}</button>
     </footer>
   </Modal>
 }

@@ -1,4 +1,5 @@
 pub(crate) mod document;
+pub(crate) mod resume;
 use super::{local, name_of, parent, remote_entry, Entry, Pane, Trash};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;

@@ -57,6 +57,7 @@ export function transferArguments(job: TransferJob) {
     confirmation,
     skipLinks,
     batch: job.sharedBatch ? job.batch : undefined,
+    ...(job.resume && { resume: true }),
   }
 }
 

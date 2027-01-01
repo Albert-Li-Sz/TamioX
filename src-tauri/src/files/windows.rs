@@ -225,6 +225,27 @@ pub(super) fn reader(path: &Path, expected: &Entry) -> Result<File> {
     Ok(file)
 }
 
+pub(super) fn resume_writer(path: &Path, expected: &Entry) -> Result<File> {
+    check_dir(parent(path)?)?;
+    let file = OpenOptions::new()
+        .append(true)
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the handle throughout the call and info is writable.
+    ensure!(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+            && info.nNumberOfLinks == 1,
+        "Source changed"
+    );
+    ensure!(
+        &checked_entry(&expected.name, &file)? == expected,
+        "Source changed"
+    );
+    Ok(file)
+}
+
 pub(super) fn writer(path: &Path) -> Result<File> {
     check_dir(parent(path)?)?;
     Ok(File::create_new(path)?)

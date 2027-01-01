@@ -64,12 +64,15 @@ def shell_config(work):
 cd {shlex.quote(str(work / "home"))}
 exec 9>../active
 case "${{SSH_ORIGINAL_COMMAND:-}}" in
-    internal-sftp) exec {server} -R ;;
+    "{server} -R") exec {server} -R ;;
     '') exec /bin/sh -i ;;
     *) exec /bin/sh -c "$SSH_ORIGINAL_COMMAND" ;;
 esac
 """)
-    return f"""PermitTTY yes
+    # OpenSSH 9.x rejects the internal subsystem when ForceCommand
+    # launches an external shell. Use the same read-only server on both paths.
+    return f"""Subsystem sftp {server} -R
+PermitTTY yes
 AllowTcpForwarding yes
 GatewayPorts no
 PermitListen 127.0.0.1:*
@@ -90,7 +93,8 @@ def configure(work, user, port, files):
         # Exercise a saved host key that differs from libssh2's first choice.
         keygen(work, "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "loopback", "-f", "alternate")
         alternate = f'HostKey "{work}/alternate"\n'
-    mode = (f"""PermitTTY no
+    mode = (f"""Subsystem sftp internal-sftp
+PermitTTY no
 DisableForwarding yes
 ForceCommand internal-sftp -d "{home}"
 """ if files else shell_config(work))
@@ -117,7 +121,6 @@ PrintLastLog no
 X11Forwarding no
 AllowAgentForwarding no
 SetEnv "HOME={home}" "ZDOTDIR={home}" "XDG_CONFIG_HOME={home}" HISTFILE=/dev/null BASH_ENV=/dev/null ENV=/dev/null "TMPDIR={home}"
-Subsystem sftp internal-sftp
 {mode}""")
     # Nothing inherited from a developer's agent, remote test settings or vault.
     env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")

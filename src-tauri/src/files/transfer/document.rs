@@ -84,15 +84,22 @@ pub(in crate::files) fn save(
     pane.safe_name(name)?;
     let sftp = pane.remote.as_ref().context(UNSUPPORTED)?;
     let path = pane.path.join(name);
-    let entry = pane.entry(&path)?;
-    ensure!(read(pane, &path, &entry)?.revision == expected, CHANGED);
-    let mode = sftp.lstat(&path)?.perm.context(UNSUPPORTED)? & 0o7777;
-    ensure!(mode & 0o7200 == 0o200, "Cannot safely replace this file.");
+    let (entry, mode) = if expected.is_empty() {
+        // Save As only creates a private file. An absent revision never grants overwrite.
+        ensure!(pane.lookup(&path)?.is_none(), "Destination exists");
+        (None, 0o600)
+    } else {
+        let entry = pane.entry(&path)?;
+        ensure!(read(pane, &path, &entry)?.revision == expected, CHANGED);
+        let mode = sftp.lstat(&path)?.perm.context(UNSUPPORTED)? & 0o7777;
+        ensure!(mode & 0o7200 == 0o200, "Cannot safely replace this file.");
+        (Some(entry), mode)
+    };
     let stage = pane
         .path
         .join(format!(".tamiox-edit-{}", uuid::Uuid::new_v4()));
     let staged = stage.join("payload");
-    let mut change = Change::new(staged.clone(), path, Some(entry.clone()))?;
+    let mut change = Change::new(staged.clone(), path, entry.clone())?;
     check()?;
     pane.mkdir(&stage)?;
     let marker = pane.entry(&stage)?;
@@ -116,7 +123,10 @@ pub(in crate::files) fn save(
         file.close()?;
         let new = pane.entry(&staged)?;
         ensure!(
-            new.stamp == entry.stamp && new.unix_mode == Some(mode),
+            entry
+                .as_ref()
+                .is_none_or(|original| new.stamp == original.stamp)
+                && new.unix_mode == Some(mode),
             "Cannot safely replace this file."
         );
         ensure!(
@@ -125,8 +135,10 @@ pub(in crate::files) fn save(
         );
         check_stage(pane, &stage, &marker)?;
         change.install(pane, &stage, 0, Some(&new), &mut |_| check())?;
-        let old = change.backup.as_ref().context(CHANGED)?;
-        ensure!(read(pane, old, &entry)?.revision == expected, CHANGED);
+        if let Some(original) = &entry {
+            let old = change.backup.as_ref().context(CHANGED)?;
+            ensure!(read(pane, old, original)?.revision == expected, CHANGED);
+        }
         Ok(())
     })();
     check_stage(pane, &stage, &marker)

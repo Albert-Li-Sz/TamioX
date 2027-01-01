@@ -1,6 +1,8 @@
 import { protocolCategory, type Protocol } from "./model.ts"
 import { splitRatio, type Owner, type Split, type RouteKind } from "./sessionModel.ts"
 
+import type { Rule } from "./historyModel.ts"
+
 export type ToolTab = "Overview" | "Processes" | "Containers"
 export type Positions = { local?: string; remote?: string; tab?: ToolTab }
 export type WindowRef = {
@@ -17,6 +19,7 @@ export type Book = {
   saved: Layout[]
   last?: Layout
   marks: Record<string, Mark>
+  alerts?: Record<string, Rule>
   shortcut: string
 }
 export function newBook(): Book {
@@ -56,6 +59,10 @@ export function validBook(value: unknown): value is Book {
       (!w.tab || ["Overview", "Processes", "Containers"].includes(w.tab)))
   return book?.version === 1 && Array.isArray(book.saved) && book.saved.every(valid) &&
     (!book.last || valid(book.last)) && /^[A-Z]$/.test(book.shortcut) &&
+    (book.alerts === undefined || (!!book.alerts && typeof book.alerts === "object" && !Array.isArray(book.alerts) &&
+      Object.values(book.alerts).every(rule => rule && typeof rule.muted === "boolean" &&
+        Number.isFinite(rule.threshold) && rule.threshold > 0 && rule.threshold <= 100 &&
+        Number.isFinite(rule.seconds) && rule.seconds >= 0 && Number.isFinite(rule.cooldown) && rule.cooldown > 0))) &&
     !!book.marks && typeof book.marks === "object" && Object.values(book.marks).every(mark =>
       mark && typeof mark.name === "string" && /^#[a-f0-9]{6}$/i.test(mark.color))
 }

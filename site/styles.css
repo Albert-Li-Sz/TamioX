@@ -75,7 +75,7 @@ html { scroll-padding-top: 96px; }
   .hero h1 { font-size: clamp(2rem,10.7vw,3.4rem); }
   .hero-note { flex-wrap: wrap; }
   .hero-actions { gap: .4rem; }
-  .scenes .switch { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+  .enhanced .scenes .switch { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .scene-info { font-size: .9rem; }
   .switch button { padding-inline: 10px; }
   .page-hero { padding-block: 2rem 1rem; }

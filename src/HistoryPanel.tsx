@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react"
 import { call, desktop, t } from "./api"
 import { Modal } from "./EditorFrame"
 import { displayName, usePreferences } from "./preferences"
@@ -16,20 +16,28 @@ const slot = () => Math.floor(Date.now() / 300000)
 const initial: Rule = { threshold: 90, seconds: 60, cooldown: 15, muted: false }
 const hostKey = (id: string) => "alarm-v1:" + id
 const groupKey = (group: string) => "group-alarm-v1:" + group
-function rule(key: string): Rule | undefined {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(key) ?? "null")
-    if (parsed && [parsed.threshold, parsed.seconds, parsed.cooldown].every(Number.isFinite)) return parsed
-  } catch { /* Invalid settings do not enable an alarm. */ }
-}
+type Rules = Record<string, Rule>
+export const AlertSettings = createContext<{ alerts?: Rules; update: (patch: { alerts: Rules }) => void } | undefined>(undefined)
+let rules: Rules = {}
+function rule(key: string) { return rules[key] }
 const groups = new Map<string, string>()
 let interval = 3
-export function useHistory(hosts: Host[], seconds: number) {
+export function useHistory(hosts: Host[], seconds: number, alerts?: Rules) {
   useEffect(() => {
+    const next = alerts ?? {}
+    const current = new Map(hosts.map(h => [h.id, h.group]))
+    // Don't reset cooldowns for unrelated machines when a rule changes.
+    for (const [host, group] of groups) {
+      if (!current.has(host) || (rules[hostKey(host)] ?? rules[groupKey(group)]) !==
+          (next[hostKey(host)] ?? next[groupKey(current.get(host)!)])) {
+        labels.forEach((_, i) => states.delete(host + ":" + i))
+      }
+    }
+    rules = next
     groups.clear()
     hosts.forEach(h => groups.set(h.id, h.group))
     interval = seconds
-  }, [hosts, seconds])
+  }, [hosts, seconds, alerts])
   useEffect(() => {
     const timer = window.setInterval(() => { void flushHistory().catch(() => {}) }, 60000)
     return () => clearInterval(timer)
@@ -81,6 +89,7 @@ export async function flushHistory() {
 }
 
 export function HistoryPanel({ host }: { host: Host }) {
+  const settings = useContext(AlertSettings)
   const [open, show] = useState(false)
   const [data, setData] = useState<Sample[]>([])
   const [error, fail] = useState("")
@@ -111,18 +120,16 @@ export function HistoryPanel({ host }: { host: Host }) {
     finally { wait(false); confirm(false) }
   }
   useEffect(() => {
-    const current = rule(target)
+    const current = settings?.alerts?.[target]
     configure(current ?? initial)
     enable(!!current)
-  }, [target, open])
+  }, [target, open, settings?.alerts])
   function change(next?: Rule) {
-    try {
-      if (next) localStorage.setItem(target, JSON.stringify(next))
-      else localStorage.removeItem(target)
-      states.clear()
-      enable(!!next)
-      configure(next ?? initial)
-    } catch { fail(t("Could not save the alert rule.")) }
+    if (!settings) return fail(t("Could not save the alert rule."))
+    const alerts = { ...settings.alerts }
+    if (next) alerts[target] = next
+    else delete alerts[target]
+    settings.update({ alerts })
   }
   return <>
     <button className="border" onClick={() => { show(true); void load() }}>{t("History and alerts")}{logs.length ? " · " + logs.length : ""}</button>

@@ -22,6 +22,11 @@ export function useWorkspaces(enabled: boolean, background: boolean, owners: Own
       return JSON.stringify(next) === JSON.stringify(old[id]) ? old : { ...old, [id]: next }
     })
   }, [])
+  useEffect(() => {
+    const live = new Set(owners.flatMap(owner => owner.routes.map(route => route.id)))
+    setPositions(old => Object.keys(old).every(id => live.has(id)) ? old :
+      Object.fromEntries(Object.entries(old).filter(([id]) => live.has(id))))
+  }, [owners])
   const layout = layoutSnapshot(owners, page, split, positions, order)
   const encoded = JSON.stringify(layout)
   const flush = useCallback(() => {
@@ -29,8 +34,8 @@ export function useWorkspaces(enabled: boolean, background: boolean, owners: Own
     const data = current.current
     if (data && desktop && timer.current !== undefined) {
       timer.current = undefined
-      pending.current = pending.current.catch(() => {}).then(() => call<void>("save_workspaces", { data }))
-      void pending.current.catch(e => errors.current(e))
+      pending.current = pending.current.then(() => call<void>("save_workspaces", { data }))
+        .catch(e => errors.current(e))
     }
     return pending.current
   }, [])

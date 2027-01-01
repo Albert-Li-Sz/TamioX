@@ -1,3 +1,4 @@
+import { Modal as TransferDialog } from "./EditorFrame"
 import { RemoteText } from "./FileReview"
 import {
   Fragment,
@@ -101,6 +102,7 @@ export type TransferIntent =
       to: FileLocation | "download" | "export"
       move?: boolean
       retry?: string[]
+      resume?: boolean
       exported?: boolean
     }
   | { paths: string[] | "paste" | "file" | "folder" | "mixed"; to: FileLocation }
@@ -319,6 +321,7 @@ function FileBrowser({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(warning ?? "")
   const [menu, setMenu] = useState<MenuPosition>()
+  const [partial, setPartial] = useState<{ from: FileLocation; entry: FileEntry; to: FileLocation }>()
   const [documentFile, editDocument] = useState<{ folder: FileLocation; entry: FileEntry }>()
   const [edit, setEdit] = useState<FileEdit>()
   const [dirty, setDirty] = useState(false)
@@ -575,6 +578,12 @@ function FileBrowser({
           disabled: !canSend,
           divider: !item,
         })
+        if (chosen.length === 1 && !chosen[0].dir && !chosen[0].link &&
+            (folder.host || peer.host) && (!folder.host || (folder.protocol ?? "ssh") === "ssh") &&
+            (!peer.host || (peer.protocol ?? "ssh") === "ssh") && !sameFolder(folder, peer)) {
+          add("Resumable copy…", <RefreshCw />, () => setPartial({ from: folder, to: peer, entry: chosen[0] }),
+            { disabled: !canSend })
+        }
         if (source && source === peer.host && !sameFolder(folder, peer)) {
           add("Move to", <Move />, () => send(peer, true), {
             label: t("Move to") + " " + peer.path,
@@ -619,6 +628,25 @@ function FileBrowser({
       data-hover={!!folder && highlight === folder.path}
       aria-label={title}
     >
+      {partial && <TransferDialog title={t("Resumable copy")} close={() => setPartial(undefined)}>
+        <div className="sheetBody">
+          <strong>{partial.entry.name}</strong>
+          <bdi>{folderTitle(hosts, partial.from.host)} · {partial.from.path}</bdi>
+          <bdi>→ {folderTitle(hosts, partial.to.host)} · {partial.to.path}</bdi>
+          <small>{t("Run again with the same folders to resume. The partial copy and final SHA-256 will be checked. Existing destinations are never replaced.")}</small>
+        </div>
+        <footer>
+          <button className="border danger" onClick={() => {
+            setPartial(undefined)
+            void call("discard_partial", { from: partial.from, to: partial.to, name: partial.entry.name })
+              .then(() => refreshFolder(partial.to)).catch(report)
+          }}>{t("Discard partial copy")}</button>
+          <button className="primary" onClick={() => {
+            setPartial(undefined)
+            prepare({ sources: [{from: partial.from, entry: partial.entry}], to: partial.to, resume: true })
+          }}>{t("Copy or resume")}</button>
+        </footer>
+      </TransferDialog>}
       {documentFile && <RemoteText {...documentFile} close={saved => {
         if (saved) { refreshFolder(documentFile.folder); setDirty(true) }
         editDocument(undefined)

@@ -1,4 +1,4 @@
-import { flushHistory, useHistory } from "./HistoryPanel"
+import { AlertSettings, flushHistory, useHistory } from "./HistoryPanel"
 import "./style.css"
 import { routeSummary } from "./sshDiagnostics"
 import { Workbench } from "./Workbench"
@@ -137,7 +137,6 @@ function App() {
   const prefs = usePreferences()
   const [background, setBackground] = useState(desktop)
   const catalog = useRegionalCatalog(savedCatalog, loaded && !welcome && prefs.redact === "none" && prefs.regionFlags)
-  useHistory(catalog.hosts, prefs.interval)
   const readings = useMetrics(savedCatalog, prefs.monitor && !welcome, background, touch)
   const metrics = prefs.monitor && !background ? readings : emptyMetrics
   const clipboard = useCopy()
@@ -173,6 +172,10 @@ function App() {
   const [split, setSplit] = useState<Split>()
   const workspaces = useWorkspaces(loaded && !welcome, background, owners, page, split,
     [...shells.map(s => s.id), ...files, ...monitors.map(monitorRoute), ...desktops], prefs.terminal.keybind ?? "", report)
+  useHistory(catalog.hosts, prefs.interval, workspaces.book?.alerts)
+  const alertSettings = useMemo(() => workspaces.book && ({
+    alerts: workspaces.book.alerts, update: workspaces.update,
+  }), [!!workspaces.book, workspaces.book?.alerts, workspaces.update])
   const marks = workspaces.book?.marks
   const environments = useMemo(() => Object.fromEntries(catalog.hosts.flatMap(h => {
     const mark = marks?.["h:" + h.id] ?? marks?.["g:" + h.group]
@@ -1021,6 +1024,7 @@ function App() {
 
   const hosts = catalog.hosts
   return (
+    <AlertSettings.Provider value={alertSettings}>
     <Environments.Provider value={environments}>
     <main className={"layout" + (sidebar ? "" : " collapsed")} data-management={main || undefined}>
       <UpdateDialog />
@@ -1387,6 +1391,7 @@ function App() {
       )}
     </main>
     </Environments.Provider>
+    </AlertSettings.Provider>
   )
 }
 

@@ -489,6 +489,8 @@ fn main() {
             files::browse,
             files::transfer,
             files::transfer::document::sftp_document,
+            files::transfer::resume::discard_partial,
+            files::transfer::resume::compare_file_contents,
             files::file_sources,
             files::file_space,
             file_native::clipboard_files,

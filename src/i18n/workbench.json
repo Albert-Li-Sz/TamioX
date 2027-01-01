@@ -106,5 +106,22 @@
   "Named workspaces": "命名工作区",
   "Share layouts and server references. Review them in Workspaces before connecting. Older clients cannot read a sync file with layouts.": "同步布局和服务器引用。需在工作区核对后连接。旧版客户端无法读取含布局的同步文件。",
   "Could not load shared workspaces.": "无法载入共享工作区。",
-  "From other devices": "来自其他设备"
+  "From other devices": "来自其他设备",
+  "Resumable copy…": "断点续传…",
+  "Resumable copy": "断点续传",
+  "Run again with the same folders to resume. The partial copy and final SHA-256 will be checked. Existing destinations are never replaced.": "重新选择相同的文件和目标目录即可续传。先核对已传内容，再校验完整文件的 SHA-256。不会覆盖已有目标。",
+  "Discard partial copy": "丢弃未完成副本",
+  "Copy or resume": "开始或继续传输",
+  "Source or partial file changed. Discard the partial copy and start again.": "源文件或临时副本有变化，请丢弃未完成的副本后重新传输。",
+  "No partial transfer was found.": "没有找到未完成的传输。",
+  "Resuming requires a new destination file.": "目标已存在。请更换目录或文件名后再使用断点续传。",
+  "Transfer in progress": "正在传输",
+  "Syntax preview": "语法预览",
+  "Save as": "另存为",
+  "New file name": "新文件名",
+  "Creates a new file in this folder.": "在当前目录新建文件。",
+  "Use original name": "使用原文件名",
+  "Content comparison supports files up to 64 MiB.": "最多可对比 64 MiB 的文件。",
+  "Identical content": "内容一致",
+  "Different content": "内容不同"
 }

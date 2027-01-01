@@ -56,6 +56,7 @@ type Prompt = ReturnType<typeof planTransfers> & {
   target: FileLocation
   move: boolean
   retry?: string[]
+  resume?: boolean
   exported?: boolean
   links: FileSource[]
 }
@@ -351,6 +352,7 @@ export function Files(props: FilesProps) {
         report(serverChanged)
         return
       }
+      if (transfer.resume) for (const job of jobs) job.resume = true
       transfers.enqueue(jobs, retry)
       if (exported) setExpanded(true)
       ask(undefined)
@@ -433,7 +435,9 @@ export function Files(props: FilesProps) {
           links,
           exported: intent.to === "export" || ("exported" in intent && intent.exported),
           retry: "retry" in intent ? intent.retry : undefined,
+          resume: "resume" in intent && intent.resume,
         }
+        if (transfer.resume && transfer.conflicts.length) throw t("Resuming requires a new destination file.")
         // A paste or drop can contain local files outside either pane. Always
         // show the resolved paths and destination before sending them.
         if (
@@ -647,6 +651,7 @@ export function Files(props: FilesProps) {
               to: first.to,
               move: first.moveItem,
               retry: jobs.map((job) => job.id),
+              resume: first.resume,
               exported: first.exported,
             })
           }}

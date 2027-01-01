@@ -1856,6 +1856,7 @@ pub fn transfer(
     move_item: Option<bool>,
     confirmation: Confirmation,
     skip_links: Option<bool>,
+    resume: Option<bool>,
     batch: Option<String>,
     events: Channel<Event>,
 ) -> Reply<()> {
@@ -1937,17 +1938,34 @@ pub fn transfer(
             } else {
                 let (source, target) =
                     transfer_panes(&app, &browsers, &from, &to, batch, &mut reuse)?;
-                transfer::run_checked(
-                    &source,
-                    &target,
-                    &name,
-                    collision.unwrap_or_default(),
-                    move_item.unwrap_or(false),
-                    skip_links.unwrap_or(false),
-                    &confirmation,
-                    &send_to_trash,
-                    &mut report,
-                )?
+                if resume.unwrap_or(false) {
+                    ensure!(
+                        !move_item.unwrap_or(false)
+                            && collision.unwrap_or_default() == Collision::Fail,
+                        "Resuming requires a new destination file."
+                    );
+                    transfer::resume::run(
+                        crate::store(&app)?,
+                        transfer::resume::key(&from, &to, &name)?,
+                        &source,
+                        &target,
+                        &name,
+                        &confirmation,
+                        &mut report,
+                    )?
+                } else {
+                    transfer::run_checked(
+                        &source,
+                        &target,
+                        &name,
+                        collision.unwrap_or_default(),
+                        move_item.unwrap_or(false),
+                        skip_links.unwrap_or(false),
+                        &confirmation,
+                        &send_to_trash,
+                        &mut report,
+                    )?
+                }
             };
             // Drop cached connections instead of returning them on failure.
             for (generation, item) in reuse {

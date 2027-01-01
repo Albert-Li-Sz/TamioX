@@ -341,6 +341,7 @@ export function sameFolder(a: FileLocation, b: FileLocation) {
 
 export type Collision = "keepBoth" | "skip" | "replace" | "merge" | "fail"
 export type TransferRequest = FileSource & {
+  resume?: boolean
   owner: string
   to: FileLocation
   moveItem: boolean
