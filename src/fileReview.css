@@ -19,4 +19,4 @@
 .remoteText .wbToken { color: var(--accent); font-weight: 600; }
 .remoteText .wbString { color: #167358; }
 [data-theme=dark] .remoteText .wbString { color: #72d5ad; }
-.remoteText .wbComment { color: var(--muted); font-style: italic; }
+.remoteText .wbComment { color: var(--secondary); font-style: italic; }
