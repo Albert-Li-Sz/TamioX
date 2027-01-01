@@ -74,5 +74,5 @@
   "Menubar RunCat license": "Menubar RunCat 许可证",
   "Icons": "图标",
   "Country flags": "国旗",
-  "Show a flag for each public server address. The address is sent to ipapi.co for the lookup.": "为每个公网服务器地址显示国旗。查询时会把地址发送给 ipapi.co。"
+  "Look up each public IP once using ipapi.co. Turning this off hides flags and stops lookups.": "通过 ipapi.co 查询公网 IP 的地区。相同 IP 只查一次，关闭后隐藏国旗并停止查询。"
 }

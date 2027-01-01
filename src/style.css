@@ -245,6 +245,22 @@ select {
   min-height: 28px;
   box-shadow: inset 0 0 0 1px var(--line);
 }
+/* WebKit's native pop-up button ignores the shared padding and inset stroke.
+   Keep the system picker and keyboard behavior, drawing just the closed field. */
+@media (forced-colors: none) {
+  select:where(:not([multiple], [size], .editorGroupMenu select, .fb-source select)) {
+    -webkit-appearance: none;
+    appearance: none;
+    padding-right: 28px;
+    text-overflow: ellipsis;
+    background-image:
+      linear-gradient(45deg, transparent 40%, var(--secondary) 41% 59%, transparent 60%),
+      linear-gradient(-45deg, transparent 40%, var(--secondary) 41% 59%, transparent 60%);
+    background-repeat: no-repeat;
+    background-size: 5px 5px;
+    background-position: right 14px center, right 10px center;
+  }
+}
 input:not([type="checkbox"]):hover:not(:disabled, :focus-visible),
 textarea:hover:not(:disabled, :focus-visible),
 select:hover:not(:disabled, :focus-visible) {

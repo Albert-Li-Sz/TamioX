@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { addressKey, makeRegionLookup, regionCode, withRegions } from "../src/hostRegions.ts"
+import { addressKey, makeRegionLookup, pendingRegions, regionCode, withRegions } from "../src/hostRegions.ts"
 
 test("region lookup accepts only literal IP addresses and valid country codes", () => {
   assert.equal(addressKey(" 8.8.8.8 "), "8.8.8.8")
@@ -32,28 +32,36 @@ test("an empty saved region uses the matching IP lookup without changing the sou
   assert.equal(withRegions(known, codes), known)
 })
 
-test("servers sharing an IP reuse requests, cache successful lookups and recover from outages", async () => {
+test("the same IP is looked up once across profiles, edits and large inventories", async () => {
   const requests = []
-  const lookup = makeRegionLookup(async address => {
-    requests.push(address)
-    if (requests.length === 1) throw new Error("offline")
-    return "us"
-  })
-  assert.equal(await lookup("example.test"), "")
-  const ip = "8.8.8.8"
-  assert.deepEqual(await Promise.all([lookup(ip), lookup(ip)]), ["", ""])
-  assert.equal(requests.length, 1)
-  assert.equal(await lookup(ip), "US")
-  assert.equal(await lookup(ip), "US")
-  assert.deepEqual(requests, [ip, ip])
+  const lookup = makeRegionLookup(async address => { requests.push(address); return "us" })
+  const first = { id: "a", address: "8.8.8.8" }
+  const second = { id: "b", address: "::ffff:8.8.8.8" }
+  assert.deepEqual(await Promise.all([lookup(first.address), lookup(second.address)]), ["US", "US"])
+  assert.deepEqual(requests, ["8.8.8.8"])
+  const { known, addresses } = pendingRegions({ hosts: [{ ...first, region: "US" }, second] })
+  assert.equal(addresses, "")
+  assert.equal(withRegions({ hosts: [second] }, known).hosts[0].region, "US")
+  for (let i = 0; i < 1050; ++i) await lookup("1.1." + Math.floor(i/256) + "." + i%256)
+  assert.equal(await lookup(first.address), "US")
+  assert.equal(requests.filter(ip => ip === first.address).length, 1)
+  assert.equal(pendingRegions({ hosts: [first, second, { ...second, name: "renamed", port: 2022 }] }).addresses, "8.8.8.8")
+  assert.equal(pendingRegions({ hosts: [{ ...first, address: "1.1.1.1" }] }).addresses, "1.1.1.1")
 })
 
-test("empty answers are retried and a long-running client expires cached flags", async () => {
-  let now = 0
-  const answers = ["", "us", "ca"]
-  const lookup = makeRegionLookup(async () => answers.shift(), () => now)
+test("outages do not cause repeated attempts during catalog refreshes", async () => {
+  let calls = 0
+  const fetch = async () => {
+    if (++calls === 1) throw Error("offline")
+    return "ca"
+  }
+  const lookup = makeRegionLookup(fetch)
+  for (const address of ["example.test", "192.0.2.1", "198.51.100.81", "203.0.113.9"]) {
+    assert.equal(await lookup(address), "")
+  }
+  assert.equal(calls, 0)
   assert.equal(await lookup("8.8.8.8"), "")
-  assert.equal(await lookup("8.8.8.8"), "US")
-  now += 30 * 86400 * 1000
-  assert.equal(await lookup("8.8.8.8"), "CA")
+  assert.equal(await lookup("::ffff:8.8.8.8"), "")
+  assert.equal(calls, 1)
+  assert.equal(await makeRegionLookup(fetch)("8.8.8.8"), "CA")
 })

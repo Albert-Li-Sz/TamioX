@@ -17,7 +17,6 @@ mod menu;
 mod monitor;
 mod openssh;
 mod protocols;
-mod region_map;
 mod remote_desktop;
 mod session;
 mod snippet_symbol;
@@ -213,39 +212,18 @@ async fn resolve_region(app: AppHandle, address: String) -> Reply<String> {
         let Some(ip) = region_target(&address) else {
             return Ok(String::new());
         };
-        let db = store(&app)?;
-        if !db.snapshot()?.allow_region_lookup() {
-            return Ok(String::new());
-        }
-        if let Some(code) = region_map::lookup(&app, ip)? {
-            return Ok(code);
-        }
-        let key = ip.to_string();
-        if let Ok(Some(code)) = db.region(&key) {
-            return Ok(code);
-        }
-        let settings = db.snapshot()?;
-        if !settings.allow_region_lookup()
-            || settings
-                .local
-                .get(region_map::ONLINE)
-                .and_then(|v| v.as_bool())
-                != Some(true)
-        {
-            return Ok(String::new());
-        }
-        let response = region_client()?
-            .get(format!("https://ipapi.co/{ip}/country/"))
-            .send()?;
-        ensure!(response.status().is_success(), "IP region lookup failed");
-        let code = response.text()?.trim().to_ascii_uppercase();
-        ensure!(
-            code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()),
-            "IP region lookup returned an invalid country code"
-        );
-        // A successful lookup still counts when only the cache write fails.
-        let _ = db.remember_region(&key, &code);
-        Ok(code)
+        store(&app)?.resolve_region(ip, || {
+            let response = region_client()?
+                .get(format!("https://ipapi.co/{ip}/country/"))
+                .send()?;
+            ensure!(response.status().is_success(), "IP region lookup failed");
+            let code = response.text()?.trim().to_ascii_uppercase();
+            ensure!(
+                code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()),
+                "IP region lookup returned an invalid country code"
+            );
+            Ok(code)
+        })
     })
     .await
 }
@@ -451,7 +429,6 @@ fn main() {
             probe,
             inspect,
             resolve_region,
-            region_map::region_settings,
             store::history::monitor_peaks,
             workbench::read_workspaces,
             workbench::save_workspaces,
@@ -487,6 +464,8 @@ fn main() {
             monitor::monitor_action,
             monitor::monitor_shell,
             files::browse,
+            files::sudo::sudo_browse,
+            files::sudo::release_sudo,
             files::transfer,
             files::transfer::document::sftp_document,
             files::transfer::resume::discard_partial,

@@ -70,11 +70,12 @@ export type Binding = {
 }
 export type TerminalDirectory = { path: string; serial: number; account?: string }
 export type FileLocation =
-  | { host: null; path: string; binding?: never }
+  | { host: null; path: string; binding?: never; sudo?: never }
   | {
       host: string
       path: string
       binding: Binding
+      sudo?: string
       protocol?: Protocol
     }
 export type VerifiedTargets = ReadonlyMap<string, Binding>
@@ -144,7 +145,7 @@ export function terminalFolder(
   location?: FileLocation,
   directory?: TerminalDirectory,
 ): FileLocation | undefined {
-  if (!location?.binding || !directory || !directory.path.startsWith("/") || /\p{Cc}/u.test(directory.path))
+  if (location?.sudo || !location?.binding || !directory || !directory.path.startsWith("/") || /\p{Cc}/u.test(directory.path))
     return
   const { binding } = location
   if ((binding.session && !binding.account) || !matchesAccount(binding, directory.account)) return
@@ -164,10 +165,11 @@ export function replacedSession(previous: FileLocation, next: FileLocation) {
 // ID alone cannot distinguish a server restored from a backup under the
 // same ID, a different login, or a replacement host key.
 export function validLocation(location: FileLocation, targets: VerifiedTargets, initial = false) {
-  if (location.host === null) return location.binding === undefined
+  if (location.host === null) return location.binding === undefined && !location.sudo
   const binding = location.binding
   if (!binding) return false
   const protocol = binding.protocol ?? "ssh"
+  if (location.sudo && (protocol !== "ssh" || !binding.session)) return false
   if (location.protocol && location.protocol !== protocol) return false
   const target = targets.get(targetKey(location.host, protocol))
   return (
@@ -197,6 +199,7 @@ export function listedFolder(location: FileLocation, listing: Listing): FileLoca
   return {
     host: location.host,
     path: listing.path,
+    ...(location.sudo ? { sudo: location.sudo } : {}),
     ...(location.protocol ? { protocol: location.protocol } : {}),
     binding: { ...location.binding, session: listing.binding.session, account: listing.binding.account },
   }

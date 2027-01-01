@@ -236,7 +236,8 @@ type PointerDrag = { id: number; x: number; y: number; sources: FileSource[]; mo
 type DragLabel = { x: number; y: number; move: boolean; count: number }
 
 function isMove(sources: FileSource[], target: Drop | undefined, copy: boolean) {
-  return !copy && !!target?.folder.host && sources[0].from.host === target.folder.host
+  return !copy && !!target?.folder.host && sources[0].from.host === target.folder.host &&
+    sources[0].from.sudo === target.folder.sudo
 }
 
 export function Files(props: FilesProps) {
@@ -274,7 +275,7 @@ export function Files(props: FilesProps) {
   const notifyFolder = useRef(props.onFolder)
   notifyFolder.current = props.onFolder
   const viewChanged = useCallback((index: number, view: PaneView) => {
-    if (view.folder) notifyFolder.current?.(index, view.folder.host === (index ? host : null) ? view.folder.path : "")
+    if (view.folder && !view.folder.sudo) notifyFolder.current?.(index, view.folder.host === (index ? host : null) ? view.folder.path : "")
     setViews((prev) => prev.map((value, i) => (index === i ? view : value)))
   }, [])
   const stopDrag = useCallback(() => {

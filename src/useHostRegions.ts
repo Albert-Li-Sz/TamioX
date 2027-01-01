@@ -1,34 +1,14 @@
 import { useEffect, useMemo, useState } from "react"
 import { call } from "./api"
-import { addressKey, makeRegionLookup, regionCode, withRegions } from "./hostRegions"
+import { makeRegionLookup, pendingRegions, withRegions } from "./hostRegions"
 import type { Catalog } from "./model"
 import { regionLookupEnabled } from "./preferences"
 
-function useRegionSource() {
-  const [version, change] = useState(0)
-  useEffect(() => {
-    const refresh = () => change(i => i + 1)
-    window.addEventListener("region-source", refresh)
-    return () => window.removeEventListener("region-source", refresh)
-  }, [])
-  return useMemo(() => makeRegionLookup(address => call<string>("resolve_region", { address })), [version])
-}
-
 export function useRegionalCatalog(catalog: Catalog, enabled: boolean) {
-  const lookupRegion = useRegionSource()
+  const lookupRegion = useMemo(() => makeRegionLookup(address => call<string>("resolve_region", { address })), [enabled])
   const [regions, setRegions] = useState(() => new Map<string, string>())
-  // Status updates also replace the catalog. Only restart a batch if the set
-  // of addresses needing a lookup actually changed.
-  const addresses = useMemo(() => {
-    if (!enabled) return ""
-    const keys = new Set<string>()
-    for (const host of catalog.hosts) {
-      if (regionCode(host.region)) continue
-      const key = addressKey(host.address)
-      if (key) keys.add(key)
-    }
-    return [...keys].sort().join(" ")
-  }, [catalog.hosts, enabled])
+  const { known, addresses: missing } = useMemo(() => pendingRegions(catalog), [catalog.hosts])
+  const addresses = enabled ? missing : ""
   useEffect(() => {
     if (!addresses) {
       setRegions((old) => old.size ? new Map() : old)
@@ -54,11 +34,10 @@ export function useRegionalCatalog(catalog: Catalog, enabled: boolean) {
       }
     }
     void fill()
-    const refresh = window.setInterval(fill, 24 * 60 * 60_000)
     return () => {
       active = false
-      window.clearInterval(refresh)
     }
   }, [addresses, lookupRegion])
-  return useMemo(() => enabled ? withRegions(catalog, regions) : catalog, [catalog, regions, enabled])
+  return useMemo(() => enabled ? withRegions(catalog, new Map([...regions, ...known])) : catalog,
+    [catalog, regions, known, enabled])
 }

@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh2::{ErrorCode, FileStat, Sftp};
+use ssh2::{ErrorCode, FileStat};
+mod sftp;
+use sftp::Sftp;
+pub(crate) mod sudo;
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
@@ -45,6 +48,8 @@ pub struct Location {
     protocol: Option<Protocol>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sudo: Option<String>,
 }
 
 // A local file's identity must survive a rename, including when it takes
@@ -1270,6 +1275,7 @@ struct Pool {
     generic: Vec<GenericIdle>,
     targets: HashMap<String, Target>,
     cleaning: bool,
+    sudo: sudo::Sessions,
 }
 
 #[derive(Clone, Default)]
@@ -1299,6 +1305,7 @@ impl Browsers {
     fn disconnect(&self, host: Option<&str>) {
         let mut pool = self.0.lock().unwrap();
         pool.generation = pool.generation.wrapping_add(1);
+        pool.sudo.clear(host);
         if host.is_none() {
             pool.targets.clear();
         }
@@ -1588,6 +1595,7 @@ pub async fn browse(
     name: Option<String>,
     new_name: Option<String>,
     names: Option<Vec<String>>,
+    offer_sudo: Option<bool>,
 ) -> Reply<Option<Listing>> {
     if action.as_deref() == Some("disconnect") {
         if let Some(host) = &location.host {
@@ -1657,15 +1665,31 @@ pub async fn browse(
                     Ok(listing)
                 });
             }
-            browsers.browse(remote, action.is_none(), |sftp, account| {
+            let identity = remote.login.session_identity();
+            let list = |sftp, account: &str| {
                 let current = snapshot(&app)?;
                 browsers.reconcile(&current.catalog);
                 let binding = browsers.bind(&host, &current.catalog, &location, account)?;
-                let pane = Pane::remote(sftp, &location.path, &host.folder)?;
-                let mut listing = run(pane, &|| browsers.check_session(id, &binding))?;
+                let result = Pane::remote(sftp, &location.path, &host.folder)
+                    .and_then(|pane| run(pane, &|| browsers.check_session(id, &binding)));
+                let mut listing = match result {
+                    Err(e)
+                        if offer_sudo == Some(true)
+                            && action.is_none()
+                            && location.sudo.is_none()
+                            && sudo::denied(&e) =>
+                    {
+                        return Err(browsers.offer_sudo(&location, binding, identity));
+                    }
+                    other => other?,
+                };
                 listing.binding = Some(binding);
                 Ok(listing)
-            })
+            };
+            if let Some(sftp) = browsers.elevated(&location, identity)? {
+                return list(sftp, remote.account.as_deref().context(sudo::ENDED)?);
+            }
+            browsers.browse(remote, action.is_none(), list)
         } else {
             browsers.check(&location)?;
             let path = match location.path.as_str() {
@@ -1696,6 +1720,7 @@ fn sources(paths: Vec<String>) -> Result<Vec<Source>> {
             let from = Location {
                 host: None,
                 path: pane.display(&pane.path),
+                sudo: None,
                 protocol: None,
                 binding: None,
             };
@@ -1819,7 +1844,10 @@ fn transfer_panes(
      -> Result<Pane> {
         check()?;
         let pane = if let Some(remote) = remote {
-            match shared {
+            match browsers
+                .elevated(loc, remote.login.session_identity())?
+                .or(shared)
+            {
                 Some(sftp) => Pane::remote(sftp, &loc.path, "")?,
                 None => browsers.transfer_connection(remote, &loc.path, batch, reuse, &check)?,
             }
@@ -1830,7 +1858,7 @@ fn transfer_panes(
         Ok(pane)
     };
     let source = open(from, from_login, None)?;
-    let shared = if from.host == to.host {
+    let shared = if from.host == to.host && from.sudo == to.sudo {
         source.remote.clone()
     } else {
         None
@@ -1922,6 +1950,10 @@ pub fn transfer(
                 let (from_login, to_login) =
                     browsers.transfer_logins(vault.as_deref(), &from, &to)?;
                 drop(vault);
+                ensure!(
+                    from.sudo.is_none() && to.sudo.is_none(),
+                    "Exit sudo before using other file protocols."
+                );
                 generic_transfer(
                     &app,
                     &browsers,
@@ -1939,6 +1971,10 @@ pub fn transfer(
                 let (source, target) =
                     transfer_panes(&app, &browsers, &from, &to, batch, &mut reuse)?;
                 if resume.unwrap_or(false) {
+                    ensure!(
+                        from.sudo.is_none() && to.sudo.is_none(),
+                        "Exit sudo before resuming a transfer."
+                    );
                     ensure!(
                         !move_item.unwrap_or(false)
                             && collision.unwrap_or_default() == Collision::Fail,

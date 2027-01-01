@@ -1137,6 +1137,9 @@ impl Vault {
                 }
                 h.pinned = self.keep_pin(&h, secret.as_ref());
                 let old = self.host(&id).ok();
+                if old.is_some_and(|previous| previous.address != h.address) {
+                    h.region.clear();
+                }
                 if old.is_none() {
                     self.check_new_id(&id)?;
                 }

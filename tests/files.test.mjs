@@ -336,6 +336,18 @@ test("file views reject a removed, replaced, untrusted or pending host on either
   assert.equal(sameFolder(remote, { ...remote, binding: { ...binding, username: "other" } }), false)
 })
 
+test("only the granting pane carries temporary access across SFTP reads", () => {
+  const elevated = { ...remote, sudo: "pane-grant" }
+  const listing = { path: "/restricted", entries: [], parent: "/", binding }
+  assert.equal(listedFolder(elevated, listing).sudo, "pane-grant")
+  assert.equal(listedFolder(remote, listing).sudo, undefined)
+  assert.equal(validLocation(elevated, verified()), true)
+  assert.equal(validLocation({ ...local, sudo: "pane-grant" }, verified()), false)
+  assert.equal(validLocation({ ...elevated, binding: verified().get(primary.id) }, verified(), true), false)
+  assert.equal(terminalFolder(elevated, { path: "/work", serial: 1, account: primary.username }), undefined)
+  assert.throws(() => listedFolder(elevated, { ...listing, binding: { ...binding, session: "different" } }))
+})
+
 test("file navigation establishes a backend session only on first read and never retargets it", () => {
   const first = { host: primary.id, path: "", binding: verified().get(primary.id) }
   const listing = { path: "/work", entries: [], parent: "/", binding }

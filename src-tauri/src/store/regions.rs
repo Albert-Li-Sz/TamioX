@@ -5,12 +5,17 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, ensure, Result};
 use hmac::{Hmac, Mac};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    net::IpAddr,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-const LIMIT: usize = 1024;
-const TTL: u64 = 30 * 24 * 60 * 60;
+// Serialize misses for an address across WebViews without holding the vault
+// or database lock while waiting on the network.
+static GATES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
 impl Vault {
     pub(crate) fn allow_region_lookup(&self) -> bool {
@@ -44,11 +49,38 @@ impl Store {
         Ok(mac.finalize().into_bytes().into())
     }
 
-    pub(crate) fn region(&self, ip: &str) -> Result<Option<String>> {
-        self.region_at(ip, now()?)
+    pub(crate) fn resolve_region(
+        &self,
+        ip: IpAddr,
+        fetch: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        let key = ip.to_canonical().to_string();
+        let index = usize::from(self.region_id(&key)?[0]) % GATES.len();
+        let _gate = GATES[index].lock().unwrap_or_else(|e| e.into_inner());
+        let vault = self.snapshot()?;
+        if !vault.allow_region_lookup() {
+            return Ok(String::new());
+        }
+        if let Some(code) = self.region(&key)? {
+            return Ok(code);
+        }
+        if !vault.catalog.hosts.iter().any(|host| {
+            let address = host.address.trim();
+            let literal = address
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(address);
+            crate::region_target(literal) == Some(ip.to_canonical())
+        }) {
+            return Ok(String::new());
+        }
+        drop(vault);
+        let code = fetch()?;
+        self.remember_region(&key, &code)?;
+        Ok(code)
     }
 
-    fn region_at(&self, ip: &str, time: u64) -> Result<Option<String>> {
+    fn region(&self, ip: &str) -> Result<Option<String>> {
         let id = self.region_id(ip)?;
         let data: Option<Vec<u8>> = {
             let db = self
@@ -78,20 +110,18 @@ impl Store {
         ) else {
             return Ok(None);
         };
-        let Some((timestamp, code)) = value.split_first_chunk::<8>() else {
+        // Keep reading the original encrypted format. Its timestamp no
+        // longer schedules a refresh of an unchanged address.
+        let Some((_, code)) = value.split_first_chunk::<8>() else {
             return Ok(None);
         };
-        let saved = u64::from_be_bytes(*timestamp);
-        if !matches!(time.checked_sub(saved), Some(age) if age < TTL)
-            || code.len() != 2
-            || !code.iter().all(u8::is_ascii_uppercase)
-        {
+        if code.len() != 2 || !code.iter().all(u8::is_ascii_uppercase) {
             return Ok(None);
         }
         Ok(Some(std::str::from_utf8(code)?.to_owned()))
     }
 
-    pub(crate) fn remember_region(&self, ip: &str, code: &str) -> Result<()> {
+    fn remember_region(&self, ip: &str, code: &str) -> Result<()> {
         ensure!(
             code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()),
             "Invalid region"
@@ -109,18 +139,15 @@ impl Store {
                 },
             )
             .map_err(|_| anyhow!("Could not encrypt the region cache"))?;
-        let mut db = self
+        let db = self
             .db
             .lock()
             .map_err(|_| anyhow!("Database unavailable"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        table(&tx)?;
-        tx.execute(
+        table(&db)?;
+        db.execute(
             "INSERT OR REPLACE INTO regions (ip,code) VALUES (?1,?2)",
             rusqlite::params![id.as_slice(), [nonce.as_slice(), &sealed].concat()],
         )?;
-        tx.execute("DELETE FROM regions WHERE rowid <= (SELECT rowid FROM regions ORDER BY rowid DESC LIMIT 1 OFFSET ?1)", [LIMIT])?;
-        tx.commit()?;
         Ok(())
     }
 }
@@ -146,13 +173,12 @@ mod tests {
     }
 
     #[test]
-    fn entries_expire_without_changing_sync_or_exposing_addresses() -> Result<()> {
+    fn entries_persist_without_changing_sync_or_exposing_addresses() -> Result<()> {
         let store = Store::memory_store()?;
         store.update(|_| Ok(()))?;
         let revision = store.revision()?;
         store.remember_region("8.8.8.8", "US")?;
         assert_eq!(store.region("8.8.8.8")?.as_deref(), Some("US"));
-        assert_eq!(store.region_at("8.8.8.8", now()? + TTL)?, None);
         let other = store.region_id("1.1.1.1")?;
         {
             let db = store.db.lock().unwrap();
@@ -162,12 +188,88 @@ mod tests {
             db.execute("UPDATE regions SET ip=?1", [other.as_slice()])?;
         }
         assert_eq!(store.region("1.1.1.1")?, None);
-        for n in 0..=LIMIT {
+        for n in 0..=1024 {
             store.remember_region(&format!("1.1.{}.{}", n / 256, n % 256), "DE")?;
         }
-        assert_eq!(store.region("1.1.0.0")?, None);
+        assert_eq!(store.region("1.1.0.0")?.as_deref(), Some("DE"));
         assert_eq!(store.region("1.1.4.0")?.as_deref(), Some("DE"));
         assert_eq!(store.revision()?, revision);
+        Ok(())
+    }
+
+    #[test]
+    fn one_online_lookup_across_concurrent_calls_and_database_reopens() -> Result<()> {
+        use super::super::Host;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("regions.db");
+        let store = Store::memory_store()?;
+        {
+            let mut db = store.db.lock().unwrap();
+            *db = Connection::open(&file)?;
+            db.execute_batch("CREATE TABLE vault (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
+        }
+        let ip: IpAddr = "8.8.8.8".parse()?;
+        let next: IpAddr = "1.1.1.1".parse()?;
+        store.update(|v| {
+            v.catalog.hosts.push(Host {
+                id: uuid::Uuid::new_v4().to_string(),
+                address: ip.to_string(),
+                username: "demo".into(),
+                port: 22,
+                ..Default::default()
+            });
+            Ok(())
+        })?;
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    let code = store
+                        .resolve_region(ip, || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok("US".into())
+                        })
+                        .unwrap();
+                    assert_eq!(code, "US");
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        store.update(|v| {
+            let host = &mut v.catalog.hosts[0];
+            host.name = "renamed".into();
+            host.group = "moved".into();
+            host.port = 2022;
+            Ok(())
+        })?;
+        let key = store.key.clone();
+        drop(store);
+        let reopened = Store {
+            db: Mutex::new(Connection::open(file)?),
+            key,
+            temporary: false,
+            cache: Mutex::new(None),
+        };
+        let never = || panic!("unexpected network lookup");
+        assert_eq!(
+            reopened.resolve_region("::ffff:8.8.8.8".parse()?, never)?,
+            "US"
+        );
+        assert_eq!(reopened.resolve_region(next, never)?, "");
+        reopened.update(|v| {
+            v.catalog.hosts[0].address = next.to_string();
+            v.local
+                .insert("preferences".into(), json!({"regionFlags":false}));
+            Ok(())
+        })?;
+        assert_eq!(reopened.resolve_region(next, never)?, "");
+        reopened.update(|v| {
+            v.local.remove("preferences");
+            Ok(())
+        })?;
+        assert_eq!(reopened.resolve_region(next, || Ok("AU".into()))?, "AU");
+        assert_eq!(reopened.resolve_region(next, never)?, "AU");
         Ok(())
     }
 }

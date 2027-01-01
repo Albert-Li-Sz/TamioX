@@ -1460,7 +1460,7 @@ fn sftp_fixture() -> Result<()> {
     remote.mkdir(&second)?;
     let peer = Pane::remote(connection, second.to_str().unwrap(), "")?;
     let relay = Pane::remote(
-        Arc::new(login.connect()?.sftp()?),
+        Arc::new(login.connect()?.sftp()?.into()),
         second.to_str().unwrap(),
         "",
     )?;
@@ -1720,6 +1720,7 @@ fn first_read_requires_exact_server_binding_and_cannot_authorize_a_write() -> Re
 #[test]
 fn deleted_replaced_or_untrusted_hosts_invalidate_old_listing_and_queued_jobs() -> Result<()> {
     let local = Location {
+        sudo: None,
         host: None,
         path: String::new(),
         protocol: None,

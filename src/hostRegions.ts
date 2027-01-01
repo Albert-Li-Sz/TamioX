@@ -5,11 +5,12 @@ import { countryFlag, type Catalog } from "./model.ts"
 function ipv4Key(value: string) {
   const parts = value.split(".").map(Number)
   if (parts.some((part) => part > 255) || parts.join(".") !== value) return ""
-  const [a, b] = parts
+  const [a, b, c] = parts
   if (a === 0 || a === 10 || a === 127 || a >= 224 ||
       (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-      (a === 198 && (b === 18 || b === 19))) return ""
+      (a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0 && c === 2) ||
+      (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)) return ""
   return value
 }
 
@@ -40,26 +41,33 @@ export function regionCode(value?: string) {
   return code && /^[A-Z]{2}$/.test(code) && countryFlag(code) ? code : ""
 }
 
-export function makeRegionLookup(resolve: (address: string) => Promise<string>, now = Date.now) {
-  // Share concurrent calls and short-lived results. The encrypted native
-  // cache controls freshness across launches and longer sessions.
-  const requests = new Map<string, { result: Promise<string>; expires: number }>()
+export function makeRegionLookup(resolve: (address: string) => Promise<string>) {
+  // One attempt per canonical IP while enabled. The native store keeps
+  // successful results across restarts, without a timer or size eviction.
+  const requests = new Map<string, Promise<string>>()
   return (address: string): Promise<string> => {
     const key = addressKey(address)
     if (!key) return Promise.resolve("")
     const existing = requests.get(key)
-    if (existing && existing.expires > now()) return existing.result
-    const result = resolve(key)
-      .then(regionCode)
-      .catch(() => "")
-      .then((code) => {
-        if (!code && requests.get(key)?.result === result) requests.delete(key)
-        return code
-      })
-    if (requests.size >= 1024) requests.delete(requests.keys().next().value!)
-    requests.set(key, { result, expires: now() + 5 * 60_000 })
+    if (existing) return existing
+    const result = resolve(key).then(regionCode).catch(() => "")
+    requests.set(key, result)
     return result
   }
+}
+
+export function pendingRegions(catalog: Catalog) {
+  const known = new Map<string, string>()
+  const needed = new Set<string>()
+  for (const host of catalog.hosts) {
+    const address = addressKey(host.address)
+    if (!address) continue
+    const code = regionCode(host.region)
+    if (code) known.set(address, code)
+    else needed.add(address)
+  }
+  for (const address of known.keys()) needed.delete(address)
+  return { known, addresses: [...needed].sort().join(" ") }
 }
 
 export function withRegions(catalog: Catalog, regions: ReadonlyMap<string, string>): Catalog {

@@ -1,5 +1,6 @@
 // A folder shown in the UI belongs to one verified protocol and account.
 // Reusing a catalog ID must never redirect an old selection or queued job.
+use super::Sftp;
 use super::{Browsers, Location};
 use crate::{
     file_backends,
@@ -8,7 +9,6 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use ssh2::Sftp;
 use std::sync::Arc;
 
 const CHANGED: &str = "The server or its trusted key changed. Reconnect before continuing.";
@@ -111,7 +111,7 @@ pub(super) struct Remote {
 impl Remote {
     pub(super) fn connect(&self) -> Result<(Arc<Sftp>, String)> {
         let (session, account) = self.login.connect_as(self.account.as_deref())?;
-        Ok((Arc::new(session.sftp()?), account))
+        Ok((Arc::new(session.sftp()?.into()), account))
     }
 
     pub(super) fn connect_generic(&self) -> Result<(file_backends::Shared, String)> {
@@ -129,6 +129,12 @@ impl Browsers {
         let mut pool = self.0.lock().unwrap();
         let count = pool.targets.len();
         pool.targets.retain(|_, target| target.current(catalog));
+        let super::Pool { sudo, targets, .. } = &mut *pool;
+        sudo.retain(|id, binding| {
+            targets
+                .get(&target_key(id, Protocol::Ssh))
+                .is_some_and(|t| &t.binding == binding)
+        });
         if pool.targets.len() == count {
             return;
         }
@@ -181,7 +187,10 @@ impl Browsers {
         initial_read: bool,
     ) -> Result<Option<Remote>> {
         let Some(id) = location.host.as_deref() else {
-            ensure!(location.binding.is_none(), CHANGED);
+            ensure!(
+                location.binding.is_none() && location.sudo.is_none(),
+                CHANGED
+            );
             return Ok(None);
         };
         let vault = vault.context(CHANGED)?;
@@ -196,6 +205,11 @@ impl Browsers {
             CHANGED
         );
         let selected_protocol = selected.protocol;
+        ensure!(
+            location.sudo.is_none()
+                || (selected_protocol == Protocol::Ssh && binding.session.is_some()),
+            CHANGED
+        );
         ensure!(binding.matches(&selected, &vault.catalog), CHANGED);
         let account = if initial_read && binding.session.is_none() {
             // A terminal may request its own account when opening Files.
@@ -292,11 +306,17 @@ impl Browsers {
             binding: binding.clone(),
         };
         ensure!(target.current(catalog), CHANGED);
+        if host.protocol == Protocol::Ssh {
+            pool.sudo.clear(Some(&host.id));
+        }
         pool.targets.insert(key, target);
         Ok(binding)
     }
 
     pub(super) fn check(&self, location: &Location) -> Result<()> {
+        if let Some(token) = &location.sudo {
+            self.0.lock().unwrap().sudo.check(token, location)?;
+        }
         match (&location.host, &location.binding) {
             (None, None) => Ok(()),
             (Some(id), Some(binding)) => self.check_session(id, binding),
@@ -353,6 +373,7 @@ mod tests {
         let mut location = Location {
             host: Some(host.id.clone()),
             binding: Some(binding),
+            sudo: None,
             path: String::new(),
             protocol: Some(Protocol::Ssh),
         };

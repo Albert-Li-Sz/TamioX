@@ -39,6 +39,8 @@ import {
   SquareTerminal,
   Trash2,
   Upload,
+  ShieldCheck,
+  X,
 } from "lucide-react"
 import { call, t } from "./api"
 import { SourcePicker } from "./ServerPicker"
@@ -283,6 +285,16 @@ export function FilePane(props: Props) {
   )
 }
 
+type SudoOffer = {
+  token: string
+  location: Extract<FileLocation, { host: string }>
+  password: boolean
+}
+
+function releaseSudo(token: string) {
+  void call("release_sudo", { token }).catch(() => {})
+}
+
 function FileBrowser({
   host,
   hosts,
@@ -314,6 +326,10 @@ function FileBrowser({
   const folder = listing ? view?.folder : undefined
   const location = view?.folder ?? connection
   const [history, setHistory] = useState(emptyHistory)
+  const [offer, setOffer] = useState<SudoOffer>()
+  const sudo = useRef<string | undefined>(undefined)
+  const previous = useRef<FileLocation | undefined>(undefined)
+  const password = useRef<HTMLInputElement>(null)
   const [filter, setFilter] = useState("")
   const [selected, choose] = useState(new Set<string>())
   const { sort, ascending } = table
@@ -348,6 +364,65 @@ function FileBrowser({
     list.current?.focus({ preventScroll: true })
   }, [])
 
+  function cancelOffer() {
+    if (password.current) password.current.value = ""
+    if (offer) {
+      sequence.current++
+      releaseSudo(offer.token)
+      sudo.current = undefined
+      setOffer(undefined)
+      setBusy(false)
+    }
+  }
+
+  async function elevate() {
+    if (!offer || busy || (offer.password && !password.current?.value)) return
+    const { token, location } = offer
+    const seq = ++sequence.current
+    setBusy(true)
+    setError("")
+    try {
+      const pending = call<Listing | null>("sudo_browse", { token, password: password.current?.value })
+      if (password.current) password.current.value = ""
+      const data = await pending
+      if (seq !== sequence.current) {
+        releaseSudo(token)
+        return
+      }
+      if (!data) {
+        setOffer({ ...offer, password: true })
+        return
+      }
+      const elevated = listedFolder({ ...location, sudo: token }, data)
+      previous.current = folder
+      setOffer(undefined)
+      setView({ listing: data, folder: elevated })
+      setHistory(visited(emptyHistory, data.path))
+      choose(new Set())
+      setFilter("")
+    } catch (e) {
+      if (seq !== sequence.current) return
+      cancelOffer()
+      if (sessionRejected(e)) return reject(String(e))
+      report(e)
+    } finally {
+      if (seq === sequence.current) setBusy(false)
+    }
+  }
+
+  function exitSudo() {
+    if (!sudo.current || !connection) return
+    releaseSudo(sudo.current)
+    sudo.current = undefined
+    abortTransfer()
+    setView(undefined)
+    setHistory(emptyHistory)
+    choose(new Set())
+    setFilter("")
+    void browse(previous.current ?? { ...connection, path: "~" })
+    previous.current = undefined
+  }
+
   async function browse(
     location: FileLocation,
     options: {
@@ -371,19 +446,28 @@ function FileBrowser({
             newName: value,
           }
         : {}
-      const data = await call<Listing>("browse", { location, ...mutation })
+      const data = await call<Listing>("browse", {
+        location, ...mutation, offerSudo: !!location.host && !change && !location.sudo,
+      })
       if (seq !== sequence.current) return
       setView({ listing: data, folder: listedFolder(location, data) })
       setHistory((old) => visited(old, data.path, offset))
       if (data.path !== folder?.path || change) choose(new Set())
       if (change) refreshFolder(location, paneId)
     } catch (e) {
-      if (seq !== sequence.current) return
+      const token = /^SFTP directory permission denied\.\n([0-9a-f-]{36})$/.exec(String(e))?.[1]
+      if (seq !== sequence.current) {
+        if (token) releaseSudo(token)
+        return
+      }
       if (sessionRejected(e)) {
         revokeSession(location)
         return reject(String(e))
       }
-      report(e)
+      if (token && !change && !location.sudo && location.host !== null && (location.protocol ?? "ssh") === "ssh") {
+        sudo.current = token
+        setOffer({ token, location, password: false })
+      } else report(e)
       const next = afterReadError(view, location, !!change)
       if (next !== view) {
         setView(next)
@@ -416,6 +500,8 @@ function FileBrowser({
     void browse((initial && terminalFolder(connection, next)) || connection)
     return () => {
       sequence.current++
+      if (sudo.current) releaseSudo(sudo.current)
+      sudo.current = undefined
     }
   }, [])
   useLayoutEffect(() => {
@@ -454,6 +540,7 @@ function FileBrowser({
   useEffect(() => {
     if (
       !location ||
+      offer ||
       !follow ||
       follow.serial === serial.current ||
       busy ||
@@ -466,7 +553,7 @@ function FileBrowser({
     serial.current = follow.serial
     const next = terminalFolder(location, follow)
     if (next && next.path !== folder?.path) void browse(next)
-  }, [follow, source, host, location, folder, busy, edit, menu, picking])
+  }, [follow, source, host, location, folder, busy, edit, menu, picking, offer])
   useEffect(() => {
     if (chosen.length !== selected.size) choose(new Set(chosen.map((item) => item.name)))
   }, [chosen, selected.size])
@@ -481,10 +568,10 @@ function FileBrowser({
     }
   }, [folder, paneId])
   useEffect(() => {
-    if (!active || !folder || busy || !dirty || edit || menu) return
+    if (!active || !folder || busy || !dirty || edit || menu || offer) return
     const timer = window.setTimeout(() => void browse(folder), 140)
     return () => window.clearTimeout(timer)
-  }, [active, folder, busy, dirty, edit, menu])
+  }, [active, folder, busy, dirty, edit, menu, offer])
 
   function goto(path: string, offset = 0) {
     if (location && !busy) void browse({ ...location, path }, { offset })
@@ -578,13 +665,13 @@ function FileBrowser({
           disabled: !canSend,
           divider: !item,
         })
-        if (chosen.length === 1 && !chosen[0].dir && !chosen[0].link &&
+        if (!folder.sudo && !peer.sudo && chosen.length === 1 && !chosen[0].dir && !chosen[0].link &&
             (folder.host || peer.host) && (!folder.host || (folder.protocol ?? "ssh") === "ssh") &&
             (!peer.host || (peer.protocol ?? "ssh") === "ssh") && !sameFolder(folder, peer)) {
           add("Resumable copy…", <RefreshCw />, () => setPartial({ from: folder, to: peer, entry: chosen[0] }),
             { disabled: !canSend })
         }
-        if (source && source === peer.host && !sameFolder(folder, peer)) {
+        if (source && source === peer.host && folder.sudo === peer.sudo && !sameFolder(folder, peer)) {
           add("Move to", <Move />, () => send(peer, true), {
             label: t("Move to") + " " + peer.path,
             disabled: !canSend,
@@ -628,6 +715,34 @@ function FileBrowser({
       data-hover={!!folder && highlight === folder.path}
       aria-label={title}
     >
+      {active && offer && <TransferDialog
+        key={offer.password ? "password" : "confirm"}
+        title={offer.password ? t("Sudo password") : t("Open this folder with sudo?")}
+        className="editorConfirm"
+        close={cancelOffer}
+      >
+        <div className="sheetBody">
+          <div><strong>{title}</strong> · <bdi>{offer.location.path || "~"}</bdi></div>
+          {offer.password ? <>
+            <input ref={password} type="password" autoComplete="off" spellCheck={false}
+              aria-label={t("Sudo password")} placeholder={t("Sudo password")} disabled={busy}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void elevate()
+                }
+              }} />
+            <small>{t("Used only for this request. Your SSH password is never reused.")}</small>
+          </> : <span>{t("Access denied. Allow administrator read and write access in this pane until you exit sudo, switch servers, disconnect or close the pane?")}</span>}
+        </div>
+        <footer>
+          <button className="border" onClick={cancelOffer}>{t("Cancel")}</button>
+          <button className="primary" onClick={() => void elevate()} disabled={busy}>
+            {busy && <LoaderCircle className="spin" />}
+            {offer.password ? t("Confirm") : t("Use sudo")}
+          </button>
+        </footer>
+      </TransferDialog>}
       {partial && <TransferDialog title={t("Resumable copy")} close={() => setPartial(undefined)}>
         <div className="sheetBody">
           <strong>{partial.entry.name}</strong>
@@ -672,6 +787,8 @@ function FileBrowser({
             </option>
           </select>
         </div>
+        {location?.sudo && <button className="fb-sudo" title={t("Exit sudo")} aria-label={t("Exit sudo")}
+          onClick={exitSudo} disabled={busy}><ShieldCheck />sudo<X /></button>}
         {busy && source && !folder && <LoaderCircle className="spin fb-loading" aria-label={t("Loading…")} />}
         <label className="fb-filter">
           <Search />
