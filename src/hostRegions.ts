@@ -40,18 +40,24 @@ export function regionCode(value?: string) {
   return code && /^[A-Z]{2}$/.test(code) && countryFlag(code) ? code : ""
 }
 
-export function makeRegionLookup(resolve: (address: string) => Promise<string>) {
-  const requests = new Map<string, Promise<string>>()
+export function makeRegionLookup(resolve: (address: string) => Promise<string>, now = Date.now) {
+  // Share concurrent calls and short-lived results. The encrypted native
+  // cache controls freshness across launches and longer sessions.
+  const requests = new Map<string, { result: Promise<string>; expires: number }>()
   return (address: string): Promise<string> => {
     const key = addressKey(address)
     if (!key) return Promise.resolve("")
     const existing = requests.get(key)
-    if (existing) return existing
-    const result = resolve(key).then(regionCode).catch(() => {
-      requests.delete(key)
-      return ""
-    })
-    requests.set(key, result)
+    if (existing && existing.expires > now()) return existing.result
+    const result = resolve(key)
+      .then(regionCode)
+      .catch(() => "")
+      .then((code) => {
+        if (!code && requests.get(key)?.result === result) requests.delete(key)
+        return code
+      })
+    if (requests.size >= 1024) requests.delete(requests.keys().next().value!)
+    requests.set(key, { result, expires: now() + 5 * 60_000 })
     return result
   }
 }

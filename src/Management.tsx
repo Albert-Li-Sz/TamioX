@@ -1,3 +1,4 @@
+import { Environment } from "./Environment"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeftRight,
@@ -320,6 +321,7 @@ function ServerList(props: ManageProps) {
                         {redact === "all" || (redact !== "none" && name !== h.name)
                           ? <HiddenDetail label={name} length={h.name.length} />
                           : <span className="serverLabel">{name}</span>}
+                        <Environment id={h.id} />
                         {h.pinned && (
                           <span className="managementPin" title={pinStatus()}>
                             <Pin />

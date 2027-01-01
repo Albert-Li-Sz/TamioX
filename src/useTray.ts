@@ -82,8 +82,8 @@ export function useTray(
   shells: Shell[],
   terminalActive = false,
 ) {
-  const { language, redact, theme, terminal } = usePreferences()
-  useNativeSidebar(language)
+  const { regionFlags, redact, theme, terminal } = usePreferences()
+  useNativeSidebar(resolvedLanguage)
   const layout = useMemo(
     () => ({
       labels: labels(),
@@ -97,11 +97,11 @@ export function useTray(
         redact,
         resolvedLanguage,
         t,
-        countryFlag,
+        regionFlags ? countryFlag : () => "",
         navigator.platform.startsWith("Mac"),
       ),
     }),
-    [catalog, shells, redact, language, theme, terminal, terminalActive],
+    [catalog, shells, redact, regionFlags, resolvedLanguage, theme, terminal, terminalActive],
   )
   const layoutKey = useMemo(() => JSON.stringify(layout), [layout])
   const pinned = useMemo(() => {

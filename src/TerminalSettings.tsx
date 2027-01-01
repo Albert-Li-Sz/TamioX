@@ -3,7 +3,7 @@ import { CodeXml, Redo2, RotateCcw, Undo2, X } from "lucide-react"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
-import { t } from "./api"
+import { language, t } from "./api"
 import { getPreferences, setPreference, usePreferences } from "./preferences"
 import {
   resolveTheme,
@@ -703,7 +703,7 @@ export function TerminalPreview() {
       session.dispose()
       term.dispose()
     }
-  }, [prefs.language])
+  }, [language])
   useEffect(() => {
     runtime.current?.update(prefs)
     const term = terminal.current

@@ -28,7 +28,7 @@ mod local;
 mod local;
 #[cfg(windows)]
 pub(crate) use local::validate_drop;
-mod transfer;
+pub(crate) mod transfer;
 pub use transfer::Collision;
 use transfer::Pulse;
 #[cfg(test)]
@@ -775,8 +775,8 @@ fn generic_transfer(
     let connect_side = |location: &Location, remote: Option<Remote>| -> Result<GenericPane> {
         if let Some(remote) = remote {
             let (client, account) = remote.connect_generic()?;
-            let current = snapshot(app)?.catalog;
-            browsers.bind(&remote.login.host, &current, location, &account)?;
+            let current = snapshot(app)?;
+            browsers.bind(&remote.login.host, &current.catalog, location, &account)?;
             Ok(GenericPane::Remote {
                 client,
                 path: generic_path(&location.path)?,
@@ -1642,9 +1642,9 @@ pub async fn browse(
             drop(vault);
             if host.protocol != Protocol::Ssh {
                 return browsers.browse_generic(remote, action.is_none(), |client, account| {
-                    let current = snapshot(&app)?.catalog;
-                    browsers.reconcile(&current);
-                    let binding = browsers.bind(&host, &current, &location, account)?;
+                    let current = snapshot(&app)?;
+                    browsers.reconcile(&current.catalog);
+                    let binding = browsers.bind(&host, &current.catalog, &location, account)?;
                     let mut listing = generic_listing(
                         &client,
                         &location,
@@ -1658,9 +1658,9 @@ pub async fn browse(
                 });
             }
             browsers.browse(remote, action.is_none(), |sftp, account| {
-                let current = snapshot(&app)?.catalog;
-                browsers.reconcile(&current);
-                let binding = browsers.bind(&host, &current, &location, account)?;
+                let current = snapshot(&app)?;
+                browsers.reconcile(&current.catalog);
+                let binding = browsers.bind(&host, &current.catalog, &location, account)?;
                 let pane = Pane::remote(sftp, &location.path, &host.folder)?;
                 let mut listing = run(pane, &|| browsers.check_session(id, &binding))?;
                 listing.binding = Some(binding);
@@ -1798,7 +1798,7 @@ fn transfer_panes(
     let vault = (from.host.is_some() || to.host.is_some())
         .then(|| snapshot(app))
         .transpose()?;
-    let (from_login, to_login) = browsers.transfer_logins(vault.as_ref(), from, to)?;
+    let (from_login, to_login) = browsers.transfer_logins(vault.as_deref(), from, to)?;
     ensure!(
         from_login
             .as_ref()
@@ -1919,7 +1919,7 @@ pub fn transfer(
                     .then(|| snapshot(&app))
                     .transpose()?;
                 let (from_login, to_login) =
-                    browsers.transfer_logins(vault.as_ref(), &from, &to)?;
+                    browsers.transfer_logins(vault.as_deref(), &from, &to)?;
                 drop(vault);
                 generic_transfer(
                     &app,

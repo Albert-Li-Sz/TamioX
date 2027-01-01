@@ -60,12 +60,6 @@ nav button.updateNotice small {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.updateInstall {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow-wrap: anywhere;
-}
 .updateNotes,
 .updatePackage,
 .updateGuidance,

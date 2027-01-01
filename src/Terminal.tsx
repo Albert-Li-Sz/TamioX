@@ -13,8 +13,10 @@ import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import "@xterm/xterm/css/xterm.css"
 import { Minus, PanelRight, Plus, RotateCw, Search, X } from "lucide-react"
-import { call, choosePath, choosePaths, stream, t, type TerminalTransfer } from "./api"
+import { diagnosis } from "./sshDiagnostics"
+import { writeClipboard, call, choosePath, choosePaths, stream, t, type TerminalTransfer } from "./api"
 import { pct, type Metric, type Snippet } from "./model"
+import { noteTerminalTransfer } from "./updateGuard"
 import { metricBytes } from "./monitorModel"
 import type { SessionState } from "./sessionModel"
 import { defaults, setPreference, usePreferences } from "./preferences"
@@ -33,6 +35,7 @@ import {
   initialPtyGrid,
   terminalHistory,
   terminalRetry,
+  decodeOutput,
 } from "./terminalSession"
 import { TerminalSnippets } from "./TerminalSnippets"
 import { TerminalFind, type TerminalFinder } from "./TerminalFind"
@@ -40,6 +43,10 @@ import { useTerminalClipboard } from "./TerminalClipboard"
 import "./terminal.css"
 
 export interface Shell {
+  jumps?: number
+  restored?: boolean
+  tmux?: string
+  createTmux?: boolean
   id: string
   host?: string
   name: string
@@ -364,7 +371,8 @@ function TerminalPaneView({
     })
     const launch = shell.container
       ? { container: shell.container.id, mode: shell.container.mode }
-      : { directory: shell.directory, skipStartup: false }
+      : { directory: shell.directory, skipStartup: !!shell.restored || !!shell.tmux,
+          tmux: shell.tmux, createTmux: !!shell.createTmux && attempt.serial === 0 }
     const dispose = stream(
       shell.container ? "monitor_shell" : "terminal",
       id,
@@ -387,6 +395,7 @@ function TerminalPaneView({
         switch (event.type) {
           case "transfer": {
             const value = event.value
+            noteTerminalTransfer(id, value)
             if (value.phase === "progress" || value.phase === "choose") {
               setTransfer({ ...value, id })
             } else {
@@ -398,7 +407,7 @@ function TerminalPaneView({
             break
           }
           case "data":
-            queueOutput(Uint8Array.from(atob(event.value), (c) => c.charCodeAt(0)))
+            queueOutput(decodeOutput(event.value))
             break
           case "banner":
             banner = event.value
@@ -441,6 +450,7 @@ function TerminalPaneView({
             const retry = terminalRetry(!!shell.host, status, connected.current ? 0 : attempt.retries)
             connected.current = false
             ended = true
+            noteTerminalTransfer(id)
             setTransfer(undefined)
             setReady(false)
             runtime.cancelPending()
@@ -467,6 +477,7 @@ function TerminalPaneView({
     )
     return () => {
       live = false
+      noteTerminalTransfer(id)
       connected.current = false
       clearTimeout(resizeTimer)
       if (outputFrame !== undefined) cancelAnimationFrame(outputFrame)
@@ -591,6 +602,7 @@ function TerminalPaneView({
           {transfer && <TransferBar key={transfer.token} transfer={transfer} active={active} label={identity} notify={notify} />}
           {end && (
             <DisconnectedBanner
+              jumps={shell.binding?.protocol === "ssh" ? shell.jumps : undefined}
               remote={!!shell.host}
               redacted={redacted}
               toolbar={toolbar}
@@ -705,6 +717,7 @@ function TransferBar({ transfer, active, label, notify }: {
 }
 
 function DisconnectedBanner({
+  jumps,
   remote,
   redacted,
   toolbar,
@@ -713,6 +726,7 @@ function DisconnectedBanner({
   reconnect,
   cancel,
 }: {
+  jumps?: number
   remote: boolean
   redacted: boolean
   toolbar: HTMLElement | null
@@ -721,6 +735,11 @@ function DisconnectedBanner({
   reconnect: (attempt?: number) => void
   cancel: () => void
 }) {
+  const [copied, mark] = useState("")
+  const route = jumps === undefined || !end.error ? "" : [t("Local"),
+    ...(jumps < 0 ? [t("Custom proxy · route unknown")] :
+      Array.from({ length: jumps }, (_, i) => t("Jump host") + " " + (i + 1))), t("Server")].join(" → ")
+  const report = route && [route, ...diagnosis(end.error).map(v => t(v))].join(" · ")
   const [seconds, setSeconds] = useState(retrySeconds)
   const retry = reconnectable ? end.retry : undefined
   useEffect(() => {
@@ -754,6 +773,9 @@ function DisconnectedBanner({
       <div className="grow">
         <div role="status">{closedMessage(remote)}</div>
         {end.error && <small>{terminalError(end.error, redacted, t)}</small>}
+        {report && <small>{report} <button className="accent" onClick={() =>
+          void writeClipboard(report).then(() => mark(t("Copied")), () => mark(t("Copy failed")))}>
+          {copied || t("Copy redacted report")}</button></small>}
         {!reconnectable && <small>{t("The saved connection has changed. Open a new terminal.")}</small>}
         {retry && <small>{retryMessage(retry, seconds)}</small>}
       </div>

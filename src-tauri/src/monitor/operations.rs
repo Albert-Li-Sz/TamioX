@@ -31,7 +31,7 @@ if ! command -v docker >/dev/null 2>&1; then
   echo 'Docker is not installed on this server.'
   exit 1
 fi
-docker ps -a --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}'
+docker ps -a --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}'
 "#;
 
 const STATS: &str = r#"docker stats --no-stream --no-trunc --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.BlockIO}}\t{{.NetIO}}'"#;
@@ -196,7 +196,19 @@ pub(super) fn containers(list: &str) -> Vec<Value> {
             if !display_id(id) || !seen.insert(id) {
                 return None;
             }
-            Some(json!({"id":id, "name":name, "image":image, "state":state, "status":status}))
+            let mut row =
+                json!({"id":id, "name":name, "image":image, "state":state, "status":status});
+            for key in ["project", "service"] {
+                if let Some(value) = cols.next().filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                }) {
+                    row[key] = json!(value);
+                }
+            }
+            Some(row)
         })
         .collect()
 }

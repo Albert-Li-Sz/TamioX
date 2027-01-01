@@ -1,3 +1,4 @@
+import { Environment } from "./Environment"
 import { useId, useState } from "react"
 import { Search, Server } from "lucide-react"
 import { t } from "./api"
@@ -94,7 +95,7 @@ export function SourcePicker({
               />
               <Server />
               <span className="grow">
-                <bdi>{displayName(item, redact)}</bdi>
+                <bdi>{displayName(item, redact)} <Environment id={item.id} /></bdi>
                 {redact === "none" && <small>{hostPort(item.address, item.port)}</small>}
               </span>
               {redact === "none" && item.group && <span className="managementTag">{item.group}</span>}

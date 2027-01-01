@@ -47,6 +47,8 @@ export interface ProcessRow {
 }
 
 export interface ContainerRow {
+  project?: string
+  service?: string
   id: string
   name: string
   image: string

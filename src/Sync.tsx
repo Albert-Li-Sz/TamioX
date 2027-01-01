@@ -5,7 +5,7 @@ import { call, choosePath, desktop, language, t } from "./api"
 import { visible } from "./agentModel"
 import { Modal } from "./EditorFrame"
 import { PassphraseFields, takePassphrase } from "./Passphrase"
-import messages from "./i18n/sync_ui.json"
+import messageKeys from "./i18n/sync_ui.json?keys"
 
 const categories = [
   [
@@ -18,6 +18,7 @@ const categories = [
     "Identities",
     "Usernames, passwords and private keys, including credentials saved with servers.",
   ],
+  ["layouts", "Named workspaces", "Share layouts and server references. Review them in Workspaces before connecting. Older clients cannot read a sync file with layouts."],
   ["snippets", "Snippets", "Saved commands and their groups."],
   ["forwards", "Port forwards", "Local and remote forwards and the servers they use."],
   [
@@ -104,7 +105,7 @@ const changed = "Your data changed. Refresh and try again."
 function syncError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error)
   // Keep raw errors from the vault and the file provider out of the interface.
-  if (message === "Use at least 12 characters." || Object.hasOwn(messages, message)) return message
+  if (message === "Use at least 12 characters." || messageKeys.includes(message)) return message
   return "Could not sync data. Check the vault and try again."
 }
 

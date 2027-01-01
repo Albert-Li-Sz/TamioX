@@ -3,7 +3,8 @@
 use super::*;
 use std::io::BufRead;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) use native::helper_cache;
 pub(super) use native::{prepare, run, save_result, take_result, Prepared};
 
 const MAX_REQUEST: u64 = 1024 * 1024;
@@ -30,13 +31,12 @@ impl Request {
     fn verify(&self, key: &str, current: &Version, targets: &[(Format, &str)]) -> Result<()> {
         let version = Version::parse(&self.version)?;
         ensure!(
-            version.pre.is_empty()
-                && version.build.is_empty()
-                && version.cmp_precedence(current).is_gt(),
+            version.build.is_empty() && version.cmp_precedence(current).is_gt(),
             STALE
         );
         ensure!(
-            self.pid != 0
+            self.item.format != Format::Dmg
+                && self.pid != 0
                 && self.parent_exe.is_absolute()
                 && self.item.ready
                 && self.item.can_install
@@ -92,7 +92,7 @@ fn consume_result(cache: &Path, current: &Version) -> Option<InstallOutcome> {
     }
     let mut result: InstallOutcome = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
     let target = Version::parse(&result.version).ok()?;
-    if !target.pre.is_empty() || !target.build.is_empty() {
+    if !target.build.is_empty() {
         return None;
     }
     // The installer saying "done" cannot establish which binary launched.
@@ -102,7 +102,6 @@ fn consume_result(cache: &Path, current: &Version) -> Option<InstallOutcome> {
     Some(result)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 mod native {
     use super::*;
     use std::{
@@ -136,6 +135,7 @@ mod native {
     impl Drop for Prepared {
         fn drop(&mut self) {
             if self.input.take().is_some() {
+                #[cfg(not(target_os = "macos"))]
                 let _ = self.process.kill();
                 let _ = self.process.wait();
             }
@@ -162,7 +162,7 @@ mod native {
         ensure!(bytes.len() as u64 <= MAX_REQUEST, INVALID);
         #[cfg(windows)]
         let (mut cmd, _locked_helper) = platform::helper_command(cache)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut cmd = platform::helper_command(cache)?;
         let mut process = cmd
             .arg("--update-helper")
@@ -202,7 +202,7 @@ mod native {
         })
     }
 
-    fn helper_cache() -> Result<PathBuf> {
+    pub(in crate::updates) fn helper_cache() -> Result<PathBuf> {
         // No CLI or IPC path overrides. This matches Tauri's default cache
         // location. Refuse a build with different app directory overrides.
         let cache = dirs::cache_dir()
@@ -222,7 +222,7 @@ mod native {
         consume_result(&helper_cache().ok()?, &current)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn wait_for_exit(pid: u32) -> Result<()> {
         let start = Instant::now();
         // SAFETY: getppid has no parameters and cannot fail.
@@ -243,16 +243,22 @@ mod native {
         let targets = packages(std::env::consts::OS, std::env::consts::ARCH, false);
         request.verify(key, &current, &targets)?;
         // SAFETY: getppid has no parameters and cannot fail.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         ensure!(unsafe { libc::getppid() } as u32 == request.pid, PREPARE);
         platform::verify_parent(request.pid, &request.parent_exe)?;
         let path = helper_cache()?.join(&request.item.name);
+        #[cfg(target_os = "macos")]
+        let staged = platform::stage(&request.item, &path, &request.version)?;
         wait_for_commit(input, io::stdout().lock())?;
         // Leave a conservative result if the helper dies during installation.
         save_result(&request.version, InstallState::Unknown)?;
         let install = || -> Result<InstallState> {
             wait_for_exit(request.pid)?;
+            #[cfg(target_os = "macos")]
+            return staged.install(request.restart);
+            #[cfg(not(target_os = "macos"))]
             request.item.verified(&path)?;
+            #[cfg(not(target_os = "macos"))]
             platform::install(
                 &request.item,
                 &path,
@@ -303,7 +309,7 @@ mod tests {
         task.item.name.insert_str(0, "../");
         assert!(task.verify(&key, &current, &x64).is_err());
         task.item.name.drain(..3);
-        task.manifest.checksums.push(' ');
+        task.manifest.contents.push(' ');
         assert!(task.verify(&key, &current, &x64).is_err());
         assert!(Request::read(&mut vec![0; MAX_REQUEST as usize + 1].as_slice()).is_err());
     }

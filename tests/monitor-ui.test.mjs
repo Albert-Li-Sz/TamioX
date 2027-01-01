@@ -35,6 +35,7 @@ function fixture(tab = "Overview") {
       useState: (initial) => react.useState(initial === "Overview" ? tab : initial?.waiting ? state ?? initial : initial),
       useSyncExternalStore: (_, read) => read(),
     }
+    if (name === "./HistoryPanel") return { HistoryPanel: () => null, sample() {} }
     if (name === "./api") return {
       language: "en",
       t: (s) => s,

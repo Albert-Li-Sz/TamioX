@@ -2,8 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { call, desktop, edit, t } from "./api"
 import { addressKey, regionCode } from "./hostRegions"
-import { usePreferences } from "./preferences"
-import { lookupRegion } from "./useHostRegions"
 import {
   newHost,
   connectionFor,
@@ -372,7 +370,6 @@ function ServerEditor({
     if (tab.left < bounds.left) bar.scrollLeft += Math.floor(tab.left - bounds.left)
     else if (tab.right > bounds.right) bar.scrollLeft += Math.ceil(tab.right - bounds.right)
   }, [protocol, protocols])
-  const [resolved, setResolved] = useState<{ address: string; region: string }>()
   const [connecting, setConnecting] = useState(false)
   const [problem, setProblem] = useState<{ login: boolean; message: string }>()
   const verification = useRef<ReturnType<typeof startVerification<Verification>> | undefined>(undefined)
@@ -452,24 +449,6 @@ function ServerEditor({
     setProtocols((current) => [...current, next])
     setProtocol(next)
   }
-
-  const { redact } = usePreferences()
-  const regionAddress = hasNetwork ? addressKey(networkAddress) : ""
-  const savedRegion = regionAddress && regionAddress === addressKey(base.address) ? regionCode(base.region) : ""
-  const region = resolved?.address === regionAddress ? resolved.region : savedRegion
-  useEffect(() => {
-    if (redact !== "none" || !regionAddress || region) return
-    let live = true
-    const timer = window.setTimeout(() => {
-      void lookupRegion(regionAddress).then((code) => {
-        if (live && code) setResolved({ address: regionAddress, region: code })
-      })
-    }, 350)
-    return () => {
-      live = false
-      window.clearTimeout(timer)
-    }
-  }, [regionAddress, region, redact])
 
   function parseAddress(value: string) {
     const parsed = quick(value, Number(port))
@@ -585,6 +564,10 @@ function ServerEditor({
       setProblem({ login: false, message: t("Enter an IP address or hostname.") })
       return
     }
+    // Only preserve a previously saved region. Looking up a draft would
+    // disclose addresses the user never chose to save.
+    const ip = hasNetwork && addressKey(networkAddress)
+    const region = ip && current && ip === addressKey(current.address) ? regionCode(current.region) : ""
     const host: Host = {
       ...(current ?? base),
       name: readText(data, "name") || hostAddress,

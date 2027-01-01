@@ -17,6 +17,7 @@ mod menu;
 mod monitor;
 mod openssh;
 mod protocols;
+mod region_map;
 mod remote_desktop;
 mod session;
 mod snippet_symbol;
@@ -31,12 +32,13 @@ mod terminal_paste;
 mod tray;
 mod update_workload;
 mod updates;
+mod workbench;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use session::{Event, Input, Jobs};
 use std::{
     net::IpAddr,
-    sync::{atomic::Ordering, Mutex, OnceLock},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::Duration,
 };
 use store::{Catalog, Credential, Edit, Store, Vault};
@@ -63,7 +65,7 @@ fn store(app: &AppHandle) -> Result<&Store> {
     let _ = slot.set(db);
     Ok(slot.get().unwrap())
 }
-fn snapshot(app: &AppHandle) -> Result<Vault> {
+fn snapshot(app: &AppHandle) -> Result<Arc<Vault>> {
     store(app)?.snapshot()
 }
 
@@ -190,15 +192,49 @@ fn region_lookups_exclude_internal_and_non_ip_targets() {
     assert!(region_target("2606:4700:4700::1111").is_some());
 }
 
+// Building a client loads the system trust store. Keep one for every lookup.
+fn region_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .context("IP region lookup is unavailable")
+}
+
 #[tauri::command]
-async fn resolve_region(address: String) -> Reply<String> {
+async fn resolve_region(app: AppHandle, address: String) -> Reply<String> {
     blocking(move || {
         let Some(ip) = region_target(&address) else {
             return Ok(String::new());
         };
-        let response = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()?
+        let db = store(&app)?;
+        if !db.snapshot()?.allow_region_lookup() {
+            return Ok(String::new());
+        }
+        if let Some(code) = region_map::lookup(&app, ip)? {
+            return Ok(code);
+        }
+        let key = ip.to_string();
+        if let Ok(Some(code)) = db.region(&key) {
+            return Ok(code);
+        }
+        let settings = db.snapshot()?;
+        if !settings.allow_region_lookup()
+            || settings
+                .local
+                .get(region_map::ONLINE)
+                .and_then(|v| v.as_bool())
+                != Some(true)
+        {
+            return Ok(String::new());
+        }
+        let response = region_client()?
             .get(format!("https://ipapi.co/{ip}/country/"))
             .send()?;
         ensure!(response.status().is_success(), "IP region lookup failed");
@@ -207,6 +243,8 @@ async fn resolve_region(address: String) -> Reply<String> {
             code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()),
             "IP region lookup returned an invalid country code"
         );
+        // A successful lookup still counts when only the cache write fails.
+        let _ = db.remember_region(&key, &code);
         Ok(code)
     })
     .await
@@ -243,6 +281,8 @@ fn terminal(
     expected: Option<ssh::Expected>,
     directory: Option<String>,
     skip_startup: Option<bool>,
+    tmux: Option<String>,
+    create_tmux: Option<bool>,
     cols: u16,
     rows: u16,
     events: Channel<Event>,
@@ -272,6 +312,13 @@ fn terminal(
                 })
                 .map(|s| s.code.clone())
                 .unwrap_or_default();
+            let startup = match tmux {
+                Some(name) => {
+                    ensure!(login.host.protocol == store::Protocol::Ssh, "SSH required.");
+                    workbench::tmux_start(&name, create_tmux.unwrap_or(false))?
+                }
+                None => startup,
+            };
             drop(vault);
             if login.host.protocol == store::Protocol::Ssh {
                 session::remote_with_options(login, startup, directory, cols, rows, rx, events)
@@ -404,6 +451,11 @@ fn main() {
             probe,
             inspect,
             resolve_region,
+            region_map::region_settings,
+            store::history::monitor_peaks,
+            workbench::read_workspaces,
+            workbench::save_workspaces,
+            workbench::tmux_sessions,
             watch,
             terminal,
             protocols::serial_devices,
@@ -436,6 +488,7 @@ fn main() {
             monitor::monitor_shell,
             files::browse,
             files::transfer,
+            files::transfer::document::sftp_document,
             files::file_sources,
             files::file_space,
             file_native::clipboard_files,
@@ -470,12 +523,14 @@ fn main() {
             backup::restore_backup,
             backup::temporary_vault,
             sync::sync_status,
+            sync::shared_layouts,
             sync::sync_action,
             sync::sync_generate,
             sync::sync_reveal,
             updates::check_for_updates,
             updates::download_update,
             updates::open_update,
+            updates::preflight_update,
             updates::install_update_on_quit,
             updates::update_status,
             updates::cancel_update,

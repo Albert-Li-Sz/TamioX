@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react"
-import { applyLanguage, call, desktop, t } from "./api"
+import { applyLanguage, call, desktop, language, t } from "./api"
 import { createPreferenceQueue, defaults, preferencesFrom, type Prefs } from "./preferenceModel"
 import { countryFlag, type Host } from "./model.ts"
 
@@ -47,7 +47,7 @@ export function displayName(host: Host, mode: Prefs["redact"] = prefs.redact) {
 }
 
 export function displayFlag(host: Host, mode: Prefs["redact"]) {
-  if (mode !== "none") return ""
+  if (mode !== "none" || !prefs.regionFlags) return ""
   const flag = countryFlag(host.region ?? "")
   return flag && !host.name.startsWith(flag) ? flag : ""
 }
@@ -64,9 +64,26 @@ export function displayAddress(host: Host, mode: Prefs["redact"] = prefs.redact)
   return mode === "none" ? host.address : "••••••"
 }
 function apply(next: Prefs) {
+  if (desktop && prefs.language !== next.language) {
+    // Remember only the launch language while the vault is still opening.
+    try {
+      localStorage.setItem("language", next.language)
+    } catch {
+      // The vault remains authoritative when browser storage is unavailable.
+    }
+  }
   prefs = next
-  applyLanguage(next.language)
+  const loading = applyLanguage(next.language)
+  const immediate = language
   for (const fn of listeners) fn()
+  // Repaint again only if the deferred dictionaries changed the language.
+  void Promise.resolve(loading)
+    .then(() => {
+      if (language === immediate) return
+      prefs = { ...prefs }
+      for (const fn of listeners) fn()
+    })
+    .catch(report)
 }
 
 function report(error: unknown) {
@@ -134,6 +151,13 @@ async function persist(changes: Partial<Prefs>, next: Prefs, previous: Prefs) {
 }
 
 export const flushPreferences = writes.flush
+
+// The native lookup checks the persisted preference. Wait for a newly
+// enabled switch to reach the vault before asking it for any addresses.
+export async function regionLookupEnabled() {
+  await writes.settled()
+  return prefs.regionFlags && prefs.redact === "none"
+}
 
 async function install(value: unknown, version: number) {
   let next = preferencesFrom(value, prefs)

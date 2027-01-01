@@ -32,7 +32,7 @@ test("an empty saved region uses the matching IP lookup without changing the sou
   assert.equal(withRegions(known, codes), known)
 })
 
-test("the editor and server list share requests, cache successful lookups and recover from outages", async () => {
+test("servers sharing an IP reuse requests, cache successful lookups and recover from outages", async () => {
   const requests = []
   const lookup = makeRegionLookup(async address => {
     requests.push(address)
@@ -46,4 +46,14 @@ test("the editor and server list share requests, cache successful lookups and re
   assert.equal(await lookup(ip), "US")
   assert.equal(await lookup(ip), "US")
   assert.deepEqual(requests, [ip, ip])
+})
+
+test("empty answers are retried and a long-running client expires cached flags", async () => {
+  let now = 0
+  const answers = ["", "us", "ca"]
+  const lookup = makeRegionLookup(async () => answers.shift(), () => now)
+  assert.equal(await lookup("8.8.8.8"), "")
+  assert.equal(await lookup("8.8.8.8"), "US")
+  now += 30 * 86400 * 1000
+  assert.equal(await lookup("8.8.8.8"), "CA")
 })

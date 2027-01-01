@@ -1,3 +1,4 @@
+import { HistoryPanel, sample as collectSample } from "./HistoryPanel"
 import {
   useEffect,
   useId,
@@ -211,6 +212,7 @@ function createFeed(host: string, view: Tab, key: string) {
           )
             throw new Error()
           sample.time = Date.now()
+          if (!Array.isArray(data)) collectSample(host, monitorSummary(data, sample.time, []))
           sample.banner = banner
           const same =
             state.current?.source.pin === sample.source.pin && state.current.source.account === sample.source.account
@@ -958,7 +960,10 @@ function Containers({
 }: Controls & MonitorProps & { rows: ContainerRow[]; source: Source }) {
   const menu = useMenu()
   const [page, setPage] = useState(0)
-  const { index, pages, visible } = containerPage(rows, page)
+  const [project, choose] = useState("")
+  const projects = Array.from(new Set(rows.flatMap(r => r.project ? [r.project] : []))).sort()
+  const filtered = project ? rows.filter(r => r.project === project) : rows
+  const { index, pages, visible } = containerPage(filtered, page)
   const selected = visible.find((row) => row.id === menu.id)
   const entries: MenuAction[] = []
   if (selected) {
@@ -994,9 +999,17 @@ function Containers({
   if (!rows.length) return <p className="monNotice">{t("No containers on this server.")}</p>
   return (
     <>
+      {(project || projects.length > 0) && <div className="monStatus">
+        <label>Docker Compose <select value={project} onChange={e => { choose(e.target.value); setPage(0) }}>
+          <option value="">{t("All projects")}</option>
+          {project && !projects.includes(project) && <option value={project}>{project}</option>}
+          {projects.map(p => <option key={p} value={p}>{p}</option>)}
+        </select></label>
+        <small>{t("Running")} · {filtered.filter(r => r.state === "running").length} / {filtered.length}</small>
+      </div>}
       {pages > 1 && (
         <div className="monStatus">
-          <small>{index + 1} / {pages} · {rows.length} {t("Containers")}</small>
+          <small>{index + 1} / {pages} · {filtered.length} {t("Containers")}</small>
           <button className="border" disabled={!index} onClick={() => setPage(index - 1)}>
             {t("Previous containers")}
           </button>
@@ -1014,7 +1027,7 @@ function Containers({
           return (
             <article className="card monCard" key={c.id} onContextMenu={(e) => menu.show(e, c.id)}>
               <div className="monContainerHead">
-                <strong title={details}>{c.name}</strong>
+                <strong title={details}>{c.service && c.project ? c.project + " / " + c.service + " · " : ""}{c.name}</strong>
                 <small className={warn ? "danger" : ""} title={status}>{status}</small>
                 <button
                   className="icon"
@@ -1159,6 +1172,7 @@ function Panel(props: PanelProps) {
       {overview && dedicated && <SystemInfo host={host} m={reading} />}
       <div className={!current && tab === "Containers" && waiting ? "monStatus monLoading" : "monStatus"}>
         <small>{status}</small>
+        {overview && dedicated && <HistoryPanel host={host} />}
         {reading && (
           <small>
             {t("Recent samples")} · {samples.length}/{historyLength}
@@ -1207,9 +1221,9 @@ export function MonitorPanel(props: PanelProps) {
   return <Panel key={connectionKey(props.host) + props.tab} {...props} />
 }
 
-export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => void }) {
+export function Monitor(props: MonitorProps & { initialTab?: Tab; onTab?: (tab: Tab) => void; onReady?: (banner?: string) => void }) {
   const { redact, interval } = usePreferences()
-  const [tab, select] = useState<Tab>("Overview")
+  const [tab, select] = useState<Tab>(props.initialTab ?? "Overview")
   return (
     <div className="page monitorPage">
       <div className="monHeader">
@@ -1220,7 +1234,7 @@ export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => v
               key={name}
               aria-pressed={tab === name}
               className={tab === name ? "active" : ""}
-              onClick={() => select(name)}
+              onClick={() => { select(name); props.onTab?.(name) }}
             >
               {t(name)}
             </button>

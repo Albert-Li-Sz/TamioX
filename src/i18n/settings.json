@@ -72,5 +72,7 @@
   "Menu bar animation": "菜单栏动画",
   "Animation license…": "动画许可证…",
   "Menubar RunCat license": "Menubar RunCat 许可证",
-  "Icons": "图标"
+  "Icons": "图标",
+  "Country flags": "国旗",
+  "Show a flag for each public server address. The address is sent to ipapi.co for the lookup.": "为每个公网服务器地址显示国旗。查询时会把地址发送给 ipapi.co。"
 }

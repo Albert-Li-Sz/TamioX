@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { guardUpdate } from "../src/updateGuard.ts"
+import { guardUpdate, terminalTransfers, noteTerminalTransfer } from "../src/updateGuard.ts"
 
 function fixture() {
   const events = []
@@ -16,6 +16,7 @@ function fixture() {
     local: () => ({ ...work, connections: [...work.connections], jobs: new Set(work.jobs) }),
     wait: async () => "cancel",
     confirm: async () => false,
+    preflight: async () => {},
     stopping: () => events.push("preparing"),
     pause: async () => {},
     stop: async () => events.push("stop"),
@@ -121,4 +122,39 @@ test("cleanup timeout leaves the application open and releases the reservation",
   await assert.rejects(guardUpdate(hooks), /still stopping/)
   assert.equal(events.at(-1), "release")
   assert.ok(!events.includes("finish"))
+})
+
+test("preflight failure cannot cancel a transfer or reserve MCP", async () => {
+  const { work, hooks, events } = fixture()
+  work.transfers = 1
+  hooks.wait = async () => "force"
+  hooks.confirm = async () => true
+  hooks.preflight = async () => { throw new Error("disk full") }
+  await assert.rejects(guardUpdate(hooks), /disk full/)
+  assert.deepEqual(events, ["check", "preparing"])
+})
+
+test("connections opened during preflight require fresh approval before stopping transfers", async () => {
+  const { work, hooks, events } = fixture()
+  work.transfers = 1
+  hooks.wait = async () => "force"
+  hooks.confirm = async (snapshot) => !snapshot.connections.length
+  hooks.preflight = async () => { work.connections.push({ id: "new-forward" }) }
+  assert.equal(await guardUpdate(hooks), false)
+  assert.deepEqual(events, ["check", "preparing", "check", "check"])
+})
+
+test("ZMODEM offers remain protected while choosing a file, transferring and reconnecting", () => {
+  const event = { token: "one", phase: "choose", upload: true }
+  noteTerminalTransfer("session", event)
+  const approved = terminalTransfers.get("session")
+  assert.equal(approved.direction, "rz")
+  noteTerminalTransfer("session", { ...event, phase: "progress" })
+  assert.equal(terminalTransfers.get("session").job, approved.job)
+  noteTerminalTransfer("session", { ...event, token: "two", upload: false })
+  noteTerminalTransfer("session", { ...event, phase: "done" })
+  assert.notEqual(terminalTransfers.get("session").job, approved.job)
+  assert.equal(terminalTransfers.get("session").direction, "sz")
+  noteTerminalTransfer("session")
+  assert.equal(terminalTransfers.size, 0)
 })

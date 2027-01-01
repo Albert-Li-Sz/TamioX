@@ -1,3 +1,4 @@
+import { Environment } from "./Environment"
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
 import { createPortal } from "react-dom"
 import {
@@ -392,7 +393,7 @@ export function ServerChoices({
             />
             {terminal && <Check className="terminalCheck" aria-hidden="true" />}
             <span className="grow">
-              <span>{displayName(h, redact)}</span>
+              <span>{displayName(h, redact)} <Environment id={h.id} /></span>
               <small>{redact === "none" ? hostPort(h.address, h.port) : displayAddress(h, redact)}</small>
             </span>
             {(terminal || requireLogin) && h.auth === "pending" && <small>{t("Set up login")}</small>}

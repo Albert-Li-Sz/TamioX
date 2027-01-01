@@ -128,6 +128,8 @@ pub async fn native_alert(window: WebviewWindow, alert: Alert) -> Reply<bool> {
 
 #[tauri::command]
 pub fn desktop_ready(window: WebviewWindow) -> bool {
+    #[cfg(target_os = "macos")]
+    crate::updates::confirm_launch(window.app_handle());
     window
         .state::<Desktop>()
         .ready
@@ -148,7 +150,8 @@ pub async fn preferences(app: AppHandle) -> Reply<Value> {
     blocking(move || {
         Ok(snapshot(&app)?
             .local
-            .remove("preferences")
+            .get("preferences")
+            .cloned()
             .unwrap_or(Value::Null))
     })
     .await
@@ -181,7 +184,7 @@ fn validate(changes: &Value) -> Result<()> {
             "language" => matches!(v.as_str(), Some("system" | "zh" | "en")),
             "redact" => matches!(v.as_str(), Some("none" | "sensitive" | "all")),
             "monitor" | "glass" | "openSession" | "confirmClose" | "hiddenFiles"
-            | "clipboardWrite" => v.is_boolean(),
+            | "clipboardWrite" | "regionFlags" => v.is_boolean(),
             _ => false,
         };
         ensure!(valid, "Invalid preferences.");

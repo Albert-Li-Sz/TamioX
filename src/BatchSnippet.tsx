@@ -1,3 +1,4 @@
+import { Environment } from "./Environment"
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { Ban, Check, CircleAlert, Clock3, Copy, LoaderCircle, Play, ShieldCheck, Square } from "lucide-react"
 import { load, stream, t, writeClipboard } from "./api"
@@ -11,6 +12,8 @@ import {
   parallelism,
   reviewBatch,
   runBatch,
+  uncertain,
+  retryable,
   type BatchResult,
   type BatchReview,
   type Parallelism,
@@ -35,7 +38,10 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
   const [error, setError] = useState("")
   const [declined, setDeclined] = useState(false)
   const [rows, setRows] = useState<BatchResult[]>([])
-  const stop = useRef<(host?: string) => void>(undefined)
+  const stop = useRef<ReturnType<typeof runBatch>>(undefined)
+  const [pilot, setPilot] = useState(true)
+  const [threshold, limit] = useState(1)
+  const [paused, pause] = useState(false)
   const live = useRef(true)
   const { redact } = usePreferences()
   const selected = catalog.hosts.filter((h) => selection.has(h.id) && h.auth !== "pending")
@@ -85,21 +91,41 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
     stop.current = runBatch(
       plan,
       (request, onEvent) => stream("batch_snippet", crypto.randomUUID(), { request }, onEvent),
-      (results) => {
+      (results, waiting) => {
+        if (live.current) pause(waiting)
         const count = results.filter((row) => row.ended === undefined).length
         if (count) batches.set(id, { title, count, stop: () => stop.current?.() })
         else batches.delete(id)
         if (live.current) setRows(results)
       },
+      { pilot, threshold },
     )
   }
 
   if (rows.length)
-    return <Results title={title} rows={rows} stop={(host) => stop.current?.(host)} close={close} />
+    return <Results title={title} rows={rows} stop={(host) => stop.current?.(host)} close={close}
+      paused={paused} toggle={() => paused ? stop.current?.resume() : stop.current?.pause()}
+      retry={() => {
+        const requests = retryable(rows)
+        if (!requests.length || !review) return
+        stop.current = undefined
+        select(new Set(requests.map(r => r.host.id)))
+        setReview({ requests, concurrency: review.concurrency })
+        setRows([])
+      }} />
   if (review)
     return (
       <Modal wide title={title} close={close} className="batchSheet batchReview">
         <Review review={review} />
+        {review.requests.length > 1 && <div className="batchOptions">
+          <label><input type="checkbox" checked={pilot} onChange={e => setPilot(e.target.checked)} />
+            {t("Run first, then pause")} · {visible(review.requests[0].host.name)}</label>
+          <label>{t("Pause after failures")}
+            <select value={threshold} onChange={e => limit(Number(e.target.value))}>
+              {[1, 2, 3, 5, 10].map(n => <option key={n}>{n}</option>)}
+            </select>
+          </label>
+        </div>}
         <footer>
           <button className="border" onClick={() => setReview(undefined)}>
             {t("Back")}
@@ -111,7 +137,7 @@ export function BatchSnippet({ snippet, catalog, ensureVerified, close }: Props)
             }}
           >
             <Play />
-            {t("Run")}
+            {t(pilot && review.requests.length > 1 ? "Run first server" : "Run")}
           </button>
         </footer>
       </Modal>
@@ -199,7 +225,7 @@ function Review({ review }: { review: BatchReview }) {
           const users = loginNames(request)
           return (
             <div key={h.id}>
-              <bdi>{visible(h.name)}</bdi>
+              <bdi>{visible(h.name)} <Environment id={h.id}/></bdi>
               <code dir="ltr">
                 {visible(users || t("Automatic"))}@{visible(hostPort(h.address, h.port))}
               </code>
@@ -258,7 +284,7 @@ function Output({ row, active, stop }: { row: BatchResult; active: boolean; stop
     <section className="batchOutput" inert={!active} aria-hidden={!active}>
       <div className="batchOutputBar">
         <span className="grow" role="status">
-          {t(row.state)}
+          {t(uncertain(row) ? "Result unknown" : row.state)}
           {row.exitCode !== undefined &&
             " · " + t("Exit code {code}").replace("{code}", String(row.exitCode))}
         </span>
@@ -313,11 +339,15 @@ function Output({ row, active, stop }: { row: BatchResult; active: boolean; stop
 }
 
 function Results({
+  paused, toggle, retry,
   title,
   rows,
   stop,
   close,
 }: {
+  paused: boolean
+  toggle: () => void
+  retry: () => void
   title: string
   rows: BatchResult[]
   stop: (host?: string) => void
@@ -368,9 +398,9 @@ function Results({
                     title={label}
                     aria-label={label}
                   >
-                    <bdi>{name}</bdi>
+                    <bdi>{name} <Environment id={h.id} /></bdi>
                     <span className="batchState">
-                      <StateIcon state={row.state} />
+                      <StateIcon state={row.state} />{uncertain(row) && "?"}
                       {duration(row, now)}
                     </span>
                   </button>
@@ -401,6 +431,10 @@ function Results({
           <span className="grow" role="status">
             {progress}
           </span>
+          {running && !stopping && rows.some(r => r.state === "Queued") && (
+            <button className="border" onClick={toggle}>{t(paused ? "Continue queued servers" : "Pause queue")}</button>
+          )}
+          {!running && !!retryable(rows).length && <button className="border" onClick={retry}>{t("Review failed servers")}</button>}
           {running && (
             <button className="border" title={stopNotice} disabled={stopping} onClick={() => stop()}>
               <Square />

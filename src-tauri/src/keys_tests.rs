@@ -51,7 +51,7 @@ fn generated_draft_previews_the_same_key_that_is_later_encrypted_and_saved() -> 
     let catalog = db.edit_manual(Edit::Identity(record.clone()), Some(key), false)?;
     assert!(catalog.identities[0].public_key == record.public_key);
     assert!(catalog.key_algorithms[&record.id] == "ssh-ed25519");
-    let saved = saved_public(&db.snapshot()?, Some(&record.id), None, None)?;
+    let saved = saved_public(db.snapshot()?.as_ref(), Some(&record.id), None, None)?;
     assert!(saved.fingerprint == info.fingerprint);
     assert!(!serde_json::to_string(&catalog)?.contains(&preview.handle));
     remove_draft(&preview.handle);
@@ -276,7 +276,7 @@ fn automatic_preview_excludes_unapproved_agents_and_missing_credentials() -> Res
     assert!(catalog.automatic_identities.as_ref() == Some(&ordered));
     let supplied: Catalog = serde_json::from_str(&serde_json::to_string(&catalog)?)?;
     assert!(supplied.automatic_identities.is_none());
-    let mut vault = db.snapshot()?;
+    let mut vault = (*db.snapshot()?).clone();
     let mut host = private_host();
     host.auth = Auth::Auto;
     host.username.clear();
@@ -327,12 +327,14 @@ fn replacement_requires_confirmation_and_an_existing_identity() -> Result<()> {
     assert!(save(true).is_err());
     let original = save(false)?.identities[0].public_key.clone();
     assert!(save(false).is_err());
-    assert!(saved_public(&db.snapshot()?, Some(&record.id), None, None)?.public_key == original);
+    assert!(
+        saved_public(db.snapshot()?.as_ref(), Some(&record.id), None, None)?.public_key == original
+    );
     let replaced = save(true)?;
     assert!(replaced.identities.len() == 1);
     assert!(replaced.identities[0].public_key != original);
     assert!(
-        saved_public(&db.snapshot()?, Some(&record.id), None, None)?.public_key
+        saved_public(db.snapshot()?.as_ref(), Some(&record.id), None, None)?.public_key
             == replaced.identities[0].public_key
     );
     Ok(())
@@ -386,7 +388,7 @@ fn public_input_must_be_one_matching_key() -> Result<()> {
 #[test]
 fn only_explicit_public_comments_survive_inspection() -> Result<()> {
     let mut vault = Vault::default();
-    let mut key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+    let mut key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     key.set_comment("internal-note");
     let secret = Credential {
         value: std::mem::take(&mut *key.to_openssh(LineEnding::LF)?),

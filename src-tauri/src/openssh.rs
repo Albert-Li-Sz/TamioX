@@ -2286,7 +2286,7 @@ mod tests {
     #[test]
     fn stale_credentials_abort_and_invalid_selection_is_atomic() -> Result<()> {
         let store = crate::store::Store::memory_store()?;
-        let scan = pasted("Host one two\n User alice", &store.snapshot()?)?;
+        let scan = pasted("Host one two\n User alice", store.snapshot()?.as_ref())?;
         let mut denied = choose("two", "pending");
         denied.reviewed = false;
         assert!(store
@@ -2301,7 +2301,7 @@ mod tests {
         let (_, update) = store.prepare(|v| scan.merge(vec![auth], v))?;
         assert!(store.snapshot()?.catalog.hosts.is_empty());
         store.commit(update)?;
-        let mut v = store.snapshot()?;
+        let mut v = (*store.snapshot()?).clone();
         let update = pasted("Host one\n User alice", &v)?;
         v.credentials.values_mut().next().unwrap().value = Uuid::new_v4().to_string();
         let mut auth = choose("one", "keep");

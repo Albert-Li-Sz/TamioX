@@ -856,7 +856,7 @@ function ActivityEntry({ steps, names, host }: { steps: Step[]; names: Map<strin
 export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }) {
   const local = useDesktopData("catalog-changed", load, !catalog)
   const data = catalog ?? local.data ?? empty
-  const { redact, language: preferenceLanguage } = usePreferences()
+  const { redact, regionFlags } = usePreferences()
   const [selected, setSelected] = useState("")
   const [query, setQuery] = useState("")
   const [showReads, setShowReads] = useState(false)
@@ -887,7 +887,7 @@ export function Activity({ host, catalog }: { host?: string; catalog?: Catalog }
       if (names.has(h.id)) names.set(h.id, displayName(h, redact))
     }
     return names
-  }, [data, redact, preferenceLanguage])
+  }, [data, redact, language, regionFlags])
   const [group, setGroup] = useState<string>()
   const [removed, setRemoved] = useState(false)
   const saved = data.hosts.filter((h) => names.has(h.id))

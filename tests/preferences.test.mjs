@@ -21,6 +21,12 @@ test("migrates the old font, respects terminal updates and resets", () => {
   assert.equal(preferencesFrom({ terminal: {} }, changed).font, 14)
   assert.deepEqual(defaults.terminal, {})
 })
+test("country flag lookups are on by default and accept only booleans", () => {
+  assert.equal(defaults.regionFlags, true)
+  assert.equal(preferencesFrom({ regionFlags: false }).regionFlags, false)
+  assert.equal(preferencesFrom({ regionFlags: "false" }).regionFlags, true)
+})
+
 test("rejects out of range and ill-typed options", () => {
   const prefs = preferencesFrom({
     terminal: JSON.parse('{"__proto__":"x","font-size":"NaN"}'),

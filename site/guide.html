@@ -6,44 +6,47 @@
     <meta name="theme-color" content="#fbf8ef" />
     <link rel="icon" href="assets/tamiox-icon.png" />
     <link rel="stylesheet" href="styles.css" />
-    <title>TamioX · 使用指南</title>
+    <title data-en="TamioX · User guide">TamioX · 使用指南</title>
   </head>
   <body>
+    <a class="skip-link" href="#main" data-en="Skip to content">跳到正文</a>
     <header class="site-header shell">
-      <a class="brand" href="index.html"><img src="assets/tamiox-icon.png" alt="" /><span>TamioX</span></a>
+      <a class="brand" href="index.html#top" aria-label="TamioX home"><img src="assets/tamiox-icon.png" alt="" /><span>TamioX</span></a>
       <nav class="pill-nav" aria-label="Primary navigation">
-        <a href="index.html#capabilities" data-page-zh="能力" data-page-en="Capabilities">能力</a>
-        <a href="guide.html" data-page-zh="使用指南" data-page-en="User guide">使用指南</a>
-        <a href="download.html" data-page-zh="下载" data-page-en="Download">下载</a>
-        <a href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a>
-        <span class="nav-divider"></span><button class="language active" type="button" data-language="zh">简</button><button class="language" type="button" data-language="en">EN</button>
+        <a href="index.html#capabilities" data-en="Capabilities">能力</a>
+        <a href="guide.html" data-en="User guide">使用指南</a>
+        <a href="download.html" data-en="Download">下载</a>
+        <a class="mobile-git" href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a>
+        <span class="nav-divider"></span>
+        <button class="language active" aria-pressed="true" type="button" data-language="zh">简</button>
+        <button class="language" aria-pressed="false" type="button" data-language="en">EN</button>
       </nav>
-      <a class="top-cta" href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a>
+      <a class="top-cta" href="https://github.com/Albert-Li-Sz/TamioX" data-en="GitHub">GitHub</a>
     </header>
-    <main id="main">
-      <section class="page-hero shell reveal">
+
+    <main id="main" class="shell manual">
+      <nav class="topics"><button aria-expanded="false" aria-controls="chapters" data-en="Contents">指南目录</button>
+        <div id="chapters">          <a href="#start" data-en="First connection">首次连接</a>
+          <a href="#profiles" data-en="Server profiles">服务器与协议</a>
+          <a href="#terminal" data-en="Split terminals">双终端与快捷键</a>
+          <a href="#files" data-en="Files and transfers">文件与传输</a>
+          <a href="#monitor" data-en="Monitoring">主机监控</a>
+          <a href="#audit" data-en="MCP audit">MCP 审计</a>
+          <a href="#help" data-en="Troubleshooting">连接排障</a></div>
+      </nav>
+      <article>
         <p class="eyebrow">TAMIOX / USER GUIDE</p>
-        <h1 data-page-zh="从地址开始，建立清晰的连接。" data-page-en="Start with an address and build a clear connection.">从地址开始，建立清晰的连接。</h1>
-        <p data-page-zh="主机地址可以复用，协议配置彼此独立。默认协议决定卡片上的连接按钮和进入的工作区。" data-page-en="Reuse one host address while keeping protocol profiles independent. The default protocol controls the card action and the workspace that opens.">主机地址可以复用，协议配置彼此独立。默认协议决定卡片上的连接按钮和进入的工作区。</p>
-      </section>
-      <section class="shell guide-grid">
-        <article class="guide-card reveal"><span class="step-number">1</span><h2 data-page-zh="添加主机" data-page-en="Add a host">添加主机</h2><p data-page-zh="输入 IP 或主机名。设备预设只是标签，不会替你打开其他协议。先选择启用的协议，再选择默认协议。" data-page-en="Enter an IP address or hostname. A device tag labels the host and does not enable protocols. Choose enabled protocols, then choose the default protocol.">输入 IP 或主机名。设备预设只是标签，不会替你打开其他协议。先选择启用的协议，再选择默认协议。</p></article>
-        <article class="guide-card reveal"><span class="step-number">2</span><h2 data-page-zh="分别配置协议" data-page-en="Configure protocols separately">分别配置协议</h2><p data-page-zh="SSH 和 SFTP 共用一套配置。FTP、SMB、WebDAV、NFS、Telnet、串口、VNC 和 RDP 在各自的配置页维护端口、凭据和专属参数。" data-page-en="SSH and SFTP share one profile. FTP, SMB, WebDAV, NFS, Telnet, serial, VNC and RDP keep their own ports, credentials and protocol fields.">SSH 和 SFTP 共用一套配置。FTP、SMB、WebDAV、NFS、Telnet、串口、VNC 和 RDP 在各自的配置页维护端口、凭据和专属参数。</p></article>
-        <article class="guide-card reveal"><span class="step-number">3</span><h2 data-page-zh="按类别进入工作区" data-page-en="Open the right workspace">按类别进入工作区</h2><p data-page-zh="终端只打开终端，文件只打开文件管理器，桌面只打开桌面窗口，监控只打开监控页。卡片会根据默认协议显示 SSH 指标、文件容量、桌面入口或无源数据提示。" data-page-en="Terminal opens the terminal, Files opens the file manager, Desktop opens the desktop window and Monitor opens monitoring. Cards show SSH metrics, file capacity, a desktop entry or a no-source message for the default protocol.">终端只打开终端，文件只打开文件管理器，桌面只打开桌面窗口，监控只打开监控页。卡片会根据默认协议显示 SSH 指标、文件容量、桌面入口或无源数据提示。</p></article>
-      </section>
-      <section class="shell page-panel reveal">
-        <p class="eyebrow">FILE PROTOCOLS</p>
-        <h2 data-page-zh="文件协议的填写方式" data-page-en="How to fill file protocols">文件协议的填写方式</h2>
-        <div class="guide-table"><div><b>SMB</b><span data-page-zh="文件夹字段填写共享名，可继续写子目录，例如 documents/projects。" data-page-en="Enter the share name in Folder, optionally followed by a subfolder such as documents/projects.">文件夹字段填写共享名，可继续写子目录，例如 documents/projects。</span></div><div><b>NFS</b><span data-page-zh="地址填写服务器，文件起始目录填写 export 路径，例如 /fs/1000/nfs。若服务器没有目录容量元数据，卡片会显示连接错误。" data-page-en="Enter the server in Address and the export path in File start folder, such as /fs/1000/nfs. If the server omits capacity metadata, the card shows a connection error.">地址填写服务器，文件起始目录填写 export 路径，例如 /fs/1000/nfs。若服务器没有目录容量元数据，卡片会显示连接错误。</span></div><div><b>WebDAV</b><span data-page-zh="文件起始目录填写完整 HTTP 或 HTTPS 地址，TLS 错误会直接提示。" data-page-en="Enter the complete HTTP or HTTPS URL in File start folder. TLS errors are shown directly.">文件起始目录填写完整 HTTP 或 HTTPS 地址，TLS 错误会直接提示。</span></div></div>
-      </section>
-      <section class="shell page-panel reveal">
-        <p class="eyebrow">MCP / UPDATES</p>
-        <h2 data-page-zh="授权和更新保持可追溯。" data-page-en="Keep approvals and updates traceable.">授权和更新保持可追溯。</h2>
-        <p data-page-zh="MCP 默认提供 Codex 和 Google Antigravity 的技能安装入口。每次协议操作记录协议和授权来源。符合条件的 Windows 和 Linux 安装可在任务完成、签名验证通过后原地更新。macOS 默认手动安装 DMG。" data-page-en="MCP setup defaults to Codex and Google Antigravity skill paths. Every protocol action records its protocol and authorization source. Eligible Windows and Linux installations can update in place after active tasks finish and the signature is verified. On macOS, install the DMG manually by default.">MCP 默认提供 Codex 和 Google Antigravity 的技能安装入口。每次协议操作记录协议和授权来源。符合条件的 Windows 和 Linux 安装可在任务完成、签名验证通过后原地更新。macOS 默认手动安装 DMG。</p>
-        <div class="hero-actions"><a class="button button-primary" href="download.html" data-page-zh="打开下载页" data-page-en="Open downloads">打开下载页</a><a class="button button-text" href="https://github.com/Albert-Li-Sz/TamioX" data-page-zh="查看源代码" data-page-en="View source">查看源代码</a></div>
-      </section>
+        <h1 data-en="User guide">使用指南</h1>
+        <section id="start"><h2 data-en="First connection">首次连接</h2><ol><li><span data-en="Install TamioX for your platform and open Servers.">安装对应系统的 TamioX，打开「服务器」。</span></li><li><span data-en="Add a server and enter its address, port, account and login method.">新建服务器，填写地址、端口、账号并选择登录方式。</span></li><li><span data-en="Verify the host fingerprint through a trusted channel. If it differs, stop and contact the administrator.">在可信渠道核对主机指纹。如不匹配，请停止并联系管理员。</span></li><li><span data-en="Connect and switch between Terminal, Files and Monitor in the toolbar.">确认后连接，在顶部切换终端、文件与监控。</span></li></ol><a class="button button-primary" href="download.html" data-en="Download TamioX">下载 TamioX</a></section>
+        <section id="profiles"><h2 data-en="Server profiles">服务器与协议</h2><p data-en="Enter an IP address or hostname. A device tag labels the host and does not enable protocols. Choose enabled protocols, then choose the default protocol.">输入 IP 或主机名。设备预设只是标签，不会替你打开其他协议。先选择启用的协议，再选择默认协议。</p><p data-en="SSH and SFTP share one profile. FTP, SMB, WebDAV, NFS, Telnet, serial, VNC and RDP keep their own ports, credentials and protocol fields.">SSH 和 SFTP 共用一套配置。FTP、SMB、WebDAV、NFS、Telnet、串口、VNC 和 RDP 在各自的配置页维护端口、凭据和专属参数。</p><p data-en="Terminal opens the terminal, Files opens the file manager, Desktop opens the desktop window and Monitor opens monitoring. Cards show SSH metrics, file capacity, a desktop entry or a no-source message for the default protocol.">终端只打开终端，文件只打开文件管理器，桌面只打开桌面窗口，监控只打开监控页。卡片会根据默认协议显示 SSH 指标、文件容量、桌面入口或无源数据提示。</p></section>
+        <section id="terminal"><h2 data-en="Split terminals">双终端与快捷键</h2><p data-en="Split the terminal from its toolbar. Drag a header to change orientation, select the blue server button to switch hosts, and double-click the divider to reset the split.">在终端工具栏开启分屏。拖动窗格标题切换左右或上下布局，点击蓝色设备框换服务器。拖动分隔条调整比例，双击恢复等分。</p><p data-en="Copy with ⌘C on macOS. On Windows and Linux, Ctrl+C copies a selection or sends an interrupt when nothing is selected.">macOS 用 ⌘C 复制。Windows 和 Linux 用 Ctrl+C 复制选区，没有选区时发送中断。</p></section>
+        <section id="files"><h2 data-en="Files and transfers">文件与传输</h2><p data-en="Choose a source and destination, verify both paths and use the transfer arrow. In SSH with lrzsz installed remotely, use rz to upload and sz filename to download.">在左右两栏选择来源和目标，核对当前路径，再点传输箭头。通过 SSH 连接安装了 lrzsz 的主机时，输入 rz 上传，输入 sz 文件名 下载。</p><div class="guide-table"><div><b>SMB</b><span data-en="Enter the share name in Folder, optionally followed by a subfolder such as documents/projects.">文件夹字段填写共享名，可继续写子目录，例如 documents/projects。</span></div><div><b>NFS</b><span data-en="Enter the server in Address and the export path in File start folder, such as /fs/1000/nfs. If the server omits capacity metadata, the card shows a connection error.">地址填写服务器，文件起始目录填写 export 路径，例如 /fs/1000/nfs。若服务器没有目录容量元数据，卡片会显示连接错误。</span></div><div><b>WebDAV</b><span data-en="Enter the complete HTTP or HTTPS URL in File start folder. TLS errors are shown directly.">文件起始目录填写完整 HTTP 或 HTTPS 地址，TLS 错误会直接提示。</span></div></div></section>
+        <section id="monitor"><h2 data-en="Monitoring">主机监控</h2><p data-en="Open Monitor on a verified SSH server. Switch between Overview, Processes and Containers. Select an interval or refresh manually.">使用已验证的 SSH 连接，在「概览」「进程」「容器」之间切换。右上角可设置刷新间隔。点刷新图标立即采样。</p></section>
+        <section id="audit"><h2 data-en="MCP audit">MCP 审计</h2><p data-en="Choose a group and a server before filtering tasks. In Current authorizations, revoke or extend access. Timed and permanent grants cover all servers for that client version.">在「审计记录」中先选分组和服务器，再筛选任务。打开「当前授权」可以撤回授权或延长有效期。限时和永久授权按客户端版本覆盖所有服务器。</p><p data-en="MCP setup defaults to Codex and Google Antigravity skill paths. Every protocol action records its protocol and authorization source. Eligible Windows and Linux installations can update in place after active tasks finish and the signature is verified. On macOS, install the DMG manually by default.">MCP 默认提供 Codex 和 Google Antigravity 的技能安装入口。每次协议操作记录协议和授权来源。符合条件的 Windows 和 Linux 安装可在任务完成、签名验证通过后原地更新。macOS 默认手动安装 DMG。</p></section>
+        <section id="help"><h2 data-en="Troubleshooting">连接排障</h2><p data-en="For timeouts check the hostname, network, port and jump configuration. For login failures check the account and authentication method. Verify any changed fingerprint with your administrator.">连接超时先核对主机名、网络、端口和跳板配置。认证失败时检查账号和登录方式。若主机指纹变化，请向服务器管理员核实。</p></section>
+      </article>
     </main>
-    <footer class="site-footer"><div class="shell footer-inner"><div class="footer-brand"><img src="assets/tamiox-icon.png" alt="" /><strong>TamioX</strong><span data-page-zh="跨平台服务器工作台" data-page-en="Cross-platform server workspace">跨平台服务器工作台</span></div><div class="footer-links"><a href="index.html">TamioX</a><a href="download.html" data-page-zh="下载" data-page-en="Download">下载</a><a href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a></div><p data-page-zh="献给每一位日夜奋斗的运维兄弟。" data-page-en="For every operations engineer who keeps systems running day and night.">献给每一位日夜奋斗的运维兄弟。</p></div></footer>
+    <footer class="site-footer"><div class="shell footer-inner"><div class="footer-brand"><img src="assets/tamiox-icon.png" alt="" /><strong>TamioX</strong><span data-en="Cross-platform server workspace">跨平台服务器工作台</span></div><div class="footer-links"><a href="https://github.com/Albert-Li-Sz/TamioX">GitHub</a><a href="guide.html" data-en="User guide">使用指南</a><a href="download.html" data-en="Download">下载</a><a href="https://github.com/Albert-Li-Sz/TamioX/blob/main/LICENSE">MITNC-1.1</a></div><p data-en="Independent open-source project for long-running operations.">独立开源项目，面向长期运维。</p></div></footer>
     <script src="pages.js"></script>
   </body>
 </html>

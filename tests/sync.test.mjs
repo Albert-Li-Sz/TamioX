@@ -34,7 +34,7 @@ function render(state, language = "en", review) {
     if (name === "./agentModel") return agentModel
     if (name === "./EditorFrame") return { Modal: ({ children }) => children }
     if (name === "./Passphrase" || name === "@tauri-apps/api/event") return {}
-    if (name === "./i18n/sync_ui.json") return messages
+    if (name === "./i18n/sync_ui.json?keys") return Object.keys(messages)
     return require(name)
   }
   new Function("exports", "require", outputText)(result, dependency)

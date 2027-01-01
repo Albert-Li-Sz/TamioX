@@ -1,13 +1,19 @@
+import { flushHistory, useHistory } from "./HistoryPanel"
 import "./style.css"
+import { routeSummary } from "./sshDiagnostics"
+import { Workbench } from "./Workbench"
+import { useWorkspaces } from "./useWorkspaces"
+import { restoreSplit, type Layout } from "./workspaceModel"
+import { Environments } from "./Environment"
 import "./managementTheme.css"
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { TemporaryVaultNotice, VaultRecovery } from "./Backup"
 import { forwardDescription, forwardLabel } from "./forwardModel"
 import { matchesIdentity, identityName } from "./identityModel"
 import { canPinHost } from "./trayModel"
 import { AgentMode } from "./Agent"
-import { call, desktop, edit, load, t } from "./api"
+import { applyLanguage, call, desktop, edit, load, t } from "./api"
 import { Modal, topDialog } from "./EditorFrame"
 import { useForwards, useNativeError, useNativeEvent, useQuestions } from "./desktopHooks"
 import type { Draft } from "./Editor"
@@ -64,15 +70,14 @@ import {
   desktopRoute,
   parseProtocolRoute,
   ownersFor,
-  recentAfterClose,
   reconnectable,
   otherPane,
   pairTerminal,
   type Split,
   type Owner,
   type RouteKind,
-  type SessionState,
 } from "./sessionModel"
+import { emptySessions, sessions } from "./sessionState"
 import { Sidebar } from "./Sidebar"
 import type { SettingsSection } from "./Settings"
 import { TerminalDeck } from "./TerminalDeck"
@@ -125,21 +130,14 @@ function App() {
   const [importing, setImporting] = useState<"ssh" | "tamio">(),
     [menu, setMenu] = useState<Host>()
   const [snippet, run] = useState<Snippet>()
-  const [shells, setShells] = useState<Shell[]>([]),
-    [files, setFiles] = useState<string[]>([]),
-    [monitors, setMonitors] = useState<string[]>([]),
-    [desktops, setDesktops] = useState<string[]>([])
-  const [recent, setRecent] = useState<string[]>([]),
-    lastPlace = useRef("home")
-  const [states, setStates] = useState<Record<string, SessionState>>({})
-  const [titles, setTitles] = useState<Record<string, string>>({})
-  const [directories, setDirectories] = useState<
-    Record<string, { path: string; serial: number; account?: string }>
-  >({})
+  const [session, dispatch] = useReducer(sessions, emptySessions)
+  const { shells, files, monitors, desktops, states, directories, recent } = session
+  const lastPlace = useRef("home")
   const quitting = useRef(false)
   const prefs = usePreferences()
   const [background, setBackground] = useState(desktop)
-  const catalog = useRegionalCatalog(savedCatalog, loaded && !welcome && prefs.redact === "none")
+  const catalog = useRegionalCatalog(savedCatalog, loaded && !welcome && prefs.redact === "none" && prefs.regionFlags)
+  useHistory(catalog.hosts, prefs.interval)
   const readings = useMetrics(savedCatalog, prefs.monitor && !welcome, background, touch)
   const metrics = prefs.monitor && !background ? readings : emptyMetrics
   const clipboard = useCopy()
@@ -158,7 +156,13 @@ function App() {
       const description = rule && forwardDescription(rule, forwards.boundPorts[id], prefs.redact !== "none", t)
       return { id: "forward-" + id, label: description || t("Port Forward") }
     })
-    return [...sessions, ...routes]
+    const tools = owners.flatMap((owner) => owner.routes.flatMap((route) => {
+      if (route.tool === "terminal") return []
+      const tool = route.tool === "monitor" ? t("Monitor") : route.tool === "files" ? t("Files") : route.protocol?.toUpperCase()
+      const host = owner.host ? displayName(owner.host) : t("Server unavailable")
+      return [{ id: route.id, label: host + " · " + tool }]
+    }))
+    return [...sessions, ...tools, ...routes]
   })
   useUpdateChecks(loaded && !welcome, () => void requestQuit())
   const owners = useMemo(
@@ -167,6 +171,13 @@ function App() {
   )
   const owner = useMemo(() => owners.find((o) => o.routes.some((r) => r.id === page)), [owners, page])
   const [split, setSplit] = useState<Split>()
+  const workspaces = useWorkspaces(loaded && !welcome, background, owners, page, split,
+    [...shells.map(s => s.id), ...files, ...monitors.map(monitorRoute), ...desktops], prefs.terminal.keybind ?? "", report)
+  const marks = workspaces.book?.marks
+  const environments = useMemo(() => Object.fromEntries(catalog.hosts.flatMap(h => {
+    const mark = marks?.["h:" + h.id] ?? marks?.["g:" + h.group]
+    return mark && prefs.redact !== "all" ? [[h.id, mark]] : []
+  })), [marks, catalog.hosts, prefs.redact])
   const [splitting, setSplitting] = useState(false)
   const activePage = useRef(page)
   activePage.current = page
@@ -260,14 +271,7 @@ function App() {
       )
         dirty.add(h.id)
     }
-    setDirectories((old) => {
-      const retired = new Set(dirty)
-      for (const [id, { account }] of Object.entries(old)) {
-        const host = next.get(id)
-        if (!host || !account || !loginAccounts(host, data.identities).has(account)) retired.add(id)
-      }
-      return retired.size ? without(old, retired) : old
-    })
+    dispatch({ type: "catalog", retired: dirty, hosts: next, identities: data.identities })
     current.current = data
     renderCatalog(data)
   }
@@ -327,7 +331,7 @@ function App() {
   function go(next: string) {
     setSplitting(false)
     if (mainPlaces.includes(next)) lastPlace.current = next
-    else setRecent((old) => [next, ...old.filter((id) => id !== next)])
+    else dispatch({ type: "visit", id: next })
     if (next === "identity") setIdentityVisited(true)
     setPage(next)
   }
@@ -479,8 +483,8 @@ function App() {
       container,
       account,
       protocol: selected,
-      splitFrom,
-    }: { splitFrom?: string; force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
+      splitFrom, restored, tmux, createTmux,
+    }: { restored?: boolean; tmux?: string; createTmux?: boolean; splitFrom?: string; force?: boolean; directory?: string; container?: Shell["container"]; account?: string; protocol?: Protocol } = {},
   ) {
     // Verification can finish after the requesting pane has been closed or left.
     if (splitFrom && activePage.current !== splitFrom) return
@@ -498,7 +502,7 @@ function App() {
       : undefined
     if (routed && (!currentHost(routed) || (protocol(routed) === "ssh" && !binding?.pin))) return report("Server changed.")
     const next: Shell = {
-      id,
+      id, restored, tmux, createTmux, jumps: routeSummary(routed?.proxy),
       binding,
       loginOptions: routed && loginOptions(routed),
       host: routed?.id,
@@ -506,9 +510,43 @@ function App() {
       container,
       directory,
     }
-    setShells((old) => [...old, next])
+    dispatch({ type: "shell", shell: next })
     if (splitFrom) setSplit((old) => pairTerminal(old, splitFrom, id))
     if (!h || splitFrom || force || getPreferences().openSession) go(id)
+    return id
+  }
+
+  async function restoreWorkspace(layout: Layout, selected: Set<string>) {
+    const mapped = new Map<string, string>()
+    for (const w of layout.windows) {
+      if (!selected.has(w.id)) continue
+      const h = catalog.hosts.find(item => item.id === w.host)
+      if (w.host && (!h || !protocolsForCategory(h, w.tool).includes(w.protocol))) continue
+      if (h) {
+        const route = routedHost(h, w.protocol)
+        if (!currentHost(route) || route.auth === "pending" || !(await ensureVerified(route)) || !currentHost(route)) continue
+      }
+      if (w.tool === "terminal") {
+        const id = shell(h, { restored: true, protocol: w.protocol, tmux: w.tmux })
+        if (id) mapped.set(w.id, id)
+      } else if (h) {
+        const route = w.tool === "files" ? fileRoute(h.id, w.protocol) :
+          w.tool === "desktop" ? desktopRoute(h.id, w.protocol) : monitorRoute(h.id)
+        if (w.tool === "monitor") {
+          if (!monitors.includes(h.id)) workspaces.positionsChanged(route, { tab: w.tab })
+          dispatch({ type: "monitor", id: h.id })
+        } else {
+          if (w.tool === "files" && !files.includes(route))
+            workspaces.positionsChanged(route, { local: w.local, remote: w.remote })
+          dispatch({ type: w.tool, route })
+        }
+        mapped.set(w.id, route)
+      }
+    }
+    const restored = restoreSplit(layout.split, mapped)
+    if (restored) setSplit(restored)
+    const active = mapped.get(layout.active) ?? mapped.values().next().value
+    if (active) go(active)
   }
   function showFiles(h: Host, selected?: Protocol) {
     const chosen = rememberedProtocol(h, "files", selected)
@@ -516,14 +554,14 @@ function App() {
       return report("File browsing is not available for this protocol.")
     const route = fileRoute(h.id, chosen)
     enable(routedHost(h, chosen), () => {
-      setFiles((prev) => (prev.includes(route) ? prev : [...prev, route]))
+      dispatch({ type: "files", route })
       go(route)
     })
   }
   function monitor(h: Host) {
     if (!protocolsForCategory(h, "monitor").length) return report("Monitoring is available for SSH servers only.")
     enable(routedHost(h, "ssh"), () => {
-      setMonitors((prev) => (prev.includes(h.id) ? prev : [...prev, h.id]))
+      dispatch({ type: "monitor", id: h.id })
       go(monitorRoute(h.id))
     })
   }
@@ -534,7 +572,7 @@ function App() {
     const selectedHost = routedHost(h, chosen)
     if (selectedHost.auth === "pending") return setupLogin(selectedHost)
     const route = desktopRoute(h.id, chosen)
-    setDesktops((prev) => (prev.includes(route) ? prev : [...prev, route]))
+    dispatch({ type: "desktop", route })
     go(route)
   }
   function selectTool(o: Owner, tool: RouteKind, selected?: Protocol) {
@@ -582,11 +620,7 @@ function App() {
   function noteConnection(s: Shell, banner?: string, account?: string) {
     if (!canReconnect(s)) return
     if (s.binding && account && s.binding.account !== account)
-      setShells((old) =>
-        old.map((item) =>
-          item.id === s.id && item.binding ? { ...item, binding: { ...item.binding, account } } : item,
-        ),
-      )
+      dispatch({ type: "account", id: s.id, account })
     const h = current.current.hosts.find((h) => h.id === s.host)
     if (h && (s.binding?.protocol ?? "ssh") === "ssh") touch(routedHost(h, "ssh"), banner)
   }
@@ -597,11 +631,7 @@ function App() {
     const base = current.current.hosts.find((item) => item.id === h)
     const host = base && enabledProtocols(base).includes("ssh") && routedHost(base, "ssh")
     if (!host || !account || !loginAccounts(host, current.current.identities).has(account)) return
-    setDirectories((old) =>
-      old[h]?.path === path && old[h].account === account
-        ? old
-        : { ...old, [h]: { path, account, serial: (old[h]?.serial ?? 0) + 1 } },
-    )
+    dispatch({ type: "directory", host: h, path, account })
   }
   async function duplicate(item: Item) {
     const type: Kind =
@@ -824,6 +854,7 @@ function App() {
   }
 
   async function closeSessions(ids: string[], selectedRows?: number) {
+    if (document.querySelector("[data-guard-edit]")) return report("Finish editing the remote file first.")
     const closing = new Set(ids)
     const transfers = files.some((id) => closing.has(id)) && hasActiveTransfers()
     const live = shells.some((s) => closing.has(s.id) && states[s.id] !== "ended")
@@ -852,19 +883,16 @@ function App() {
   function finishClose(closing: Set<string>) {
     const next = partner && closing.has(page) && !closing.has(partner) ? partner : fallbackPage(page, closing, lastPlace.current)
     setSplit((old) => old && (closing.has(old.first) || closing.has(old.second)) ? undefined : old)
-    setShells((old) => old.filter((s) => !closing.has(s.id)))
-    setFiles((old) => old.filter((id) => !closing.has(id)))
-    setMonitors((old) => old.filter((id) => !closing.has(monitorRoute(id))))
-    setDesktops((old) => old.filter((id) => !closing.has(id)))
-    setStates((old) => without(old, closing))
-    setTitles((old) => without(old, closing))
-    setRecent((old) => recentAfterClose(owners, old, closing))
+    dispatch({ type: "close", closing, owners })
     if (next !== page) go(next)
   }
   async function requestQuit() {
     if (quitting.current) return
+    if (document.querySelector("[data-guard-edit]")) return report("Finish editing the remote file first.")
     quitting.current = true
     try {
+      await workspaces.flush()
+      await flushHistory().catch(report)
       const plan = plannedUpdate()
       if (plan) {
         await updateWait.install(plan)
@@ -993,6 +1021,7 @@ function App() {
 
   const hosts = catalog.hosts
   return (
+    <Environments.Provider value={environments}>
     <main className={"layout" + (sidebar ? "" : " collapsed")} data-management={main || undefined}>
       <UpdateDialog />
       <Sidebar
@@ -1002,15 +1031,14 @@ function App() {
         catalog={catalog}
         groups={owners}
         go={go}
-        recent={recent}
-        titles={titles}
-        states={states}
+        session={session}
         canReconnect={canReconnect}
         toggle={toggleSidebar}
         selectTool={selectTool}
         close={closeSessions}
         duplicate={duplicateShell}
         local={() => shell()}
+        palette={() => workspaces.open("commands")}
         updates={checkForUpdates}
       />
       <div className="main">
@@ -1151,8 +1179,8 @@ function App() {
                 if (s.host && canReconnect(s)) directoryChanged(s.host, path, account)
               }}
               onClose={() => void closeSessions([s.id])}
-              onTitle={(title) => setTitles((old) => (old[s.id] === title ? old : { ...old, [s.id]: title }))}
-              onState={(state) => setStates((old) => (old[s.id] === state ? old : { ...old, [s.id]: state }))}
+              onTitle={(title) => dispatch({ type: "title", id: s.id, title })}
+              onState={(state) => dispatch({ type: "state", id: s.id, state })}
             />
             )}
           </TerminalDeck>
@@ -1205,6 +1233,8 @@ function App() {
           <div key={route} className="filesPage" hidden={!active}>
             <Suspense fallback={<p className="muted">{t("Loading…")}</p>}>
               <FilesPane
+                start={workspaces.positions[route]}
+                onFolder={(index, path) => workspaces.positionsChanged(route, index ? { remote: path } : { local: path })}
                 host={parsed.host}
                 protocol={parsed.protocol}
                 hosts={hosts}
@@ -1246,6 +1276,8 @@ function App() {
             <div key={id} className="monitorRoute" hidden={page !== monitorRoute(id)}>
               {host && pin && host.auth !== "pending" ? (
                 <Monitor
+                  initialTab={workspaces.positions[monitorRoute(id)]?.tab}
+                  onTab={tab => workspaces.positionsChanged(monitorRoute(id), { tab })}
                   key={[endpoint(host), host.username, pin].join("/")}
                   host={host}
                   onContainer={act.container}
@@ -1271,7 +1303,7 @@ function App() {
           <EditorModal
             draft={draft}
             onIdentityCreated={setNewIdentityId}
-            catalog={catalog}
+            catalog={savedCatalog}
             done={done}
             close={closeDraft}
             onCatalogChange={setCatalog}
@@ -1344,12 +1376,18 @@ function App() {
           </footer>
         </Modal>
       )}
+      {workspaces.panel && workspaces.book && (
+        <Workbench start={workspaces.panel} book={workspaces.book} layout={workspaces.layout}
+          update={workspaces.update} blocked={workspaces.blocked} close={() => workspaces.open(undefined)}
+          owners={owners} catalog={catalog} go={go} connect={openSavedHost}
+          local={() => shell()} preview={item => setDraft({ kind: "snippet", item })}
+          restore={(layout, selected) => void restoreWorkspace(layout, selected).catch(report)}
+          tmux={(host, tmux, createTmux) => enable(routedHost(host, "ssh"), () =>
+            shell(host, { protocol: "ssh", tmux: tmux || undefined, createTmux, force: true }))} />
+      )}
     </main>
+    </Environments.Provider>
   )
-}
-
-function without<T>(record: Record<string, T>, closed: Set<string>) {
-  return Object.fromEntries(Object.entries(record).filter(([id]) => !closed.has(id)))
 }
 
 document.documentElement.dataset.platform = mac
@@ -1357,4 +1395,9 @@ document.documentElement.dataset.platform = mac
   : navigator.platform.startsWith("Win")
     ? "windows"
     : "linux"
-createRoot(document.getElementById("root")!).render(<AgentMode standard={<App />} />)
+function render() {
+  createRoot(document.getElementById("root")!).render(<AgentMode standard={<App />} />)
+}
+// The Chinese dictionaries load on demand. Render once the saved language is
+// ready so the first paint is already translated.
+void applyLanguage(getPreferences().language).then(render, render)

@@ -2,9 +2,9 @@ use super::*;
 use crate::store::{Identity, Vault};
 use serde_json::json;
 
+#[cfg(unix)]
 #[test]
 fn metric_script_parses_on_posix_shell() {
-    #[cfg(unix)]
     assert!(std::process::Command::new("/bin/sh")
         .args(["-n", "-c", crate::monitor::SAMPLE])
         .status()

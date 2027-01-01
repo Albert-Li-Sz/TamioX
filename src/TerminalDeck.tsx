@@ -1,3 +1,4 @@
+import { Environment } from "./Environment"
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
 import { ChevronDown, GripHorizontal, GripVertical, Laptop, Server, X } from "lucide-react"
 import { t } from "./api"
@@ -149,7 +150,7 @@ export function TerminalDeck({ shells, page, split, update, focus, switchDevice,
                   aria-label={t("Switch device") + " " + index + " · " + title}
                   title={t("Switch device") + " · " + title}
                   onClick={(e) => { if (!e.detail || !suppressClick.current) switchDevice(s.id) }}>
-                  <Device aria-hidden /><bdi>{title}</bdi><ChevronDown aria-hidden />
+                  <Device aria-hidden /><bdi>{title}</bdi><Environment id={s.host} /><ChevronDown aria-hidden />
                 </button>
                 <span className="grow" />
                 <button className="icon" title={t("Close Terminal") + " " + index + " · " + title}

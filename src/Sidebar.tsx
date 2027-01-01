@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
 import {
   Activity,
+  Command,
   CopyPlus,
   Folder,
   House,
@@ -26,8 +27,8 @@ import {
   selectedSessions,
   selectionRows,
   type Owner,
-  type SessionState,
 } from "./sessionModel"
+import type { SessionStore } from "./sessionState"
 import { UpdateNotice } from "./Updates"
 import type { Shell } from "./Terminal"
 
@@ -38,15 +39,14 @@ interface Props {
   page: string
   go: (to: string) => void
   groups: Owner[]
-  recent: string[]
-  titles: Record<string, string>
-  states: Record<string, SessionState>
+  session: Pick<SessionStore, "recent" | "titles" | "states">
   canReconnect?: (shell: Shell) => boolean
   toggle: () => void
   selectTool: (owner: Owner, tool: "terminal" | "files" | "desktop" | "monitor", protocol?: Protocol) => void
   close: (ids: string[], selectedRows?: number) => void
   duplicate: (owner: Owner, route?: string) => void
   local: () => void
+  palette: () => void
   updates: () => void
 }
 
@@ -57,9 +57,7 @@ export function Sidebar({
   page,
   go,
   groups,
-  recent,
-  titles,
-  states,
+  session: { recent, titles, states },
   canReconnect,
   toggle,
   selectTool,
@@ -67,6 +65,7 @@ export function Sidebar({
   duplicate,
   local,
   updates,
+  palette,
 }: Props) {
   const { redact } = usePreferences()
   const rows = selectionRows(groups)
@@ -238,6 +237,7 @@ export function Sidebar({
           <ShieldCheck />
           {t("MCP Audit")}
         </button>
+        <button onClick={palette}><Command />{t("Command palette")}</button>
         {rows.length > 0 && (
           <h3>
             {t("Sessions")}

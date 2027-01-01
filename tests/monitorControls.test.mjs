@@ -29,6 +29,7 @@ function controls(id = "", redact = "none") {
   const menu = { id, render: (entries) => { menu.entries = entries } }
   const mocks = {
     "./monitor.css": {},
+    "./HistoryPanel": { HistoryPanel: () => null, sample() {} },
     "./monitorModel": model,
     "./monitorOperations": operations,
     "./managementModel": {},

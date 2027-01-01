@@ -386,7 +386,7 @@ pub(crate) async fn audit_outputs(
         let db = local(&app, &window)?;
         super::maintain(db)?;
         let mut entry = super::get(db, &id)?.context(MISSING)?;
-        scrub_audit(&db.snapshot()?, &mut entry);
+        scrub_audit(db.snapshot()?.as_ref(), &mut entry);
         ensure!(scope_entry(&mut entry, server_id.as_deref()), MISSING);
         Ok(entry.outputs)
     })

@@ -10,6 +10,7 @@ export interface Prefs {
   confirmClose: boolean
   hiddenFiles: boolean
   redact: "none" | "sensitive" | "all"
+  regionFlags: boolean
   terminal: Record<string, string>
   clipboardWrite: boolean
 }
@@ -26,6 +27,7 @@ export const defaults: Prefs = {
   confirmClose: true,
   hiddenFiles: false,
   redact: "none",
+  regionFlags: true,
   terminal: {},
   clipboardWrite: false,
 }
@@ -51,6 +53,7 @@ export function preferencesFrom(input: unknown, prior = defaults): Prefs {
     "confirmClose",
     "hiddenFiles",
     "clipboardWrite",
+    "regionFlags",
   ] as const)
     if (typeof input[key] === "boolean") result[key] = input[key]
   if (

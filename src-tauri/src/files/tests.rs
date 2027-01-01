@@ -1369,6 +1369,18 @@ fn sftp_fixture() -> Result<()> {
         fs::remove_dir_all(src)?;
         fs::remove_dir_all(dst)?;
     }
+    let doc_path = remote.path.join("notes.txt");
+    fs::write(&doc_path, "原文\r\n")?;
+    let read_doc = || transfer::document::read(&remote, &doc_path, &remote.entry(&doc_path)?);
+    let original = read_doc()?;
+    let write_doc =
+        |rev: &str| transfer::document::save(&remote, "notes.txt", rev, "更新\r\n", || Ok(()));
+    fs::write(&doc_path, "变化\r\n")?;
+    assert!(write_doc(&original.revision).is_err());
+    assert_eq!(fs::read_to_string(&doc_path)?, "变化\r\n");
+    write_doc(&read_doc()?.revision)?;
+    assert_eq!(read_doc()?.text, "更新\r\n");
+    fs::remove_file(&doc_path)?;
     let protected = remote.path.join("protected");
     fs::write(&protected, "keep")?;
     assert!(remote

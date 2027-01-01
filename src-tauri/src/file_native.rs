@@ -47,19 +47,14 @@ pub fn init() -> TauriPlugin<Wry> {
 }
 
 fn local_path(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path.components().any(|c| c == Component::ParentDir)
-        || !path
+    let valid = path.is_absolute()
+        && path.components().all(|c| c != Component::ParentDir)
+        && path
             .to_str()
-            .is_some_and(|s| !s.chars().any(char::is_control))
-    {
-        return false;
-    }
+            .is_some_and(|s| !s.chars().any(char::is_control));
     #[cfg(windows)]
-    if crate::files::validate_drop(path).is_err() {
-        return false;
-    }
-    true
+    let valid = valid && crate::files::validate_drop(path).is_ok();
+    valid
 }
 
 fn check_paths(paths: &[PathBuf]) -> Result<()> {
@@ -213,9 +208,6 @@ pub enum LocalAction {
 }
 
 fn nonexecutable(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -223,7 +215,7 @@ fn nonexecutable(meta: &fs::Metadata) -> bool {
             return false;
         }
     }
-    true
+    meta.is_file()
 }
 
 fn document(path: &Path, meta: &fs::Metadata) -> bool {

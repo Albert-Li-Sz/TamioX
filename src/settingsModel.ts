@@ -1,7 +1,7 @@
 // Include labels that only appear after an action, without reading rendered
 // text that might include a passphrase, a server address or a local path.
-export function updateSearchKeys(messages: Record<string, string>) {
-  return ["install new version", "Version", "Sparkle", "Release Notes", "Cancel", ...Object.keys(messages)]
+export function updateSearchKeys(messages: string[]) {
+  return ["install new version", "Version", "Sparkle", "Release Notes", "Cancel", ...messages]
 }
 
 const labels: Record<string, string[]> = {

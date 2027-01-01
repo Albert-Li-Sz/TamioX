@@ -1,4 +1,5 @@
 import type { JobEvent } from "./api"
+import { decodeOutput } from "./terminalSession.ts"
 import type { Host, Identity, Snippet } from "./model"
 
 export const parallelism = [1, 2, 4, 8, 16] as const
@@ -239,7 +240,18 @@ export interface BatchResult {
 
 type Start = (request: BatchRequest, onEvent: (event: JobEvent) => void) => () => void
 
-export function runBatch(review: BatchReview, start: Start, update: (rows: BatchResult[]) => void) {
+export function uncertain(row: BatchResult) {
+  return row.ended !== undefined && row.exitCode === undefined &&
+    (row.state === "Failed" || !!row.executed)
+}
+
+export function retryable(rows: BatchResult[]) {
+  return rows.filter(row => row.state === "Failed" && row.exitCode !== undefined && row.exitCode !== 0)
+    .map(row => row.request)
+}
+
+export function runBatch(review: BatchReview, start: Start, update: (rows: BatchResult[], paused: boolean) => void,
+  policy?: { pilot: boolean; threshold: number }) {
   const rows: BatchResult[] = review.requests.map((request) => ({
     request,
     state: "Queued",
@@ -248,17 +260,22 @@ export function runBatch(review: BatchReview, start: Start, update: (rows: Batch
   const active = new Map<BatchResult, () => void>()
   let next = 0
   let stopped = false
-  const publish = () => update(rows.map((row) => ({ ...row })))
+  let paused = false
+  let failures = 0
+  let pilot = policy?.pilot && rows.length > 1
+  let boundary = pilot ? 1 : policy ? Math.min(rows.length, review.concurrency) : rows.length
+  const publish = () => update(rows.map((row) => ({ ...row })), paused)
 
   function pump() {
-    while (!stopped && next < rows.length && active.size < review.concurrency) {
+    if (policy && !active.size && next === boundary && !pilot) boundary = Math.min(rows.length, next + review.concurrency)
+    while (!stopped && !paused && next < boundary && active.size < review.concurrency) {
       const row = rows[next++]
       row.started = performance.now()
       row.state = "Connecting…"
       function receive(event: JobEvent) {
         if (row.ended !== undefined) return
         if (event.type === "data") {
-          row.output.append(Uint8Array.from(atob(event.value), (ch) => ch.charCodeAt(0)))
+          row.output.append(decodeOutput(event.value))
           return
         }
         if (event.type === "ready") {
@@ -275,7 +292,11 @@ export function runBatch(review: BatchReview, start: Start, update: (rows: Batch
             row.error =
               event.value || (row.exitCode === undefined ? "No exit status was received." : undefined)
           }
-          if (!stopped && next < rows.length) queueMicrotask(pump)
+          if (row.state === "Failed" || uncertain(row)) failures++
+          if (!stopped && next < rows.length) {
+            if (pilot || (policy && failures >= policy.threshold)) paused = true
+            queueMicrotask(pump)
+          }
         }
         publish()
       }
@@ -290,7 +311,7 @@ export function runBatch(review: BatchReview, start: Start, update: (rows: Batch
   }
 
   pump()
-  return (host?: string) => {
+  function cancel(host?: string) {
     if (stopped) return
     if (host === undefined) stopped = true
     const cancel: (() => void)[] = []
@@ -310,4 +331,14 @@ export function runBatch(review: BatchReview, start: Start, update: (rows: Batch
     for (const stop of cancel) stop()
     publish()
   }
+  return Object.assign(cancel, {
+    pause() { paused = true; publish() },
+    resume() {
+      if (!paused || stopped || (pilot && rows[0].ended === undefined)) return
+      paused = false
+      pilot = false
+      failures = 0
+      pump()
+    },
+  })
 }

@@ -7,8 +7,8 @@ import { Modal, topDialog } from "./EditorFrame"
 import { checkTransferRecovery, stopTransfersForQuit, transfers } from "./FileTransfers"
 import { activeTransfer } from "./fileQueue"
 import { flushPreferences, getPreferences } from "./preferences"
-import { cancelPlannedUpdate, plannedUpdate, prepareUpdateOnQuit } from "./Updates"
-import { batches, guardUpdate, pending, type NativeWork, type Work } from "./updateGuard"
+import { cancelPlannedUpdate, plannedUpdate, preflightUpdate, prepareUpdateOnQuit } from "./Updates"
+import { batches, guardUpdate, pending, terminalTransfers, type NativeWork, type Work } from "./updateGuard"
 import "./updateWait.css"
 
 type Plan = NonNullable<ReturnType<typeof plannedUpdate>>
@@ -107,14 +107,16 @@ export function useUpdateWait(connections: (forwards: string[]) => Work["connect
         local: ({ mcp, calls, labels, forwards }) => {
           const files = transfers.snapshot().filter(activeTransfer)
           const runs = [...batches.values()]
+          const terminal = [...terminalTransfers.values()]
           return {
-            jobs: new Set([...batches.keys(), ...files.map((job) => job.id), ...calls]),
+            jobs: new Set([...batches.keys(), ...files.map((job) => job.id), ...terminal.map((t) => t.job), ...calls]),
             tasks: [
               ...files.map((job) => t("File transfers") + " · " + job.entry.name),
+              ...terminal.map((item) => "ZMODEM · " + item.direction),
               ...runs.map((run) => t("Batch commands") + " · " + run.title + " × " + run.count),
               ...calls.map((id, i) => "MCP · " + (labels[i] || id.slice(0, 8))),
             ],
-            transfers: files.length,
+            transfers: files.length + terminal.length,
             batches: runs.reduce((n, b) => n + b.count, 0),
             mcp,
             connections: latest.current(forwards),
@@ -129,9 +131,16 @@ export function useUpdateWait(connections: (forwards: string[]) => Work["connect
         }),
         confirm: (work) => new Promise((answer) => set({ plan, prompt: { mode: "confirm", work, answer } })),
         stopping: () => set({ plan, prompt: { mode: "stopping" } }),
-        stop: async () => {
-          for (const batch of batches.values()) batch.stop()
-          await stopTransfersForQuit()
+        preflight: () => preflightUpdate(plan),
+        stop: async (approved) => {
+          for (const [id, batch] of batches) if (approved.jobs.has(id)) batch.stop()
+          await Promise.all([
+            stopTransfersForQuit(),
+            ...[...terminalTransfers].map(async ([id, item]) => {
+              if (approved.jobs.has(item.job))
+                await call("input", { id, transfer: { token: item.token, paths: [] } })
+            }),
+          ])
         },
         pause,
         timeout: Math.max(5000, getPreferences().timeout * 1000),

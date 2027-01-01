@@ -520,6 +520,7 @@ fn turning_categories_off_does_not_publish_secrets_or_remove_cloud_data() -> Res
         servers: true,
         identities: false,
         snippets: false,
+        layouts: false,
         forwards: false,
         known: false,
         activity: false,
@@ -716,7 +717,7 @@ fn encrypted_folder_lifecycle_and_passphrase_rotation() -> Result<()> {
         failure(command(&mut second, &peer, &path, wrong)),
         Issue::Locked
     );
-    assert!(!Profile::load(&peer.snapshot()?)?.enabled());
+    assert!(!Profile::load(peer.snapshot()?.as_ref())?.enabled());
     assert!(peer.snapshot()?.credentials.is_empty());
     assert_eq!(fs::read(&file)?, original);
     command(
@@ -763,7 +764,7 @@ fn encrypted_folder_lifecycle_and_passphrase_rotation() -> Result<()> {
         request(Action::Disable, &path, "", ""),
     )?;
     assert!(second.key.is_none());
-    assert!(!Profile::load(&peer.snapshot()?)?.enabled());
+    assert!(!Profile::load(peer.snapshot()?.as_ref())?.enabled());
     let accidental = request(Action::Enable, &path, file::ABSENT, &phrase);
     assert_eq!(
         failure(command(&mut second, &peer, &path, accidental)),
@@ -1576,5 +1577,39 @@ fn a_shortcut_containing_a_saved_credential_neither_uploads_nor_deletes_the_prio
         assert!(!data.contains(&secret));
         assert!(data.contains("private-binding"));
     }
+    Ok(())
+}
+
+#[test]
+fn synced_workspaces_are_opt_in_and_have_no_local_execution_state() -> Result<()> {
+    let mut document = Document::default();
+    let (mut left, mut right) = (State::default(), State::default());
+    let (mut a, mut b) = (Vault::default(), Vault::default());
+    let host_id = id();
+    a.local.insert("workspaces.v1".into(), json!({"version":1,"saved":[{
+        "key": id(), "name":"work", "active":"private-id", "windows":[
+        {"id":"private-id","tool":"terminal","protocol":"ssh","host": host_id,"tmux":"private-command"},
+        {"id":"two","host":host_id,"protocol":"ssh","tool":"files","remote":"/private-path","local":"private-dir"}],
+        "split":{"first":"private-id","second":"two","stacked":true,"ratio":65}
+    }]}));
+    document.merge(&mut a, &mut left, Kinds::default(), 1)?;
+    assert!(!serde_json::to_string(&document)?.contains("layouts"));
+    let kinds = Kinds {
+        layouts: true,
+        ..Default::default()
+    };
+    document.merge(&mut a, &mut left, kinds, 2)?;
+    assert!(!serde_json::to_string(&document)?.contains("private-"));
+    document.merge(&mut b, &mut right, kinds, 3)?;
+    assert_eq!(right.received.len(), 1);
+    let layout = right.received.values().next().unwrap();
+    assert_eq!(layout["active"], "pane-0");
+    assert_eq!(layout["split"]["ratio"], 65);
+    assert!(!b.local.contains_key("workspaces.v1"));
+    assert!(!document.merge(&mut b, &mut right, kinds, 4)?.upload);
+    a.local.get_mut("workspaces.v1").unwrap()["saved"] = json!([]);
+    document.merge(&mut a, &mut left, kinds, 5)?;
+    document.merge(&mut b, &mut right, kinds, 6)?;
+    assert!(right.received.is_empty());
     Ok(())
 }

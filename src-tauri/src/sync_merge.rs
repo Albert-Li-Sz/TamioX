@@ -60,6 +60,8 @@ pub(super) struct Document {
     logins: Entries<Login>,
     identities: Entries<(Identity, Option<Credential>)>,
     snippets: Entries<Snippet>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    layouts: Entries<Value>,
     forwards: Entries<Route>,
     known: Entries<String>,
     settings: Entries<Value>,
@@ -81,6 +83,8 @@ pub(super) struct State {
     logins: Stamps,
     identities: Stamps,
     snippets: Stamps,
+    layouts: Stamps,
+    pub(super) received: BTreeMap<String, Value>,
     forwards: Stamps,
     known: Stamps,
     settings: Stamps,
@@ -143,6 +147,10 @@ impl State {
         }
         if before.servers != after.servers || before.identities != after.identities {
             self.logins.clear();
+        }
+        if before.layouts != after.layouts {
+            self.layouts.clear();
+            self.received.clear();
         }
         if before.snippets != after.snippets {
             self.snippets.clear();
@@ -645,6 +653,9 @@ impl Document {
                 dirty,
             )?;
         }
+        if kinds.layouts {
+            self.merge_layouts(vault, state, now, dirty)?;
+        }
         if kinds.snippets {
             changes.catalog |= self.merge_snippets(vault, &mut state.snippets, now, dirty)?;
         }
@@ -836,6 +847,46 @@ impl Document {
         }
 
         Ok(changed)
+    }
+
+    fn merge_layouts(
+        &mut self,
+        vault: &Vault,
+        state: &mut State,
+        now: u64,
+        dirty: &mut bool,
+    ) -> Result<()> {
+        let mut outgoing = BTreeMap::new();
+        if let Some(book) = vault.local.get("workspaces.v1") {
+            ensure!(book["version"] == 1, Issue::Unreadable);
+            for item in book["saved"].as_array().context(Issue::Unreadable)? {
+                let key = item["key"].as_str().context(Issue::Unreadable)?;
+                ensure!(uuid::Uuid::parse_str(key).is_ok(), Issue::Unreadable);
+                outgoing.insert(key.to_string(), portable_layout(item)?);
+            }
+        }
+        // Received copies stay in the inbox. Never replace a local name or
+        // make the incoming layout the next auto-restore proposal.
+        for (id, entry) in &self.layouts {
+            ensure!(uuid::Uuid::parse_str(id).is_ok(), Issue::Unreadable);
+            if let Some(value) = &entry.value {
+                ensure!(&portable_layout(value)? == value, Issue::Unreadable);
+            }
+        }
+        let mine: BTreeSet<_> = outgoing.keys().cloned().collect();
+        for (id, item) in &state.received {
+            if self.layouts.contains_key(id) && !mine.contains(id) {
+                outgoing.insert(id.clone(), item.clone());
+            }
+        }
+        reconcile(outgoing, &mut state.layouts, &mut self.layouts, now, dirty)?;
+        state.received = self
+            .layouts
+            .iter()
+            .filter(|(id, _)| !mine.contains(*id))
+            .filter_map(|(id, entry)| Some((id.clone(), entry.value.clone()?)))
+            .collect();
+        Ok(())
     }
 
     fn merge_snippets(
@@ -1402,4 +1453,68 @@ fn sync_activity(vault: &mut Vault, remote: &mut Vec<Step>, dirty: &mut bool) ->
     local.sort_by(|a, b| (a.time, &a.id).cmp(&(b.time, &b.id)));
     crate::agent::retain_recent(local);
     Ok(before != fingerprint(local)?)
+}
+
+// Build a new object with positional IDs. Never serialize local paths, tmux
+// commands, login bindings, account names, shortcuts or trust decisions.
+fn portable_layout(layout: &Value) -> Result<Value> {
+    use serde_json::json;
+    let name = layout["name"].as_str().context(Issue::Unreadable)?;
+    ensure!(
+        !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
+        Issue::Unreadable
+    );
+    let windows = layout["windows"].as_array().context(Issue::Unreadable)?;
+    ensure!(
+        !windows.is_empty() && windows.len() <= 512,
+        Issue::Unreadable
+    );
+    let mut result = vec![];
+    let id = |n| format!("pane-{n}");
+    let map = |value: &Value| windows.iter().position(|w| &w["id"] == value).map(id);
+    for (n, window) in windows.iter().enumerate() {
+        let protocol = window["protocol"].as_str().context(Issue::Unreadable)?;
+        let tool = window["tool"].as_str().context(Issue::Unreadable)?;
+        ensure!(
+            matches!(
+                (tool, protocol),
+                ("monitor", "ssh")
+                    | ("terminal", "ssh" | "telnet" | "serial")
+                    | ("files", "ssh" | "smb" | "ftp" | "nfs" | "webdav")
+                    | ("desktop", "rdp" | "vnc")
+            ),
+            Issue::Unreadable
+        );
+        let mut next = json!({"id":id(n), "tool":tool,"protocol":protocol});
+        if let Some(host) = window["host"].as_str() {
+            ensure!(uuid::Uuid::parse_str(host).is_ok(), Issue::Unreadable);
+            next["host"] = json!(host);
+        } else {
+            ensure!(tool == "terminal", Issue::Unreadable);
+        }
+        if tool == "monitor"
+            && matches!(
+                window["tab"].as_str(),
+                Some("Overview" | "Processes" | "Containers")
+            )
+        {
+            next["tab"] = window["tab"].clone();
+        }
+        result.push(next);
+    }
+    let mut out = json!({"name":name,"windows":result,"active":map(&layout["active"]).unwrap_or_else(|| id(0))});
+    let split = &layout["split"];
+    if let (Some(first), Some(second), Some(ratio)) = (
+        map(&split["first"]),
+        map(&split["second"]),
+        split["ratio"].as_u64(),
+    ) {
+        ensure!(
+            first != second && (20..=80).contains(&ratio),
+            Issue::Unreadable
+        );
+        out["split"] =
+            json!({"first":first,"second":second,"ratio":ratio,"stacked":split["stacked"] == true});
+    }
+    Ok(out)
 }

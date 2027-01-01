@@ -461,12 +461,12 @@ function AuditStep({ record, trace }: { record: AuditRecord; trace?: (r: AuditRe
 
 // A grant history follows events chronologically, even when calls reuse a task name.
 function AuditLog({ records, trace }: { records: AuditRecord[]; trace?: (r: AuditRecord) => void }) {
+  const [timeline, setTimeline] = useState<string>()
   const groups = new Map<string, AuditRecord[]>()
   for (const r of records) {
     const key = JSON.stringify([
       r.device,
       r.client,
-      r.tool,
       r.source,
       r.conversationId || r.conversationTitle,
       r.restored,
@@ -508,6 +508,18 @@ function AuditLog({ records, trace }: { records: AuditRecord[]; trace?: (r: Audi
                 )}
               </small>
             </div>
+            {trace && first.taskId && <button className="accent" onClick={() => setTimeline(key)}>
+              <History /> {t("Task timeline")} · {steps.length}
+            </button>}
+            {timeline === key && <Modal wide title={t("Task timeline")} close={() => setTimeline(undefined)}>
+              <div className="sheetBody auditLog">
+                <p>{t("Read-only. Only loaded records for this server and filter are shown. Unrecorded changes cannot be verified.")}</p>
+                {[...steps].sort((a,b) => a.time - b.time).map((r, i) => <section key={r.id}>
+                  <strong>{i + 1} · {date(r.time)} · {r.tool}</strong>
+                  <AuditStep record={r} />
+                </section>)}
+              </div>
+            </Modal>}
             {steps.map((r) => (
               <AuditStep key={r.id} record={r} trace={trace} />
             ))}

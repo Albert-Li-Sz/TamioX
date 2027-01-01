@@ -1,3 +1,4 @@
+import { sample as collectSample } from "./HistoryPanel"
 import { memo, useEffect, useEffectEvent, useState, useLayoutEffect, useMemo, useRef } from "react"
 import {
   Activity as ActivityIcon,
@@ -91,6 +92,7 @@ export function useMetrics(
       if (!reading.error && reading.time != null) {
         const history = previous?.signature === watch.signature ? previous.reading.history : undefined
         reading.history = recordTrend(history ?? [], reading, reading.time)
+        collectSample(id, reading)
       }
       samples.current.set(id, { reading, signature: watch.signature })
       if (updateTimer.current !== undefined) return

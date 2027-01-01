@@ -1,3 +1,5 @@
+import { Comparison } from "./FileReview"
+import { Environment } from "./Environment"
 import {
   useCallback,
   useEffect,
@@ -90,7 +92,7 @@ function TransferPrompt({
         <div className="fb-target">
           <Folder />{" "}
           <bdi>
-            {title} · {target.path}
+            {title} <Environment id={target.host ?? undefined}/> · {target.path}
           </bdi>
         </div>
         <p>
@@ -251,6 +253,7 @@ export function Files(props: FilesProps) {
     [routedHosts, known, identities],
   )
   const latest = useRef(targets)
+  const [comparing, compare] = useState(false)
   const [views, setViews] = useState<PaneView[]>([{ host: null }, { host }])
   const [prompt, ask] = useState<Prompt>()
   const [error, setError] = useState("")
@@ -267,7 +270,10 @@ export function Files(props: FilesProps) {
   const request = useRef(0)
   const pending = useRef<FileLocation[] | undefined>(undefined)
   const report = useCallback((e: unknown) => setError(String(e)), [])
+  const notifyFolder = useRef(props.onFolder)
+  notifyFolder.current = props.onFolder
   const viewChanged = useCallback((index: number, view: PaneView) => {
+    if (view.folder) notifyFolder.current?.(index, view.folder.host === (index ? host : null) ? view.folder.path : "")
     setViews((prev) => prev.map((value, i) => (index === i ? view : value)))
   }, [])
   const stopDrag = useCallback(() => {
@@ -536,6 +542,11 @@ export function Files(props: FilesProps) {
   )
   return (
     <section className="fb-files" aria-label={t("Files")}>
+      {comparing && peers[0] && peers[1] && views[0].listing && views[1].listing &&
+        <Comparison left={{ folder: peers[0], listing: views[0].listing, title: folderTitle(hosts, peers[0].host) }}
+          right={{ folder: peers[1], listing: views[1].listing, title: folderTitle(hosts, peers[1].host) }}
+          close={() => compare(false)}
+          copy={(sources, to) => { compare(false); void prepare({ sources, to }) }} />}
       <div
         className="fb-panes"
         ref={panes}
@@ -557,6 +568,7 @@ export function Files(props: FilesProps) {
             index={index}
             focus={index === arrivalPane(host, views)}
             peer={peers[1 - index]}
+            compare={peers[0] && peers[1] && !sameFolder(peers[0], peers[1]) ? () => compare(true) : undefined}
             follow={active && (index === 1 || views[1].host !== host) ? directories?.[host] : undefined}
             viewChanged={viewChanged}
             prepare={prepare}

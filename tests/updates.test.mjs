@@ -15,7 +15,6 @@ function fixture(preferences = {}, overrides = {}) {
   const release = {
     version: "0.10.0",
     signed: false,
-    canInstallOnQuit: false,
     notes: "Synthetic test release",
     packages: ["deb", "appimage"].map((format) => ({
       format,
@@ -57,7 +56,7 @@ function fixture(preferences = {}, overrides = {}) {
   }
 }
 
-test("fresh release installs check daily by default but never download without consent", async () => {
+test("fresh release installs check every 12 hours by default but never download without consent", async () => {
   for (const saved of [null, {}]) {
     const { center, calls } = fixture(saved)
     await center.check(true)
@@ -88,7 +87,7 @@ test("background checks respect opt-out and require an eligible build", async ()
   assert.deepEqual(dev.calls, ["check"])
 })
 
-test("only check once per day across restarts, keeping a hint but no executable data", async () => {
+test("only check once per 12 hours across restarts, keeping a hint but no executable data", async () => {
   const { center, calls, restart, advance, disk } = fixture({ checks: true })
   await Promise.all([center.check(true), center.check(true)])
   assert.deepEqual(calls, ["check"])
@@ -99,7 +98,7 @@ test("only check once per day across restarts, keeping a hint but no executable 
   await resumed.open(false)
   await resumed.download()
   assert.equal(resumed.snapshot().release, null)
-  advance(86_399_999)
+  advance(43_199_999)
   await resumed.check(true)
   assert.deepEqual(calls, ["check"])
   advance(1)
@@ -289,19 +288,75 @@ test("relative check times cover recent and older dates in both languages", () =
 })
 
 function macRelease() {
-  const state = fixture()
-  const [dmg] = state.release.packages
-  Object.assign(dmg, { name: "package.dmg", format: "dmg", ready: true })
-  Object.assign(state.release, { packages: [dmg], signed: true, canInstallOnQuit: true })
+  const state = installer()
+  const [archive, dmg] = state.release.packages
+  Object.assign(archive, { name: "package.tar.gz", format: "tar.gz", ready: true })
+  Object.assign(dmg, { name: "package.dmg", format: "dmg", ready: true, canInstall: false })
   return state
 }
 
+test("switching between a Mac archive and a manual DMG never opens an archive or installs a DMG", async () => {
+  const { center, calls, restart } = macRelease()
+  await center.check()
+  assert.equal(canApply(center.snapshot()), true)
+  await center.open(false)
+  center.choose("dmg")
+  assert.equal(canApply(center.snapshot()), false)
+  await center.open(false)
+  assert.equal(restart().snapshot().prefs.format, "dmg")
+  center.choose("tar.gz")
+  assert.equal(canApply(center.snapshot()), true)
+  assert.deepEqual(calls, ["check", "open package.dmg false"])
+})
+
+test("skip survives restart, stops background work and can be undone from a manual check", async () => {
+  const { center, restart, calls, advance, release } = installer({ method: "quit", autoApply: true })
+  await center.showDialog(true)
+  center.skipVersion()
+  assert.equal(center.snapshot().dialog, false)
+  center.setDownloads(true)
+  advance(43_200_000)
+  const resumed = restart()
+  await resumed.check(true)
+  assert.equal(reminderPending(resumed.snapshot()), true)
+  await resumed.showDialog(true)
+  assert.equal(resumed.snapshot().release.version, release.version)
+  assert.deepEqual(calls, ["check", "check", "check"])
+  resumed.skipVersion()
+  assert.equal(reminderPending(resumed.snapshot()), false)
+  resumed.skipVersion()
+  release.version = "0.10.1"
+  await resumed.check()
+  assert.equal(reminderPending(resumed.snapshot()), false)
+  assert.equal(resumed.plannedUpdate().version, release.version)
+})
+
+test("changing channels refreshes metadata without inheriting automatic installation consent", async () => {
+  const { center, restart, backend, release, disk } = installer({ method: "restart", autoApply: true })
+  const channels = []
+  backend.check = async (preview) => {
+    channels.push(preview)
+    return { ...release, version: preview ? "0.11.0-beta.1" : "0.10.0" }
+  }
+  await center.check()
+  await center.setPreview(true)
+  assert.equal(disk().autoApply, false)
+  assert.equal(center.snapshot().release.version, "0.11.0-beta.1")
+  center.skipVersion()
+  const resumed = restart()
+  await resumed.check()
+  assert.equal(reminderPending(resumed.snapshot()), true)
+  await resumed.setPreview(false)
+  assert.equal(reminderPending(resumed.snapshot()), false)
+  assert.deepEqual(channels, [false, true, true, false])
+})
+
 test("quit installs only a ready, signed Mac update after a separate one-time choice", async () => {
-  for (const invalid of [{ signed: false }, { canInstallOnQuit: false }, { packages: [] }]) {
+  for (const invalid of [{ signed: false }, { packages: [{ format: "dmg", ready: true, canInstall: true }] }, { packages: [] }]) {
     const { center, calls, release } = macRelease()
     Object.assign(release, invalid)
     await center.check()
-    center.setInstallOnQuit(true)
+    center.apply("quit")
     await center.prepareQuit()
     assert.deepEqual(calls, ["check"])
   }
@@ -309,17 +364,31 @@ test("quit installs only a ready, signed Mac update after a separate one-time ch
   await center.check()
   await center.prepareQuit()
   assert.deepEqual(calls, ["check"])
-  center.setInstallOnQuit(true)
+  center.apply("quit")
   assert.equal(disk().installOnQuit, undefined)
   await center.prepareQuit()
   await center.prepareQuit()
-  assert.deepEqual(calls, ["check", "install package.dmg"])
+  assert.deepEqual(calls, ["check", "install package.tar.gz"])
+})
+
+test("preflight checks the approved package again after a slow disk check", async () => {
+  const { center, backend, calls, release } = macRelease()
+  await center.check()
+  center.apply("quit")
+  backend.preflight = async (name, hash) => {
+    assert.equal(name, "package.tar.gz")
+    assert.equal(hash, release.packages[0].sha256)
+    release.packages[0].sha256 = "2".repeat(64)
+  }
+  await assert.rejects(center.preflight(center.plannedUpdate()), /Check for updates again/)
+  assert.match(center.snapshot().error, /Check for updates again/)
+  assert.deepEqual(calls, ["check"])
 })
 
 test("refresh cannot transfer installation consent to a changed update", async () => {
   const { center, calls, release, backend } = macRelease()
   await center.check()
-  center.setInstallOnQuit(true)
+  center.apply("quit")
   backend.check = async () => ({
     ...release, packages: [{ ...release.packages[0], sha256: "1".repeat(64) }],
   })
@@ -332,7 +401,7 @@ test("refresh cannot transfer installation consent to a changed update", async (
 test("failed installation reports the error and permits quitting again without retrying", async () => {
   const { center, backend } = macRelease()
   await center.check()
-  center.setInstallOnQuit(true)
+  center.apply("quit")
   backend.installOnQuit = async () => { throw new Error("changed") }
   await assert.rejects(center.prepareQuit(), /changed/)
   assert.match(center.snapshot().error, /changed/)
@@ -471,12 +540,12 @@ test("deferral suppresses the sidebar for one day without repeatedly hiding the 
 })
 
 test("automatic restart requires a capable build and package, a verified manifest, and a live handler", async () => {
-  for (const variant of ["dev", "unavailable", "manual", "unsigned", "dmg", "noHandler", "ok"]) {
+  for (const variant of ["dev", "unavailable", "manual", "unsigned", "dmg", "tar.gz", "noHandler", "ok"]) {
     const { center, backend, release, calls } = installer({ method: "restart", autoApply: true })
     const item = release.packages[0]
     if (variant === "unsigned") release.signed = false
     if (variant === "manual") item.canInstall = false
-    if (variant === "dmg") item.format = "dmg"
+    if (variant === "dmg" || variant === "tar.gz") item.format = variant
     if (variant === "dev" || variant === "unavailable") {
       backend.status = async () => ({
         current: "0.9.9", automatic: variant !== "dev", canInstall: variant !== "unavailable", release: null,
@@ -485,7 +554,7 @@ test("automatic restart requires a capable build and package, a verified manifes
     if (variant !== "noHandler") center.onRestart(() => calls.push("coordinating"))
     await center.check()
     await center.download()
-    const installable = variant === "ok" || variant === "dmg"
+    const installable = variant === "ok" || variant === "tar.gz"
     assert.equal(calls.includes("coordinating"), installable, variant)
     assert.equal(!!center.plannedUpdate(), installable, variant)
     if (variant === "noHandler") assert.match(center.snapshot().error, /not ready to restart/)

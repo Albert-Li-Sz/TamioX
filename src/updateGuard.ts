@@ -2,6 +2,23 @@
 // it until the last end event, including after its results window closes.
 export const batches = new Map<symbol, { title: string; count: number; stop: () => void }>()
 
+// Terminal transfers run on the SSH channel, outside the file panel's queue.
+// Track each offer separately so approving one cannot stop the next one.
+export const terminalTransfers = new Map<string, {
+  job: symbol
+  token: string
+  direction: "rz" | "sz"
+}>()
+
+export function noteTerminalTransfer(id: string, event?: { token: string; phase: string; upload: boolean }) {
+  const prior = terminalTransfers.get(id)
+  if (!event || (event.phase !== "choose" && event.phase !== "progress")) {
+    if (!event || prior?.token === event.token) terminalTransfers.delete(id)
+  } else if (prior?.token !== event.token) {
+    terminalTransfers.set(id, { job: Symbol(), token: event.token, direction: event.upload ? "rz" : "sz" })
+  }
+}
+
 export type Work = {
   jobs: Set<string | symbol>
   tasks: string[]
@@ -20,7 +37,8 @@ type Hooks = {
   local: (native: NativeWork) => Work
   wait: (work: Work) => Promise<"wait" | "cancel" | "force">
   confirm: (work: Work) => Promise<boolean>
-  stop: () => Promise<void>
+  preflight: () => Promise<void>
+  stop: (approved: Work) => Promise<void>
   finish: () => Promise<void>
   pause: () => Promise<void>
   stopping: () => void
@@ -47,6 +65,11 @@ export async function guardUpdate(hooks: Hooks) {
       if ((work.connections.length || force) && !(await hooks.confirm(work))) break
       if (!hooks.valid()) break
 
+      // Check the package and destination before cancelling any user work.
+      hooks.stopping()
+      await hooks.preflight()
+      if (!hooks.valid()) break
+
       // The operator may have been reviewing the prompt for a while. Do
       // not stop new work or close newly opened connections on that consent.
       const changed = (next: Work) =>
@@ -55,7 +78,6 @@ export async function guardUpdate(hooks: Hooks) {
         next.connections.some((c) => !work.connections.some((prior) => prior.id === c.id))
       if (changed(hooks.local(await hooks.inspect("check")))) continue
       if (!hooks.valid()) break
-      hooks.stopping()
       reserved = true
       const held = await hooks.inspect(force ? "force" : "hold", force ? snapshot.calls : undefined)
       if (!held.held || changed(hooks.local(held))) {
@@ -65,7 +87,7 @@ export async function guardUpdate(hooks: Hooks) {
       }
       if (!hooks.valid()) break
       if (force) {
-        await hooks.stop()
+        await hooks.stop(work)
         const deadline = Date.now() + hooks.timeout
         while (pending(hooks.local(await hooks.inspect("check")))) {
           if (Date.now() >= deadline) throw new Error("Tasks are still stopping. Try the update again when they finish.")

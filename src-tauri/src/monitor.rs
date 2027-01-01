@@ -23,7 +23,7 @@ pub(crate) use operations::check_slow_stats;
 use operations::{valid_container, valid_start};
 #[cfg(test)]
 use sampling::parse_metrics;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use sampling::SAMPLE;
 pub(crate) use sampling::{metrics, physical};
 use sampling::{number, Sampler};

@@ -4,23 +4,29 @@ import { openUrl as launch } from "@tauri-apps/plugin-opener"
 import { empty, type Catalog } from "./model"
 import { translateSshDiagnostic } from "./sshDiagnostics"
 import { measurePerformance } from "./performance"
-import zh from "./zh.json"
 export const desktop = isTauri()
-const dictionaries = import.meta.glob<Record<string, string>>("./i18n/*.json", {
-  eager: true,
-  import: "default",
-})
-const translations: Record<string, string> = Object.assign(
-  Object.create(null),
-  zh,
-  ...Object.values(dictionaries),
-)
-export let language: "zh" | "en"
-export function applyLanguage(pref: string | null) {
-  language = pref === "en" || pref === "zh" ? pref : navigator.language.startsWith("zh") ? "zh" : "en"
-  document.documentElement.lang = language === "zh" ? "zh-CN" : "en"
+let translations: Record<string, string> = Object.create(null)
+let chinese: Promise<typeof import("./translations")> | undefined
+let languageVersion = 0
+export let language: "zh" | "en" = "en"
+
+// The language changes once its dictionaries are ready, so the interface never
+// shows untranslated keys. Callers repaint when the returned promise resolves.
+export async function applyLanguage(pref: string | null) {
+  const next = pref === "en" || pref === "zh" ? pref : navigator.language.startsWith("zh") ? "zh" : "en"
+  const version = ++languageVersion
+  if (next === "zh") {
+    chinese ??= import("./translations").catch((error) => {
+      chinese = undefined
+      throw error
+    })
+    translations = (await chinese).default
+  }
+  // A newer choice may have arrived while the dictionaries were loading.
+  if (version !== languageVersion) return
+  language = next
+  document.documentElement.lang = next === "zh" ? "zh-CN" : "en"
 }
-applyLanguage(localStorage.getItem("language"))
 export const t = (s: string) =>
   language === "zh" ? (translations[s] ?? translateSshDiagnostic(s, translations)) : s
 export interface TerminalTransfer {

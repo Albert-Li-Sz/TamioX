@@ -1,0 +1,42 @@
+.prompt.workbench[open] {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+}
+.workbench .sheetBody {
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px;
+}
+.workbench .wbList { display: block; padding: 8px; }
+.wbList button, .wbSearch, .wbLine {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.wbStack { display: grid; gap: 12px; grid-template-columns: minmax(0,1fr); }
+.wbSearch { margin: 12px 20px 4px; }
+.wbLine input:not([type=checkbox],[type=color]), .wbLine select, .wbSearch input { flex: 1; min-width: 0; }
+.wbLine input[type=color] { width: 36px; padding: 2px; }
+.wbList button, .wbChoice { width: 100%; padding: 8px 12px; border-radius: 8px; text-align: left; cursor: pointer; }
+.wbChoice:hover, .wbList button:hover { background: var(--hover); }
+.wbList button[aria-selected=true] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.workbench bdi { overflow-wrap: anywhere; text-align: left; flex: 1; }
+.workbench small { color: var(--secondary); }
+.workbench footer { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.envMark {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 4px;
+  padding-inline: 4px;
+  max-width: 12em;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  color: inherit;
+}
+.envMark i { flex: none; width: 8px; height: 8px; border-radius: 50%; }

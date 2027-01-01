@@ -254,6 +254,43 @@ fn install_deb(item: &Package, path: &Path, version: &str) -> Result<InstallStat
     Ok(deb_result(status.code(), installed_version(version)))
 }
 
+pub(super) fn preflight(item: &Package, path: &Path, version: &str) -> Result<()> {
+    let exe = env::current_exe()?;
+    match item.format {
+        Format::AppImage => {
+            let image = Image::running(&exe)?;
+            image_header(&mut Package::open_file(path)?)?;
+            maintenance::writable(
+                image.path.parent().ok_or_else(|| anyhow!(MANUAL))?,
+                item.size,
+            )
+        }
+        Format::Deb if installed_package(&exe) => {
+            let file = path.to_str().ok_or_else(|| anyhow!(STORAGE))?;
+            ensure!(
+                query(
+                    DEB,
+                    &[
+                        "--show",
+                        "--showformat=${Package} ${Version} ${Architecture}",
+                        file
+                    ],
+                    &package_id(version)
+                ),
+                maintenance::SYSTEM
+            );
+            let size = Command::new(DEB)
+                .args(["--field", file, "Installed-Size"])
+                .output()?;
+            ensure!(size.status.success(), maintenance::SYSTEM);
+            let kib = std::str::from_utf8(&size.stdout)?.trim().parse::<u64>()?;
+            maintenance::writable(Path::new("/tmp"), item.size)?;
+            maintenance::space(Path::new("/usr"), kib.saturating_mul(1024))
+        }
+        _ => anyhow::bail!(MANUAL),
+    }
+}
+
 pub(super) fn supported(format: Format) -> bool {
     let Ok(exe) = env::current_exe() else {
         return false;

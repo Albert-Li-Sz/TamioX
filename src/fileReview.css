@@ -1,0 +1,18 @@
+.remoteText .sheetBody { gap: 8px; overflow-wrap: anywhere; }
+.remoteText .wbLine bdi { flex: 1; min-width: 0; }
+.remoteText textarea, .remoteText pre {
+  display: block;
+  width: 100%;
+  margin: 0;
+  min-height: min(440px, 46vh);
+  padding: 12px;
+  white-space: pre;
+  overflow: auto;
+  font: 13px/1.55 ui-monospace, monospace;
+  tab-size: 4;
+  background: var(--sunken);
+  color: var(--ink);
+}
+.remoteText del, .remoteText ins { display: block; min-width: max-content; text-decoration: none; }
+.remoteText del { background: color-mix(in srgb, var(--danger) 15%, transparent); }
+.remoteText ins { background: color-mix(in srgb, #249976 18%, transparent); }

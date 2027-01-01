@@ -4,7 +4,6 @@ use crate::{
     store::{Auth, Catalog, Credential, Identity, Vault},
     Reply,
 };
-use aes_gcm::aead::OsRng;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use openssl::{
@@ -15,6 +14,7 @@ use openssl::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 use ssh_key::{
     public::{EcdsaPublicKey, Ed25519PublicKey, KeyData, RsaPublicKey},
     Algorithm, Kdf, LineEnding, Mpint, PrivateKey, PublicKey,
@@ -79,7 +79,12 @@ fn check_comment(comment: &str) -> bool {
 fn public_line(key: &PublicKey) -> Result<String> {
     // An extra line in a comment could install another key when copied to authorized_keys.
     ensure!(
-        !key.key_data().is_other() && check_comment(key.comment()),
+        !key.key_data().is_other()
+            && check_comment(
+                key.comment()
+                    .as_str()
+                    .map_err(|_| anyhow!(INVALID_PUBLIC))?
+            ),
         INVALID_PUBLIC
     );
     let line = key.to_openssh().map_err(|_| anyhow!(INVALID_PUBLIC))?;
@@ -203,7 +208,7 @@ impl KeyInfo {
             public_key: public_line(key)?,
             fingerprint: fingerprint(&key.to_bytes()?),
             algorithm: key.algorithm().to_string(),
-            comment: key.comment().to_owned(),
+            comment: key.comment().as_str()?.to_owned(),
         })
     }
 }
@@ -215,12 +220,12 @@ pub(crate) fn generate_ed25519(passphrase: String) -> Result<(Credential, String
         passphrase,
     };
     ensure!(!secret.passphrase.contains('\0'), INVALID_PRIVATE);
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let public = public_line(key.public_key())?;
     let key = if secret.passphrase.is_empty() {
         key
     } else {
-        key.encrypt(&mut OsRng, secret.passphrase.as_bytes())?
+        key.encrypt(&mut SysRng, secret.passphrase.as_bytes())?
     };
     secret.value = std::mem::take(&mut *key.to_openssh(LineEnding::LF)?);
     Ok((secret, public))
@@ -324,7 +329,7 @@ pub(crate) fn resolve_draft(secret: &mut Credential) -> Result<bool> {
     ensure!(!secret.passphrase.contains('\0'), INVALID_PRIVATE);
     secret.value = if generated && !secret.passphrase.is_empty() {
         let key = PrivateKey::from_openssh(&draft.value)?;
-        let encrypted = key.encrypt(&mut OsRng, secret.passphrase.as_bytes())?;
+        let encrypted = key.encrypt(&mut SysRng, secret.passphrase.as_bytes())?;
         std::mem::take(&mut *encrypted.to_openssh(LineEnding::LF)?)
     } else {
         std::mem::take(&mut draft.value)
@@ -350,10 +355,10 @@ fn pem_public(secret: &Credential) -> Result<PublicKey> {
         Id::RSA => {
             let rsa = key.rsa()?;
             ensure!(rsa.check_key()?, INVALID_PRIVATE);
-            KeyData::Rsa(RsaPublicKey {
-                e: Mpint::from_positive_bytes(&rsa.e().to_vec())?,
-                n: Mpint::from_positive_bytes(&rsa.n().to_vec())?,
-            })
+            KeyData::Rsa(RsaPublicKey::new(
+                Mpint::from_bytes(&rsa.e().to_vec())?,
+                Mpint::from_bytes(&rsa.n().to_vec())?,
+            )?)
         }
         Id::EC => {
             let ec = key.ec_key()?;
@@ -523,7 +528,7 @@ pub(crate) async fn inspect_private_key(
     blocking(move || {
         if identity_id.is_some() || host_id.is_some() {
             return saved_public(
-                &snapshot(&app)?,
+                snapshot(&app)?.as_ref(),
                 identity_id.as_deref(),
                 host_id.as_deref(),
                 secret,

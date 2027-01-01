@@ -114,6 +114,24 @@ fn installed_image(exe: &Path, expected: &str) -> Result<File> {
     Ok(image)
 }
 
+pub(super) fn preflight(item: &Package, path: &Path, _: &str) -> Result<()> {
+    ensure!(
+        item.format == Format::Msi && windows_version::OsVersion::current().major >= 10,
+        maintenance::SYSTEM
+    );
+    let exe = std::env::current_exe()?;
+    let bytes = installed_image(&exe, env!("CARGO_PKG_VERSION"))?
+        .metadata()?
+        .len();
+    // Windows Installer may elevate. Test the writable helper location, not
+    // the current user's right to replace files in Program Files directly.
+    maintenance::writable(path.parent().ok_or_else(|| anyhow!(STORAGE))?, bytes)?;
+    maintenance::space(
+        exe.parent().ok_or_else(|| anyhow!(MANUAL))?,
+        item.size.saturating_add(bytes),
+    )
+}
+
 pub(super) fn supported(format: Format) -> bool {
     format == Format::Msi
         && std::env::current_exe()

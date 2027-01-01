@@ -1,3 +1,4 @@
+import { RemoteText } from "./FileReview"
 import {
   Fragment,
   useCallback,
@@ -81,6 +82,8 @@ import {
 } from "./FileTransfers"
 
 export type FilesProps = {
+  start?: { local?: string; remote?: string }
+  onFolder?: (index: number, path: string) => void
   host: string
   protocol?: Protocol
   hosts: Host[]
@@ -91,7 +94,7 @@ export type FilesProps = {
   openTerminal: (host: Host, path: string, account?: string) => void
   directories?: Record<string, TerminalDirectory>
 }
-export type PaneView = { host?: string | null; folder?: FileLocation }
+export type PaneView = { host?: string | null; folder?: FileLocation; listing?: Listing }
 export type TransferIntent =
   | {
       sources: FileSource[]
@@ -107,6 +110,7 @@ type Props = FilesProps & {
   focus: boolean
   targets: VerifiedTargets
   abortTransfer: () => void
+  compare?: () => void
   peer?: FileLocation
   follow?: TerminalDirectory
   viewChanged: (index: number, view: PaneView) => void
@@ -173,9 +177,9 @@ export function FilePane(props: Props) {
   const table = useTableLayout()
   const [generation, restart] = useState(0)
   const [connection, setConnection] = useState<FileLocation | undefined>(() => {
-    if (!index) return { host: null, path: "" }
+    if (!index) return { host: null, path: props.start?.local || "" }
     const binding = targets.get(host)
-    return binding ? { host, path: startPath(host), binding, protocol: binding.protocol ?? "ssh" } : undefined
+    return binding ? { host, path: props.start?.remote || startPath(host), binding, protocol: binding.protocol ?? "ssh" } : undefined
   })
   const [warning, setWarning] = useState(index && !connection ? serverChanged : "")
   const [approved, setApproved] = useState<{
@@ -294,6 +298,7 @@ function FileBrowser({
   directories,
   index,
   peer,
+  compare,
   follow,
   viewChanged,
   prepare,
@@ -314,6 +319,7 @@ function FileBrowser({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(warning ?? "")
   const [menu, setMenu] = useState<MenuPosition>()
+  const [documentFile, editDocument] = useState<{ folder: FileLocation; entry: FileEntry }>()
   const [edit, setEdit] = useState<FileEdit>()
   const [dirty, setDirty] = useState(false)
   const paneId = useId()
@@ -431,8 +437,8 @@ function FileBrowser({
     }
   }, [view?.folder?.binding?.session, view?.folder?.binding?.account, targets, reject])
   useLayoutEffect(() => {
-    viewChanged(index, { host: source, folder: busy ? undefined : folder })
-  }, [viewChanged, index, source, folder, busy])
+    viewChanged(index, { host: source, folder: busy ? undefined : folder, listing })
+  }, [viewChanged, index, source, folder, listing, busy])
   useLayoutEffect(() => {
     if (trail.current) trail.current.scrollLeft = trail.current.scrollWidth
   }, [folder, active])
@@ -488,6 +494,7 @@ function FileBrowser({
     if (!folder || item?.link || item?.unavailable) return
     if (!item && listing?.parent) goto(listing.parent)
     else if (item?.dir) goto(child(folder, item.name))
+    else if (item && folder.host && (folder.protocol ?? "ssh") === "ssh") editDocument({ folder, entry: item })
     else if (item && folder.host === null) void openLocal(child(folder, item.name)).catch(report)
   }
   function request(action: FileEdit["action"], clicked?: FileEntry) {
@@ -546,7 +553,10 @@ function FileBrowser({
       items.push({ label: t(key), icon, run, ...extra })
     }
     if (item && !item.link && (item.dir || !source)) add("Open", <FolderOpen />, () => open(item))
+    if (folder?.host && (folder.protocol ?? "ssh") === "ssh" && item && !item.dir && !item.link)
+      add("Edit text…", <Pencil />, () => open(item))
     if (folder && !item) {
+      if (compare) add("Compare folders", <FolderOpen />, compare)
       add("New Folder…", <FolderPlus />, () => request("mkdir"))
       if (source) {
         if (navigator.platform.startsWith("Mac"))
@@ -609,6 +619,10 @@ function FileBrowser({
       data-hover={!!folder && highlight === folder.path}
       aria-label={title}
     >
+      {documentFile && <RemoteText {...documentFile} close={saved => {
+        if (saved) { refreshFolder(documentFile.folder); setDirty(true) }
+        editDocument(undefined)
+      }}/>}
       <div className="fb-head">
         <span className="fb-source-icon">{source === null ? <Laptop /> : <Server />}</span>
         <div className="fb-source" title={title}>

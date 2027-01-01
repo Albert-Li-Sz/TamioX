@@ -95,12 +95,9 @@ fn requires_a_newer_stable_semantic_version() {
         data.tag_name = tag.to_owned();
         assert!(select(data, "macos", "aarch64", false).is_err());
     }
-    for draft in [true, false] {
-        let mut data = latest();
-        data.draft = draft;
-        data.prerelease = !draft;
-        assert!(select(data, "windows", "x86_64", false).is_err());
-    }
+    let mut data = latest();
+    data.draft = true;
+    assert!(select(data, "windows", "x86_64", false).is_err());
 }
 
 #[test]
@@ -253,7 +250,6 @@ fn pinned_builds_never_fall_back_to_api_hashes_or_unsigned_checksums() {
     }
     let update = select(latest(), "macos", "aarch64", false).unwrap();
     assert!(!update.signed);
-    assert!(!update.can_install_on_quit);
 }
 
 #[test]
@@ -432,4 +428,178 @@ fn a_replaced_update_cache_is_never_an_installation_source() {
         assert!(!private_cache(&link));
     }
     assert!(private_cache(&cache));
+}
+
+const ARCHIVE: &str = "TamioX_0.10.0_aarch64.tar.gz";
+
+#[test]
+fn mac_archive_is_preferred_only_with_a_signed_matching_manifest() {
+    let signing = PKey::generate_ed25519().unwrap();
+    let key = STANDARD.encode(signing.public_key_to_der().unwrap());
+    let entry = |name: &str| {
+        serde_json::json!({
+            "name": name, "size": DATA.len(), "sha256": hex(&Sha256::digest(DATA)),
+        })
+    };
+    let valid = serde_json::json!({
+        "id": IDENTIFIER, "version": "0.10.0", "files": [entry(ARCHIVE), entry(DMG)],
+    });
+    let check = |value: serde_json::Value, corrupt: bool| {
+        let mut release = latest();
+        let json = serde_json::to_vec(&value).unwrap();
+        let mut signature = openssl::sign::Signer::new_without_digest(&signing)
+            .unwrap()
+            .sign_oneshot_to_vec(&json)
+            .unwrap();
+        if corrupt {
+            signature[0] ^= 1;
+        }
+        release.assets.extend([
+            file(ARCHIVE, DATA),
+            file("latest.json", &json),
+            file("latest.json.sig", &signature),
+        ]);
+        select_release(
+            release,
+            &Version::new(0, 9, 0),
+            packages("macos", "aarch64", false),
+            Some(&key),
+            |url| {
+                Ok(if url.ends_with(".sig") {
+                    signature.clone()
+                } else {
+                    json.clone()
+                })
+            },
+        )
+    };
+    let mut update = check(valid.clone(), false).unwrap().unwrap();
+    assert_eq!(
+        update
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        [ARCHIVE, DMG]
+    );
+    assert!(update.signed);
+    update.packages[0].ready = true;
+    assert!(update.verified_selection(ARCHIVE, None, Some(&key)).is_ok());
+    update.packages[0].size += 1;
+    assert!(update
+        .verified_selection(ARCHIVE, None, Some(&key))
+        .is_err());
+    assert!(check(valid.clone(), true).is_err());
+    for change in 0..6 {
+        let mut bad = valid.clone();
+        match change {
+            0 => bad["id"] = "another.app".into(),
+            1 => bad["version"] = "0.9.9".into(),
+            2 => bad["files"][0]["name"] = "TamioX_0.10.0_x64.tar.gz".into(),
+            3 => bad["files"][0]["size"] = 1.into(),
+            4 => bad["files"][0]["sha256"] = "a".repeat(64).into(),
+            _ => bad["files"][1] = entry(ARCHIVE),
+        }
+        assert!(check(bad, false).is_err());
+    }
+    let mut unpinned = latest();
+    unpinned.assets.push(file(ARCHIVE, DATA));
+    let manual = select(unpinned, "macos", "aarch64", false).unwrap();
+    assert_eq!(manual.packages.len(), 1);
+    assert_eq!(manual.packages[0].name, DMG);
+}
+
+#[test]
+fn stable_never_tracks_prereleases_and_preview_does_not_downgrade() {
+    let release = |tag: &str, pre: bool, draft: bool| {
+        serde_json::json!({
+            "tag_name":tag, "draft":draft, "prerelease":pre, "assets":[],
+        })
+    };
+    let beta = release("v0.11.0-beta.2", true, false);
+    assert!(channel_release(&serde_json::to_vec(&beta).unwrap(), false).is_err());
+    let mut list = vec![
+        release("v0.10.0", false, false),
+        beta,
+        release("v0.11.0-beta.10", true, false),
+        release("v0.12.0", false, true),
+        release("nightly", true, false),
+    ];
+    let choose = |list: &[_]| channel_release(&serde_json::to_vec(list).unwrap(), true).unwrap();
+    assert_eq!(choose(&list).tag_name, "v0.11.0-beta.10");
+    list.push(release("v0.11.0", false, false));
+    assert_eq!(choose(&list).tag_name, "v0.11.0");
+    let numeric_preview = release("v0.11.1", true, false);
+    assert!(channel_release(&serde_json::to_vec(&numeric_preview).unwrap(), false).is_err());
+    list.push(numeric_preview);
+    assert_eq!(choose(&list).tag_name, "v0.11.1");
+    assert!(select_release(
+        choose(&list),
+        &Version::new(0, 12, 0),
+        vec![],
+        None,
+        |_| unreachable!()
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn resumes_only_exact_ranges_and_rehashes_cached_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = select(latest(), "macos", "aarch64", false)
+        .unwrap()
+        .packages
+        .remove(0);
+    let chunk = 5;
+    let range = format!("bytes {chunk}-{}/{}", item.size - 1, item.size);
+    assert_eq!(
+        item.response_offset(
+            StatusCode::PARTIAL_CONTENT,
+            Some(&range),
+            Some(item.size - chunk),
+            chunk
+        )
+        .unwrap(),
+        chunk
+    );
+    assert_eq!(
+        item.response_offset(StatusCode::OK, None, Some(item.size), chunk)
+            .unwrap(),
+        0
+    );
+    assert!(item
+        .response_offset(StatusCode::PARTIAL_CONTENT, None, None, chunk)
+        .is_err());
+    assert!(item
+        .response_offset(StatusCode::PARTIAL_CONTENT, Some(&range), None, 3)
+        .is_err());
+    assert!(item
+        .response_offset(StatusCode::PARTIAL_CONTENT, Some(&range), Some(1), chunk)
+        .is_err());
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("offline"))
+        }
+    }
+    for tamper in [true, false] {
+        let (first, rest) = DATA.split_at(chunk as usize);
+        assert!(item
+            .store(dir.path(), first.chain(Broken), |_| Ok(()))
+            .is_err());
+        assert!(!dir.path().join(DMG).exists());
+        if tamper {
+            fs::write(item.partial(dir.path()), b"wrong").unwrap();
+        }
+        let (prefix, len) = item.resume(dir.path()).unwrap();
+        assert_eq!(len, chunk);
+        assert_eq!(
+            item.store(dir.path(), prefix.chain(rest), |_| Ok(()))
+                .is_ok(),
+            !tamper
+        );
+        assert!(!item.partial(dir.path()).exists());
+        assert_eq!(item.verified(&dir.path().join(DMG)).is_ok(), !tamper);
+    }
 }

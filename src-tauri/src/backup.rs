@@ -148,7 +148,8 @@ fn allowed_pin(endpoint: &str, pin: &str) -> bool {
         })
 }
 
-fn selected_data(mut vault: Vault, scope: &Scope) -> Vault {
+fn selected_data(vault: &Vault, scope: &Scope) -> Vault {
+    let mut vault = vault.clone();
     let preferences = scope.settings.then(|| portable_settings(&vault));
     let mut known = std::mem::take(&mut vault.catalog.known);
     let mut activity = std::mem::take(&mut vault.catalog.activity);
@@ -258,11 +259,11 @@ fn write_backup(path: &Path, password: &str, db: &Store, scope: &Scope) -> Resul
         .context("Enter an absolute backup file path")?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     if scope.audit {
-        let portable = selected_data(vault.clone(), scope);
+        let portable = selected_data(&vault, scope);
         archive::write(file.as_file_mut(), password, db, &vault, &portable)?;
     } else {
         // Old versions can still read exports without the new audit section.
-        let vault = selected_data(vault, scope);
+        let vault = selected_data(&vault, scope);
         let salt = uuid::Uuid::new_v4();
         let key = derive(password, salt.as_bytes());
         let data = store::encode(&*key, &vault)?;
@@ -848,7 +849,7 @@ fn review_file(
     let (mut incoming, audit) = read_backup(path, password, local)?;
     migrate_primary_credentials(&mut incoming);
     let incoming = selected_data(
-        incoming,
+        &incoming,
         &Scope {
             settings: true,
             known: true,
@@ -921,7 +922,11 @@ pub async fn backup(
             } else {
                 let db = store(&app)?;
                 let revision = db.revision()?;
-                (db.snapshot()?, revision, db.is_temporary())
+                (
+                    Vault::clone(db.snapshot()?.as_ref()),
+                    revision,
+                    db.is_temporary(),
+                )
             };
             let (mut preview, pending) = review_file(&path, &password, &local, recovery, revision)?;
             preview.temporary = temporary;
@@ -1106,7 +1111,7 @@ mod tests {
         let (preview, pending) = review_file(
             &path,
             &password,
-            &destination.snapshot()?,
+            destination.snapshot()?.as_ref(),
             false,
             destination.revision()?,
         )?;
@@ -1163,7 +1168,7 @@ mod tests {
         let (preview, pending) = review_file(
             &path,
             &password,
-            &destination.snapshot()?,
+            destination.snapshot()?.as_ref(),
             false,
             destination.revision()?,
         )?;
@@ -1223,12 +1228,12 @@ mod tests {
             Ok(())
         })?;
 
-        let mut incoming = source.snapshot()?;
+        let mut incoming = (*source.snapshot()?).clone();
         let scoped = Vault::protocol_credential_key(&id, Protocol::Ftp);
         if let Some(credential) = incoming.credentials.remove(&scoped) {
             incoming.credentials.insert(id.clone(), credential);
         }
-        let mut restored = destination.snapshot()?;
+        let mut restored = (*destination.snapshot()?).clone();
         restore_selected(
             &mut restored,
             incoming,
@@ -1386,7 +1391,7 @@ mod tests {
         let (preview, pending) = review_file(
             &path,
             &password,
-            &destination.snapshot()?,
+            destination.snapshot()?.as_ref(),
             false,
             destination.revision()?,
         )?;
@@ -1529,7 +1534,7 @@ mod tests {
         assert_eq!(data.catalog.activity[0].detail, "[redacted]");
 
         let db = Store::memory_store()?;
-        let plan = preview(&db.snapshot()?, &data, false)?;
+        let plan = preview(db.snapshot()?.as_ref(), &data, false)?;
         assert_eq!((plan.added, plan.known.len()), (4, 1));
         let pending = Pending::new(&plan, &data, db.revision()?)?;
         let mut choices = Choices::default();
@@ -1637,7 +1642,15 @@ mod tests {
         assert!(read_backup(&path, &id(), &Vault::default()).is_err());
         assert!(write_backup(&path, &password, &db, &scope).is_err());
         let dest = Store::temporary()?;
-        let review = || review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?);
+        let review = || {
+            review_file(
+                &path,
+                &password,
+                dest.snapshot()?.as_ref(),
+                false,
+                dest.revision()?,
+            )
+        };
         let (preview, pending) = review()?;
         let metadata = serde_json::to_value(&preview)?;
         assert_eq!(metadata["audit"]["count"], 1);
@@ -1681,7 +1694,7 @@ mod tests {
         let (preview, pending) = review_file(
             &activity_only,
             &password,
-            &dest.snapshot()?,
+            dest.snapshot()?.as_ref(),
             false,
             dest.revision()?,
         )?;
@@ -1711,8 +1724,13 @@ mod tests {
             },
         )?;
         let dest = Store::memory_store()?;
-        let (_, pending) =
-            review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?)?;
+        let (_, pending) = review_file(
+            &path,
+            &password,
+            dest.snapshot()?.as_ref(),
+            false,
+            dest.revision()?,
+        )?;
         let mut data = fs::read(&path)?;
         let end = data.len() - 1;
         data[end] ^= 1;
@@ -1725,9 +1743,9 @@ mod tests {
         assert!(pending.merge(&dest, &options).is_err());
         assert!(dest.catalog()?.hosts.is_empty());
         assert!(crate::audit::scan(&dest, 0, 10)?.is_empty());
-        assert!(read_backup(&path, &password, &dest.snapshot()?).is_err());
+        assert!(read_backup(&path, &password, dest.snapshot()?.as_ref()).is_err());
         fs::write(&path, &data[..end])?;
-        assert!(read_backup(&path, &password, &dest.snapshot()?).is_err());
+        assert!(read_backup(&path, &password, dest.snapshot()?.as_ref()).is_err());
         Ok(())
     }
 
@@ -1748,8 +1766,13 @@ mod tests {
         write_backup(&path, &password, &db, &scope)?;
         assert!(fs::metadata(&path)?.len() > LIMIT as u64);
         let dest = Store::temporary()?;
-        let (_, pending) =
-            review_file(&path, &password, &dest.snapshot()?, false, dest.revision()?)?;
+        let (_, pending) = review_file(
+            &path,
+            &password,
+            dest.snapshot()?.as_ref(),
+            false,
+            dest.revision()?,
+        )?;
         let result = pending.merge(
             &dest,
             &Choices {
@@ -1784,7 +1807,7 @@ mod tests {
             local.credentials.get_mut(&host.identity).unwrap().value = id();
             Ok(())
         })?;
-        let plan = preview(&db.snapshot()?, &original, false)?;
+        let plan = preview(db.snapshot()?.as_ref(), &original, false)?;
         assert_eq!(plan.conflicts.len(), 3);
         let serialized = serde_json::to_string(&plan)?;
         assert!(!serialized.contains("echo changed"));

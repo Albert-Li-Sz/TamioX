@@ -16,6 +16,16 @@ export function terminalDirectory(report: string): string | undefined {
   if (!/\p{Cc}/u.test(path)) return path
 }
 
+// Remote output arrives as base64 inside a JSON event. A plain indexed loop
+// avoids the per-character callback of Uint8Array.from, which is several times
+// slower when a command prints megabytes at once.
+export function decodeOutput(encoded: string): Uint8Array {
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
 export function terminalCommand(command: string): string {
   const lines = command.trim().replace(/\r?\n/g, "\r")
   return lines ? lines + "\r" : ""

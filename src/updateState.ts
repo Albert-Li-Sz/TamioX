@@ -1,6 +1,6 @@
 export type UpdatePackage = {
   name: string
-  format: "msi" | "dmg" | "deb" | "appimage"
+  format: "msi" | "dmg" | "tar.gz" | "deb" | "appimage"
   size: number
   sha256: string
   ready: boolean
@@ -12,12 +12,11 @@ export type Update = {
   notesTruncated: boolean
   packages: UpdatePackage[]
   signed: boolean
-  canInstallOnQuit: boolean
 }
 export type InstallOption = "restart" | "quit" | "later"
 export type InstallOutcome = {
   version: string
-  state: "installed" | "cancelled" | "failed" | "unknown" | "restartFailed" | "rebootRequired"
+  state: "installed" | "cancelled" | "failed" | "unknown" | "restartFailed" | "rolledBack" | "rebootRequired"
 }
 type Status = {
   current: string
@@ -28,10 +27,11 @@ type Status = {
 }
 type Backend = {
   status(): Promise<Status>
-  check(): Promise<Update | null>
+  check(preview: boolean): Promise<Update | null>
   download(name: string, progress: (bytes: number) => void): Promise<void>
   cancel(): Promise<void>
   open(name: string, reveal: boolean): Promise<void>
+  preflight(name: string, expected: string): Promise<void>
   installOnQuit(name: string, expected: string, restart: boolean): Promise<void>
 }
 
@@ -46,6 +46,8 @@ export type UpdatePlan = Readonly<{
 
 type Preferences = {
   checks: boolean
+  preview: boolean
+  skipped: string
   downloads: boolean
   format: string
   current: string
@@ -68,6 +70,7 @@ type View = Status & {
 type StorageAccess = Pick<Storage, "getItem" | "setItem">
 const storageKey = "tamiox.updates"
 const day = 86_400_000
+const versionPattern = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/
 
 function validOption(option: string): option is InstallOption {
   return option === "restart" || option === "quit" || option === "later"
@@ -75,7 +78,7 @@ function validOption(option: string): option is InstallOption {
 
 function preferences(storage: StorageAccess): Preferences {
   const defaults: Preferences = {
-    checks: false, downloads: false, format: "", current: "", offered: "", last: 0,
+    checks: false, preview: false, skipped: "", downloads: false, format: "", current: "", offered: "", last: 0,
     method: "quit", autoApply: false, pausedVersion: "", remindAt: 0,
   }
   try {
@@ -87,14 +90,16 @@ function preferences(storage: StorageAccess): Preferences {
     if (!data || typeof data !== "object" || Array.isArray(data)) return defaults
     return {
       checks: data.checks === true || !("checks" in data),
+      preview: data.preview === true,
+      skipped: typeof data.skipped === "string" && versionPattern.test(data.skipped) ? data.skipped : "",
       downloads: data.downloads === true,
-      format: data.format === "appimage" || data.format === "deb" ? data.format : "",
+      format: ["appimage", "deb", "tar.gz", "dmg"].includes(data.format) ? data.format : "",
       current: typeof data.current === "string" ? data.current : "",
-      offered: typeof data.offered === "string" && /^\d+\.\d+\.\d+$/.test(data.offered) ? data.offered : "",
+      offered: typeof data.offered === "string" && versionPattern.test(data.offered) ? data.offered : "",
       last: Number.isSafeInteger(data.last) && data.last > 0 && data.last <= 8.64e15 ? data.last : 0,
       method: validOption(data.method) ? data.method : defaults.method,
       autoApply: validOption(data.method) && data.autoApply === true,
-      pausedVersion: typeof data.pausedVersion === "string" && /^\d+\.\d+\.\d+$/.test(data.pausedVersion)
+      pausedVersion: typeof data.pausedVersion === "string" && versionPattern.test(data.pausedVersion)
         ? data.pausedVersion : "",
       remindAt: Number.isSafeInteger(data.remindAt) && data.remindAt > 0 ? data.remindAt : 0,
     }
@@ -106,12 +111,13 @@ function preferences(storage: StorageAccess): Preferences {
 export function canApply(view: View) {
   const item = selectedPackage(view)
   return !!(view.automatic && view.canInstall && view.release?.signed &&
-    item?.canInstall && item.ready)
+    item?.canInstall && item.format !== "dmg" && item.ready)
 }
 
 export function reminderPending(view: View) {
   const version = view.release?.version || view.prefs.offered
-  return !!version && view.prefs.pausedVersion === version && view.prefs.remindAt > 0
+  return !!version && (view.prefs.skipped === version ||
+    (view.prefs.pausedVersion === version && view.prefs.remindAt > 0))
 }
 
 export function selectedPackage(view: View) {
@@ -191,11 +197,6 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
   function packageId(release: Update, item: UpdatePackage) {
     return JSON.stringify([release.version, item.name, item.format, item.sha256])
   }
-  function canInstallOnQuit() {
-    // The native macOS path also requires Developer ID and notarization.
-    const item = selectedPackage(view)
-    return !!(view.release?.signed && view.release.canInstallOnQuit && item?.ready && item.format === "dmg")
-  }
   function pause(version: string, remindAt = 0) {
     save({ pausedVersion: version, remindAt })
   }
@@ -209,13 +210,13 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     const { release, busy, prefs } = view
     const item = selectedPackage(view)
     if (!release || !item?.ready || busy || view.plan) return
-    if (automatic && (!prefs.autoApply || prefs.pausedVersion === release.version || !canApply(view))) return
+    if (automatic && (!prefs.autoApply || prefs.pausedVersion === release.version || prefs.skipped === release.version || !canApply(view))) return
     if (method === "later") {
       pause(release.version, now() + day)
       if (!automatic) set({ dialog: false })
       return
     }
-    if (!canApply(view) && !(method === "quit" && canInstallOnQuit())) return
+    if (!canApply(view)) return
     const restart = method === "restart"
     if (restart && !requestRestart) {
       set({ error: "The app is not ready to restart. Try again." })
@@ -238,21 +239,21 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
         !view.automatic ||
         !view.prefs.checks ||
         now() < retryAfter ||
-        (last && now() >= last && now() - last < day))
+        (last && now() >= last && now() - last < day / 2))
     )
       return
     const planned = view.plan
     set({ busy: "checking", error: "", upToDate: false })
     try {
-      const release = await backend.check()
+      const release = await backend.check(view.prefs.preview)
       retryAfter = 0
       save({ offered: release?.version ?? "", last: now() })
       const item = selectedPackage({ ...view, release })
       const valid = planned && planned === view.plan && release?.signed && item?.ready &&
-        packageId(release, item) === planned.id && (item.canInstall || (item.format === "dmg" && release.canInstallOnQuit))
+        packageId(release, item) === planned.id && item.canInstall && item.format !== "dmg"
       set({ busy: "", release, upToDate: !release, plan: valid ? planned : null })
       if (planned && !valid) pause(planned.version)
-      if (autoDownload() && !planned && release && release.version !== view.prefs.pausedVersion) {
+      if (autoDownload() && !planned && release && release.version !== view.prefs.pausedVersion && release.version !== view.prefs.skipped) {
         if (item?.ready) apply(view.prefs.method, true)
         else await download(true)
       }
@@ -293,7 +294,7 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
   }
   async function open(reveal: boolean) {
     const item = selectedPackage(view)
-    if (!item?.ready || view.busy) return
+    if (!item?.ready || view.busy || (item.format === "tar.gz" && !reveal)) return
     set({ busy: "opening", error: "" })
     try {
       await backend.open(item.name, reveal)
@@ -307,13 +308,27 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
       set({ busy: "", release: status.release, error: String(e) })
     }
   }
-  async function prepareQuit(plan = view.plan) {
-    if (!plan) return
+  function installationPackage(plan: UpdatePlan) {
     if (view.busy) throw "An update operation is already in progress."
     const item = selectedPackage(view)
     if (plan !== view.plan || !item || !view.release || packageId(view.release, item) !== plan.id ||
-        !(canApply(view) || (!plan.restart && canInstallOnQuit())))
+        !canApply(view))
       throw "Check for updates again before downloading or opening this package."
+    return item
+  }
+  async function preflight(plan: UpdatePlan) {
+    const item = installationPackage(plan)
+    try {
+      await backend.preflight(item.name, item.sha256)
+      installationPackage(plan)
+    } catch (error) {
+      if (view.plan === plan) set({ error: String(error) })
+      throw error
+    }
+  }
+  async function prepareQuit(plan = view.plan) {
+    if (!plan) return
+    const item = installationPackage(plan)
     // Never restart into a loop after an interrupted installation.
     pause(plan.version)
     set({ busy: "installing", error: "" })
@@ -337,6 +352,7 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     download,
     cancel,
     open,
+    preflight,
     prepareQuit,
     apply: (method: InstallOption) => apply(method),
     plannedUpdate: () => view.plan,
@@ -350,9 +366,23 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     dismissOutcome() {
       set({ outcome: null })
     },
-    setInstallOnQuit(installOnQuit: boolean) {
-      if (installOnQuit) apply("quit")
-      else cancelPlan()
+    setPreview(preview: boolean) {
+      if (!view.automatic || view.busy || view.plan || preview === view.prefs.preview) return
+      retryAfter = 0
+      // A stable-channel preference must not authorize unattended prereleases.
+      save({ preview, offered: "", last: 0, autoApply: false })
+      set({ release: null, upToDate: false, error: "" })
+      if (view.prefs.checks) return check(true)
+    },
+    skipVersion() {
+      if (!view.release || view.busy || view.plan) return
+      const version = view.release.version
+      if (view.prefs.skipped === version) {
+        save({ skipped: "", remindAt: 0 })
+      } else {
+        save({ skipped: version })
+        set({ dialog: false })
+      }
     },
     setMethod(method: string) {
       if (!view.canInstall || !view.automatic || !validOption(method) || view.busy === "installing") return
@@ -386,7 +416,7 @@ export function createUpdateCenter(backend: Backend, storage: StorageAccess, now
     setDownloads(downloads: boolean) {
       if (!view.automatic || !view.prefs.checks) return
       save({ downloads })
-      if (downloads && view.release?.version !== view.prefs.pausedVersion) void download(true)
+      if (downloads && view.release?.version !== view.prefs.pausedVersion && view.release?.version !== view.prefs.skipped) void download(true)
     },
   }
 }

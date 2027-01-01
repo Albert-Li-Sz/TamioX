@@ -4,6 +4,7 @@ import { test } from "node:test"
 import xterm from "@xterm/xterm"
 import search from "@xterm/addon-search"
 import {
+  decodeOutput,
   diagnosticText,
   finishTerminalStream,
   handshakeInput,
@@ -12,6 +13,13 @@ import {
   terminalError,
   initialPtyGrid,
 } from "../src/terminalSession.ts"
+
+test("base64 output decodes every byte value and rejects malformed input", () => {
+  const bytes = Uint8Array.from({ length: 256 }, (_, value) => value)
+  assert.deepEqual(decodeOutput(Buffer.from(bytes).toString("base64")), bytes)
+  assert.deepEqual(decodeOutput(""), new Uint8Array(0))
+  assert.throws(() => decodeOutput("!"))
+})
 
 function fixture(ctx) {
   const term = new xterm.Terminal({ allowProposedApi: true, cols: 120, rows: 40, scrollback: 5000, logLevel: "off" })

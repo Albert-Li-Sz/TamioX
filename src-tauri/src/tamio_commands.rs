@@ -145,7 +145,7 @@ pub(crate) async fn openssh_sources(
     app: AppHandle,
 ) -> Reply<Vec<openssh::SavedSource>> {
     desktop_only(&window)?;
-    blocking(move || Ok(openssh::saved_sources(&store(&app)?.snapshot()?))).await
+    blocking(move || Ok(openssh::saved_sources(store(&app)?.snapshot()?.as_ref()))).await
 }
 
 #[tauri::command]
@@ -171,7 +171,7 @@ pub(crate) async fn openssh_scan(
             approved,
             system,
             options.unwrap_or_default(),
-            &store(&app)?.snapshot()?,
+            store(&app)?.snapshot()?.as_ref(),
         )?;
         if !scan.token.is_empty() {
             *review = Some((Instant::now(), scan.clone()));
@@ -199,7 +199,7 @@ pub(crate) async fn openssh_resolve(
             (scan.take_snapshot(trusted)?, active)
         };
         // Closing the sheet must be able to cancel a running resolver.
-        let resolved = snapshot.resolve_native(&store(&app)?.snapshot()?)?;
+        let resolved = snapshot.resolve_native(store(&app)?.snapshot()?.as_ref())?;
         let mut review = state.review.try_lock().map_err(|_| anyhow::anyhow!(BUSY))?;
         ensure!(
             review.as_ref().is_some_and(|(_, scan)| scan.token == token),
@@ -228,7 +228,7 @@ pub(crate) async fn openssh_public_key(
         let (created, scan) = review.as_ref().context(EXPIRED)?;
         ensure!(scan.token == token && created.elapsed() < LIFETIME, EXPIRED);
         scan.match_public_key(
-            &store(&app)?.snapshot()?,
+            store(&app)?.snapshot()?.as_ref(),
             &alias,
             hint_index,
             path,

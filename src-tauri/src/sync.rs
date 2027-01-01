@@ -94,6 +94,8 @@ struct Kinds {
     servers: bool,
     identities: bool,
     snippets: bool,
+    #[serde(default)]
+    layouts: bool,
     forwards: bool,
     known: bool,
     settings: bool,
@@ -108,6 +110,7 @@ impl Default for Kinds {
             servers: true,
             identities: true,
             snippets: true,
+            layouts: false,
             forwards: true,
             known: true,
             settings: true,
@@ -517,7 +520,7 @@ impl Engine {
         request: &Request,
         progress: impl FnOnce(&SyncStatus),
     ) -> Result<(SyncStatus, Changes)> {
-        let mut profile = Profile::load(&db.snapshot()?)?;
+        let mut profile = Profile::load(db.snapshot()?.as_ref())?;
         let action = request.action;
         if matches!(action, Action::Disable | Action::Configure) {
             // These actions are local. An offline, locked or full cloud drive
@@ -593,7 +596,7 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let profile = Profile::load(&db.snapshot()?)?;
+        let profile = Profile::load(db.snapshot()?.as_ref())?;
         if !profile.enabled() {
             self.key = None;
             self.observed = Some(Observation {
@@ -711,6 +714,19 @@ pub(crate) fn start(app: AppHandle) {
 }
 
 #[tauri::command]
+pub(crate) async fn shared_layouts(app: AppHandle) -> Reply<Vec<serde_json::Value>> {
+    blocking(move || {
+        let vault = crate::snapshot(&app)?;
+        let profile = Profile::load(&vault)?;
+        if !profile.kinds.layouts || profile.directory.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(profile.state.received.values().cloned().collect())
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn sync_status(
     app: AppHandle,
     window: tauri::WebviewWindow,
@@ -803,7 +819,7 @@ pub(crate) async fn sync_reveal(window: tauri::WebviewWindow, app: AppHandle) ->
         );
         let db = crate::store(&app)?;
         ensure!(!db.is_temporary(), Issue::Temporary);
-        let mut profile = Profile::load(&db.snapshot()?)?;
+        let mut profile = Profile::load(db.snapshot()?.as_ref())?;
         ensure!(profile.enabled(), Issue::Disabled);
         Ok(std::mem::take(&mut profile.passphrase))
     })

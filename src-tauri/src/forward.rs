@@ -327,7 +327,7 @@ pub fn start_mcp(app: &AppHandle, rule: Forward, login: ssh::Login) -> Result<St
             vault.ssh_login(&route.rule.host)? == login,
             "Port forwarding settings changed. Try again."
         );
-        (route, vault.catalog)
+        (route, vault.catalog.clone())
     };
     launch(app, route, login, Some(catalog))
 }

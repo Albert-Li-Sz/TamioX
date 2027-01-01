@@ -239,7 +239,7 @@ fn local_pty(
                 break;
             }
             if !wrote {
-                thread::sleep(Duration::from_millis(8));
+                pending.wait(rx);
             }
         }
         Ok(())
@@ -328,25 +328,37 @@ impl Pending {
         }
     }
 
+    fn receive(&mut self, input: Input) {
+        match input {
+            Input::Stop => self.stopped = true,
+            Input::Data(bytes) if !self.transferring => self.push(bytes),
+            Input::Data(_) => {}
+            Input::Transfer(choice) => self.choice = Some(choice),
+            Input::Size(cols, rows) => self.resize = Some((cols, rows)),
+        }
+    }
+
+    // Keep the same upper bound for checking remote output, but wake as
+    // soon as the user types, resizes the terminal or closes the session.
+    fn wait(&mut self, rx: &Receiver<Input>) {
+        match rx.recv_timeout(Duration::from_millis(8)) {
+            Ok(input) => self.receive(input),
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.stopped = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+
     // A tab may close during a blocking handshake. Check at each stage,
     // retaining keystrokes and the most recent size until the PTY is open.
     fn poll(&mut self, rx: &Receiver<Input>) -> bool {
-        if self.stopped {
-            return false;
-        }
-        loop {
+        while !self.stopped {
             match rx.try_recv() {
-                Ok(Input::Stop) | Err(TryRecvError::Disconnected) => {
-                    self.stopped = true;
-                    return false;
-                }
-                Ok(Input::Data(bytes)) if !self.transferring => self.push(bytes),
-                Ok(Input::Data(_)) => {}
-                Ok(Input::Transfer(choice)) => self.choice = Some(choice),
-                Ok(Input::Size(cols, rows)) => self.resize = Some((cols, rows)),
+                Ok(input) => self.receive(input),
+                Err(TryRecvError::Disconnected) => self.stopped = true,
                 Err(TryRecvError::Empty) => return true,
             }
         }
+        false
     }
 
     fn write(&mut self, writer: &mut impl Write) -> io::Result<bool> {
@@ -532,7 +544,7 @@ fn pump(
             Err(e) => return Err(stream_error(session, e)),
         }
         if !wrote {
-            thread::sleep(Duration::from_millis(8));
+            pending.wait(rx);
         }
     }
     Ok(())
@@ -718,6 +730,32 @@ mod tests {
                 "value": {"username": "alice", "identity": "work"}
             })
         );
+    }
+
+    #[test]
+    fn idle_wakeup_keeps_input_order_and_respects_transfer_and_close() {
+        let (tx, rx) = mpsc::channel();
+        let mut pending = Pending::default();
+        tx.send(Input::Data(vec![1])).unwrap();
+        tx.send(Input::Data(vec![2])).unwrap();
+        pending.wait(&rx);
+        assert_eq!(pending.queue.len(), 1);
+        assert!(pending.poll(&rx));
+        assert_eq!(pending.queue, [vec![1], vec![2]]);
+        pending.transferring = true;
+        tx.send(Input::Data(vec![3])).unwrap();
+        tx.send(Input::Size(90, 33)).unwrap();
+        pending.wait(&rx);
+        pending.wait(&rx);
+        assert_eq!(pending.queue.len(), 2);
+        assert_eq!(pending.resize, Some((90, 33)));
+        tx.send(Input::Stop).unwrap();
+        pending.wait(&rx);
+        assert!(!pending.poll(&rx));
+        drop(tx);
+        let mut disconnected = Pending::default();
+        disconnected.wait(&rx);
+        assert!(disconnected.stopped);
     }
 
     #[test]

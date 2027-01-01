@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -437,27 +437,28 @@ impl Vault {
         order
     }
 
-    fn issued(mut self, temporary: bool) -> Catalog {
+    fn issued(&self, temporary: bool) -> Catalog {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.catalog.generation = Some(NEXT.fetch_add(1, Ordering::Relaxed));
-        self.catalog.temporary = temporary;
-        self.catalog.pin_order = self.pin_order();
-        self.catalog.automatic_identities = Some(
+        let mut catalog = self.catalog.clone();
+        catalog.generation = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+        catalog.temporary = temporary;
+        catalog.pin_order = self.pin_order();
+        catalog.automatic_identities = Some(
             self.automatic_identities()
                 .iter()
                 .map(|i| i.id.clone())
                 .collect(),
         );
-        self.catalog.key_algorithms = self
+        catalog.key_algorithms = self
             .catalog
             .identities
             .iter()
             .filter_map(|i| {
-                crate::keys::identity_algorithm(&self, i).map(|algorithm| (i.id.clone(), algorithm))
+                crate::keys::identity_algorithm(self, i).map(|algorithm| (i.id.clone(), algorithm))
             })
             .collect();
-        self.catalog
+        catalog
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1529,10 +1530,22 @@ impl Vault {
     }
 }
 
+pub(crate) mod history;
+mod regions;
+
+struct CachedVault {
+    data: Option<Vec<u8>>,
+    vault: Arc<Vault>,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
     key: Zeroizing<Vec<u8>>,
     temporary: bool,
+    // Decrypting and parsing the whole vault on every read dominates batch
+    // work. The stored ciphertext is the cache key, so a write from any
+    // source replaces the entry and identical bytes always decode alike.
+    cache: Mutex<Option<CachedVault>>,
 }
 
 // A preview holds only encrypted snapshots. The original blob is the
@@ -1556,6 +1569,7 @@ impl Store {
             db: Mutex::new(db),
             key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
             temporary: true,
+            cache: Mutex::new(None),
         })
     }
 
@@ -1688,6 +1702,7 @@ impl Store {
             db: Mutex::new(db),
             key,
             temporary: false,
+            cache: Mutex::new(None),
         };
         // Do not cache a handle that cannot decrypt its contents. Recovery
         // and retry must still be able to choose another database.
@@ -1715,6 +1730,31 @@ impl Store {
     fn read(&self, db: &Connection) -> Result<Vault> {
         self.decrypt(Self::encrypted(db)?.as_deref())
     }
+    // Share one decoded vault between readers. The database is still read
+    // under its lock on every call, so a changed blob is never served stale.
+    fn shared(&self, db: &Connection) -> Result<Arc<Vault>> {
+        let stored = Self::encrypted(db)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref() {
+            if entry.data == stored {
+                return Ok(Arc::clone(&entry.vault));
+            }
+        }
+        // Drop stale credentials even if decoding the replacement fails.
+        // A missing row is an empty vault. A zero-length row is corrupt.
+        *cache = None;
+        let vault = Arc::new(self.decrypt(stored.as_deref())?);
+        *cache = Some(CachedVault {
+            data: stored,
+            vault: Arc::clone(&vault),
+        });
+        Ok(vault)
+    }
+
+    fn invalidate_snapshot(&self) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
     pub(crate) fn prepare<T>(
         &self,
         apply: impl FnOnce(&mut Vault) -> Result<T>,
@@ -1786,6 +1826,7 @@ impl Store {
         // If the other side changed in the meantime, roll back this write.
         let result = finish(&tx, &self.key)?;
         tx.commit()?;
+        self.invalidate_snapshot();
         Ok((vault.issued(self.temporary), result))
     }
     pub fn catalog(&self) -> Result<Catalog> {
@@ -1793,14 +1834,14 @@ impl Store {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-        Ok(self.read(&db)?.issued(self.temporary))
+        Ok(self.shared(&db)?.issued(self.temporary))
     }
-    pub fn snapshot(&self) -> Result<Vault> {
+    pub fn snapshot(&self) -> Result<Arc<Vault>> {
         let db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-        self.read(&db)
+        self.shared(&db)
     }
     // Each encrypted write gets a fresh nonce. Polling just that prefix
     // avoids decrypting every credential when the vault has not changed.
@@ -1880,6 +1921,7 @@ impl Store {
             crate::audit::write_rows(&tx, &self.key, entries)?;
         }
         tx.commit()?;
+        self.invalidate_snapshot();
         Ok(vault.issued(self.temporary))
     }
 
@@ -1933,6 +1975,7 @@ mod tests {
                 db: Mutex::new(db),
                 key: Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec()),
                 temporary: false,
+                cache: Mutex::new(None),
             })
         }
     }
@@ -1949,6 +1992,58 @@ mod tests {
         assert!(db.commit(update)?.temporary);
         assert!(!db.snapshot()?.catalog.temporary);
         assert!(Store::temporary()?.catalog()?.hosts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_is_shared_until_another_writer_changes_the_vault() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("vault.sqlite3");
+        let key = Zeroizing::new(Aes256Gcm::generate_key(&mut OsRng).to_vec());
+        let open = || -> Result<Store> {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS vault (id INTEGER PRIMARY KEY, data BLOB NOT NULL)",
+            )?;
+            Ok(Store {
+                db: Mutex::new(db),
+                key: key.clone(),
+                temporary: false,
+                cache: Mutex::new(None),
+            })
+        };
+        let reader = open()?;
+        let writer = open()?;
+        let before = reader.snapshot()?;
+        assert!(Arc::ptr_eq(&before, &reader.snapshot()?));
+        // A separate handle stands in for sync, MCP or a second app process.
+        writer.update(|vault| vault.edit(Edit::Host(host("shared")), None))?;
+        let after = reader.snapshot()?;
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.catalog.hosts[0].name, "shared");
+        assert!(Arc::ptr_eq(&after, &reader.snapshot()?));
+        Ok(())
+    }
+
+    #[test]
+    fn vault_cache_distinguishes_missing_from_corrupt_and_releases_old_snapshots() -> Result<()> {
+        let store = Store::memory_store()?;
+        let empty = Arc::downgrade(&store.snapshot()?);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO vault VALUES (1,zeroblob(0))", [])?;
+        assert!(store.snapshot().is_err());
+        assert!(empty.upgrade().is_none());
+        store.db.lock().unwrap().execute("DELETE FROM vault", [])?;
+        let before = Arc::downgrade(&store.snapshot()?);
+        store.update(|_| Ok(()))?;
+        assert!(before.upgrade().is_none());
+        let current = Arc::downgrade(&store.snapshot()?);
+        let (_, import) = store.prepare(|_| Ok(()))?;
+        store.commit(import)?;
+        assert!(current.upgrade().is_none());
         Ok(())
     }
 
@@ -1973,6 +2068,7 @@ mod tests {
                 db: Mutex::new(db),
                 key: key.clone(),
                 temporary: false,
+                cache: Mutex::new(None),
             };
             store.snapshot()?;
             Ok(store)

@@ -57,7 +57,6 @@ test("a filtered-out settings group cannot hide a manual check result, error or 
         notes: "## Fixed\n- **Copy** with `Meta`\n<img src='unused'>",
         notesTruncated: true,
         signed: true,
-        canInstallOnQuit: true,
         packages: [{ format: "dmg", name: "TamioX.dmg", ready: true, size: 42, sha256: "0".repeat(64) }],
       }
     },
@@ -77,7 +76,8 @@ test("a filtered-out settings group cannot hide a manual check result, error or 
   assert.match(html, /<strong>Copy<\/strong> with <code>Meta<\/code>/)
   assert.doesNotMatch(html, /<img/)
   assert.match(html, /Open Release Notes to read the full text/)
-  assert.match(html, /Install this version when I quit TamioX/)
+  assert.match(html, /Open disk image/)
+  assert.doesNotMatch(html, /Install on quit/)
   await checkForUpdates()
   assert.match(dialog(), /role="alert"[^>]*>No connection/)
   const settings = renderToStaticMarkup(createElement(Updates))
@@ -101,7 +101,6 @@ async function readyUpdate(format, outcome = null, method = null) {
         notes: "",
         notesTruncated: false,
         signed: true,
-        canInstallOnQuit: false,
         packages: [{ format, name: "TamioX." + format, ready: true, canInstall, size: 42, sha256: "0".repeat(64) }],
       }
     },
@@ -122,8 +121,10 @@ async function readyUpdate(format, outcome = null, method = null) {
 }
 
 test("supported packages show three choices, a preselected quit option and opt-in automation", async () => {
-  for (const format of ["msi", "appimage", "deb"]) {
+  for (const format of ["msi", "appimage", "deb", "tar.gz"]) {
     const { settings, dialog } = await readyUpdate(format)
+    assert.match(settings, /aria-label="Update channel"/)
+    assert.match(dialog, /Skip this version/)
     assert.match(settings, /aria-label="Default installation option"/)
     assert.match(settings, /<option value="quit" selected="">Install on quit/)
     const option = settings.match(/<input[^>]*aria-label="Apply the selected option automatically"[^>]*>/)?.[0]

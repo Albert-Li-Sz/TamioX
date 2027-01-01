@@ -1007,7 +1007,7 @@ mod tests {
         live.pending.push_back(entry);
         live.decide(&db, "first", Decision::Always)?;
         assert!(matches!(rx.recv()?, Some(Permit::Grant(_))));
-        let restored = Settings::read(&db.snapshot()?)?;
+        let restored = Settings::read(db.snapshot()?.as_ref())?;
         let grant = &restored.grants[0];
         assert!(grant.matches(&request, &caller));
         assert!(!grant.matches(&request, &Origin::default()));
@@ -1029,7 +1029,7 @@ mod tests {
         assert!(!grant.matches(&request, &caller));
         assert!(!live.status().to_string().contains("test-image"));
         live.revoke(&db, &grant.id)?;
-        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        assert!(Settings::read(db.snapshot()?.as_ref())?.grants.is_empty());
         Ok(())
     }
 
@@ -1049,14 +1049,14 @@ mod tests {
         assert!(live.observe_origin(&db, &origin)?);
         assert!(!permit.valid(&live, &Call::new(0)));
         assert_eq!(live.status()["grants"][0]["superseded"], true);
-        assert!(Settings::read(&db.snapshot()?)?.grants[0].superseded);
+        assert!(Settings::read(db.snapshot()?.as_ref())?.grants[0].superseded);
         let (mut next, next_rx) = pending("v2");
         next.origin = origin;
         live.pending.push_back(next);
         live.decide(&db, "v2", Decision::Always)?;
         assert!(matches!(next_rx.recv()?, Some(Permit::Grant(_))));
         assert_eq!(live.status()["grants"][0]["superseded"], false);
-        assert_eq!(Settings::read(&db.snapshot()?)?.grants.len(), 1);
+        assert_eq!(Settings::read(db.snapshot()?.as_ref())?.grants.len(), 1);
         let events = audit::scan(&db, 0, 10)?;
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].1.status, "granted");
@@ -1210,7 +1210,7 @@ mod tests {
         let records = audit::scan(&db, 0, 10)?;
         assert_eq!(records[0].1.status, "extended");
         assert_eq!(records[0].1.grant_id, records[1].1.grant_id);
-        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        assert!(Settings::read(db.snapshot()?.as_ref())?.grants.is_empty());
         live.revoke(&db, &grant.id)?;
         assert!(live.extend(&db, &grant.id, expires, 1).is_err());
         Ok(())
@@ -1228,7 +1228,7 @@ mod tests {
         assert!(permit.valid(&live, &call));
         let status = live.status();
         assert!(status["grants"][0]["expiresAt"].as_u64().unwrap() > millis() + 3_500_000);
-        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        assert!(Settings::read(db.snapshot()?.as_ref())?.grants.is_empty());
         live.settings.as_mut().unwrap().grants[0].expires = Some((Instant::now(), u64::MAX));
         assert_eq!(live.status()["grants"], json!([]));
         assert!(!permit.valid(&live, &call));
@@ -1244,7 +1244,7 @@ mod tests {
         live.pending.push_back(entry);
         assert!(live.accepts(&call));
         live.set_enabled(&db, false)?;
-        assert!(!Settings::read(&db.snapshot()?)?.enabled);
+        assert!(!Settings::read(db.snapshot()?.as_ref())?.enabled);
         assert!(!live.accepts(&call));
         assert!(rx.recv().is_err());
         assert!(live.decide(&db, "old", Decision::Always).is_err());
@@ -1269,13 +1269,13 @@ mod tests {
             permits.push(rx.recv()?.context("Missing permission")?);
         }
         let call = Call::new(live.generation);
-        let grants = Settings::read(&db.snapshot()?)?.grants;
+        let grants = Settings::read(db.snapshot()?.as_ref())?.grants;
         let first = &permits[0];
         let second = &permits[1];
         assert!(first.valid(&live, &call) && second.valid(&live, &call));
         live.revoke(&db, &grants[0].id)?;
         assert!(!first.valid(&live, &call) && second.valid(&live, &call));
-        assert_eq!(Settings::read(&db.snapshot()?)?.grants.len(), 1);
+        assert_eq!(Settings::read(db.snapshot()?.as_ref())?.grants.len(), 1);
         call.cancelled.store(true, Ordering::Release);
         assert!(!second.valid(&live, &call));
         Ok(())
@@ -1314,7 +1314,7 @@ mod tests {
             Ok(())
         })?;
         Settings::start(&db)?;
-        let steps = db.snapshot()?.catalog.activity;
+        let steps = db.snapshot()?.catalog.activity.clone();
         assert_eq!(steps[0].outcome, "Interrupted");
         assert_eq!(steps[1].outcome, "Allowed");
         Ok(())
@@ -1372,7 +1372,7 @@ mod tests {
         assert!(live.decide(&db, "new", Decision::Always).is_err());
         assert!(rx.try_recv().is_err());
         assert!(live.settings.as_ref().unwrap().grants.is_empty());
-        assert!(Settings::read(&db.snapshot()?)?.grants.is_empty());
+        assert!(Settings::read(db.snapshot()?.as_ref())?.grants.is_empty());
         assert!(audit::scan(&db, 0, 1)?.is_empty());
         Ok(())
     }

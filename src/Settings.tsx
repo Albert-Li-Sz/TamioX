@@ -43,7 +43,7 @@ import { SyncSettings, syncSettingLabels } from "./Sync"
 import { TerminalPreview, TerminalSettings, terminalMatches, type TerminalSection } from "./TerminalSettings"
 import { Updates } from "./Updates"
 import { call, desktop, edit, openUrl, t } from "./api"
-import updateMessages from "./i18n/updates.json"
+import updateMessages from "./i18n/updates.json?keys"
 import type { Catalog } from "./model"
 import { setPreference, supportsGlass, usePreferences, type Prefs } from "./preferences"
 import { createSettingsScroll, matchesSettings, updateSearchKeys, versionLabel } from "./settingsModel"
@@ -150,7 +150,7 @@ function matches(group: Group, category: string, query: string) {
 
 function toggle(
   prefs: Prefs,
-  key: "glass" | "openSession" | "confirmClose" | "hiddenFiles" | "monitor",
+  key: "glass" | "openSession" | "confirmClose" | "hiddenFiles" | "monitor" | "regionFlags",
   title: string,
   description: string,
 ): Row {
@@ -274,7 +274,14 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
     },
     {
       title: "Screen sharing",
-      keywords: ["Privacy", "redact", "Show All Details", "Hide Addresses", "Hide Names & Addresses"],
+      keywords: [
+        "Privacy",
+        "redact",
+        "Show All Details",
+        "Hide Addresses",
+        "Hide Names & Addresses",
+        "flags country ip",
+      ],
       rows: [
         {
           title: "Server details",
@@ -291,6 +298,17 @@ function generalGroups(prefs: Prefs, { onImport, update }: SettingsProps): Group
               <option value="all">{t("Hide Names & Addresses")}</option>
             </select>
           ),
+        },
+        toggle(
+          prefs,
+          "regionFlags",
+          "Country flags",
+          "Use saved regions, imported networks and the local cache for public IP addresses.",
+        ),
+        {
+          title: "Region database",
+          description: "Import UTF-8 CSV with one CIDR and country code per line, e.g. 8.8.8.0/24,US. Up to 16 MiB.",
+          control: <RegionSettings />,
         },
       ],
     },
@@ -854,4 +872,35 @@ export function SettingsPage(props: SettingsProps) {
       {sheet && <LicenseSheet id={sheet} close={() => showDocument(undefined)} />}
     </div>
   )
+}
+
+function RegionSettings() {
+  const [info, setInfo] = useState<[boolean, number]>()
+  const [busy, wait] = useState(false)
+  const [error, fail] = useState("")
+  const input = useRef<HTMLInputElement>(null)
+  async function load(file?: File, online?: boolean) {
+    wait(true)
+    fail("")
+    try {
+      if (file && file.size > 16 * 1024 * 1024) throw t("This file exceeds 16 MiB.")
+      const csv = file && await file.text()
+      setInfo(await call<[boolean, number]>("region_settings", { csv, online }))
+      if (file || online !== undefined) window.dispatchEvent(new Event("region-source"))
+    } catch (e) { fail(t(String(e))) }
+    finally { wait(false) }
+  }
+  useEffect(() => { if (desktop) void load() }, [])
+  return <div className="wbStack">
+    <input ref={input} type="file" hidden accept=".csv,text/csv" onChange={e => {
+      const file = e.target.files?.[0]
+      if (file) void load(file)
+      e.target.value = ""
+    }}/>
+    <button className="border" disabled={busy || !desktop} onClick={() => input.current?.click()}>{t("Import CSV")}</button>
+    {info && info[1] > 0 && <small>{t("Imported")} · {new Date(info[1] * 1000).toLocaleString()}</small>}
+    <label><input type="checkbox" disabled={!info || busy} checked={info?.[0] ?? false}
+      onChange={e => void load(undefined, e.target.checked)} /> {t("Send unmatched public IPs to ipapi.co")}</label>
+    {error && <small role="alert">{error}</small>}
+  </div>
 }
