@@ -19,8 +19,8 @@ const reading = {
 }
 const sample = { source: { host: host.id, account: "test", pin: "fixture" }, reading }
 
-// Render the overview and exercise its stream with synthetic IPC and no desktop client.
-function fixture() {
+// Render the selected monitor tab with synthetic IPC and no desktop client.
+function fixture(tab = "Overview") {
   const options = { redact: "none", interval: 7 }
   const streams = [], delays = []
   const clock = {
@@ -32,7 +32,7 @@ function fixture() {
   function dependency(name) {
     if (name === "react") return {
       ...react,
-      useState: (initial) => react.useState(initial?.waiting ? state ?? initial : initial),
+      useState: (initial) => react.useState(initial === "Overview" ? tab : initial?.waiting ? state ?? initial : initial),
       useSyncExternalStore: (_, read) => read(),
     }
     if (name === "./api") return {
@@ -67,7 +67,7 @@ function fixture() {
   }
   const { Monitor, MonitorPanel, useDedicatedMetrics, createFeed, connectionKey } =
     component("Monitor", "\nexport { createFeed, connectionKey }")
-  const feed = createFeed(host.id, "Overview", connectionKey(host) + "Overview")
+  const feed = createFeed(host.id, tab, connectionKey(host) + tab)
   const listener = (next) => { state = next }
   feed.subscribe(listener, true)
   feed.setInterval(options.interval)
@@ -133,6 +133,35 @@ test("inspector renders previous watch history, OS, load and memory rings in its
   assert.match(html, /<strong>\/data<\/strong>/)
   assert.doesNotMatch(html, /monColumns|monCores|workstation|example\.test/)
 })
+
+for (const tab of ["Processes", "Containers"]) {
+  test(`${tab} shows the configured refresh interval and updates its active list once per change`, () => {
+    const f = fixture(tab)
+    const html = f.monitor()
+    assert.match(html, /<select[^>]*title="Refresh interval for servers and monitors"/)
+    assert.match(html, /value="7" selected=""/)
+    assert.match(html, /aria-label="Refresh"/)
+    const first = f.streams[0]
+    const update = (stream, name) => stream.send({
+      type: "status", value: JSON.stringify({ source: sample.source, reading: [{ name }] }),
+    })
+    update(first, "previous")
+    f.feed.setInterval(15)
+    f.feed.setInterval(15)
+    assert.equal(first.cancelled, true)
+    assert.equal(f.streams.length, 2)
+    assert.equal(f.streams[1].args.interval, 15)
+    assert.equal(f.streams[1].args.view, tab.toLowerCase())
+    assert.equal(f.read().current.reading[0].name, "previous")
+    update(f.streams[1], "fresh")
+    update(first, "late")
+    assert.equal(f.read().current.reading[0].name, "fresh")
+    f.feed.refresh()
+    assert.equal(f.streams[2].args.interval, 15)
+    f.stop()
+    assert.equal(f.streams[2].cancelled, true)
+  })
+}
 
 test("changing the overview interval preserves the feed, its banner and its rate and pin history", () => {
   const f = fixture()

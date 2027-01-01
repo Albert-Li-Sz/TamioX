@@ -243,11 +243,12 @@ function createFeed(host: string, view: Tab, key: string) {
       return true
     },
     setInterval(seconds: number) {
-      // The backend reads current settings between samples. Only a new
-      // feed needs to connect here, preserving the existing rate baseline.
+      if (seconds === interval) return
+      // Overview adopts the new period in place to preserve its rate baseline.
+      // List queries take their delay when the stream starts.
       const initial = interval === 0
       interval = seconds
-      if (initial) refresh()
+      if (initial || view !== "Overview") refresh()
     },
     refresh,
   }
@@ -267,8 +268,7 @@ function connectionKey(host: Host) {
   ])
 }
 function useFeed(host: Host, tab: Tab, dedicated: boolean) {
-  const { interval: configured } = usePreferences()
-  const interval = tab === "Processes" ? 3 : tab === "Containers" ? 5 : configured
+  const { interval } = usePreferences()
   const [state, set] = useState<FeedState>({ points: [], waiting: true })
   const key = connectionKey(host) + tab
   useEffect(() => {
@@ -1226,22 +1226,21 @@ export function Monitor(props: MonitorProps & { onReady?: (banner?: string) => v
             </button>
           ))}
         </SlidingSegments>
-        {tab === "Overview" && (
-          <label>
-            {t("Refresh")}
-            <select
-              value={interval}
-              onChange={(e) => setPreference("interval", Number(e.target.value))}
-              title={t("Refresh interval for servers and monitors")}
-            >
-              {[...new Set([3, 5, 10, 15, 30, 60, interval])].map((s) => (
-                <option key={s} value={s}>
-                  {s} {t("s")}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+        <label>
+          {t("Refresh")}
+          <select
+            value={interval}
+            onChange={(e) => setPreference("interval", Number(e.target.value))}
+            aria-label={t("Refresh interval")}
+            title={t("Refresh interval for servers and monitors")}
+          >
+            {[...new Set([3, 5, 10, 15, 30, 60, interval])].map((s) => (
+              <option key={s} value={s}>
+                {s} {t("s")}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
       <div hidden={tab !== "Overview"}>
         <MonitorPanel {...props} tab="Overview" dedicated />

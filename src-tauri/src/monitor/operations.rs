@@ -386,15 +386,11 @@ pub(super) fn watch(
     connection: &MonitorConnection,
     view: View,
     source: Value,
+    delay: Duration,
     rx: &Receiver<Input>,
     events: &Channel<Event>,
     mut validate: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let delay = Duration::from_secs(if matches!(view, View::Processes) {
-        3
-    } else {
-        5
-    });
     while !session::stopped(rx) {
         let result = connection
             .run(|ssh| {

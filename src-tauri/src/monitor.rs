@@ -606,6 +606,7 @@ pub fn monitor_stream(
                 matches!(interval, 3..=3600),
                 "Invalid monitoring interval"
             );
+            let period = Duration::from_secs(interval);
             let login = snapshot(&app)?.ssh_login(&host)?;
             if session::stopped(rx) {
                 return Ok(());
@@ -616,11 +617,7 @@ pub fn monitor_stream(
                 } else {
                     Role::Inspector
                 };
-                Some(app.state::<LiveMetrics>().register(
-                    &login,
-                    role,
-                    Duration::from_secs(interval),
-                )?)
+                Some(app.state::<LiveMetrics>().register(&login, role, period)?)
             } else {
                 None
             };
@@ -639,7 +636,7 @@ pub fn monitor_stream(
                 drop(login);
                 let store = crate::store(&app)?;
                 let mut revision = None;
-                return operations::watch(&session, view, source, rx, events, || {
+                return operations::watch(&session, view, source, period, rx, events, || {
                     // Avoid decrypting the entire vault on every poll. A new
                     // revision still requires a fresh private login check.
                     let next = store.revision()?;
