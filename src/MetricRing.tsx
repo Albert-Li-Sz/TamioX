@@ -1,17 +1,30 @@
 import { pct } from "./model"
 import { usageColor } from "./monitorModel"
 
-export function Ring({
-  value,
-  title,
-  cache = 0,
-  hint,
-}: {
+type UsageProps = {
   value?: number
   title: string
   cache?: number
   hint?: string
-}) {
+}
+
+export function UsageBar({ value, title, cache = 0, hint }: UsageProps) {
+  const used = Math.min(100, Math.max(0, value ?? 0))
+  return (
+    <div className="usageBar" title={hint}>
+      <b>{pct(value)}</b>
+      <span>{title}</span>
+      {value != null && (
+        <div className="usageTrack" aria-hidden="true">
+          <i style={{ width: used + "%", background: usageColor(used, "var(--accent)") }} />
+          {cache > 0.5 && <i style={{ width: Math.min(100 - used, cache) + "%" }} />}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function Ring({ value, title, cache = 0, hint }: UsageProps) {
   const n = Math.min(100, Math.max(0, value ?? 0))
   return (
     <div className="gauge" title={hint}>

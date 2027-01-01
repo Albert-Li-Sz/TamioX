@@ -9,7 +9,7 @@
 }
 
 .settingsPage .settingsToolbar {
-  padding-right: 4px;
+  padding-right: var(--page-inset);
   height: 52px;
 }
 
@@ -19,16 +19,16 @@
   width: 200px;
   max-width: 100%;
   min-width: 0;
-  height: 28px;
+  height: 32px;
   gap: 6px;
   padding: 0 8px 0 10px;
   color: var(--secondary);
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  background: var(--surface);
+  box-shadow: var(--edge);
   border-radius: var(--radius-sm);
 }
 
 .settingsSearch:focus-within {
-  background: color-mix(in srgb, var(--ink) 9%, transparent);
   outline: 2px solid var(--accent);
 }
 
@@ -110,12 +110,13 @@
 
 .settingsCategories svg.lucide {
   color: var(--secondary);
-  stroke-width: 2;
+  stroke-width: 1.5;
 }
 
 .settingsCategories button[aria-selected="true"],
 .settingsCategories button[aria-selected="true"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  background: var(--selected);
+  font-weight: 600;
 }
 
 .settingsDetail {
@@ -186,12 +187,11 @@
   padding: 4px 16px;
   background: var(--surface);
   border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--edge);
 }
 
 :root[data-glass="true"] .settingsCard {
   background: var(--glass-surface);
-  background: light-dark(#ffffff8c, #ffffff12);
   box-shadow:
     inset 0 0 0 1px var(--glass-border),
     var(--glass-highlight);
@@ -332,8 +332,7 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
-  background: light-dark(#0000000f, #ffffff12);
+  background: var(--pill);
 }
 
 .settingsTheme::before {
@@ -342,8 +341,7 @@
   inset: 2px auto 2px 2px;
   width: calc((100% - 4px) / 3);
   border-radius: var(--radius-xs);
-  background: var(--surface);
-  background: light-dark(white, #ffffff2e);
+  background: var(--segment);
   box-shadow: var(--shadow-xs);
 }
 

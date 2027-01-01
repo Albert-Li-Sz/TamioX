@@ -7,8 +7,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import ts from "typescript"
 
 const require = createRequire(import.meta.url)
-function loadSlidingSegments() {
-  const source = readFileSync(new URL("../src/SlidingSegments.tsx", import.meta.url), "utf8")
+function loadComponent(file) {
+  const source = readFileSync(new URL("../src/" + file, import.meta.url), "utf8")
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
@@ -17,8 +17,10 @@ function loadSlidingSegments() {
     },
   })
   const mod = {}
-  new Function("exports", "require", outputText)(mod, require)
-  return mod.SlidingSegments
+  const resolve = (name) =>
+    name.startsWith("./") ? require("../src/" + name.slice(2) + ".ts") : require(name)
+  new Function("exports", "require", outputText)(mod, resolve)
+  return mod
 }
 
 const srcDir = new URL("../src/", import.meta.url)
@@ -110,8 +112,24 @@ test("UI transitions and animations honor prefers-reduced-motion", () => {
   }
 })
 
+test("overview bars keep readings, cache, warnings and missing data distinct", () => {
+  const { UsageBar } = loadComponent("MetricRing.tsx")
+  const render = (props) => renderToStaticMarkup(createElement(UsageBar, { title: "MEM", ...props }))
+  const html = render({ value: 76.5, cache: 40, hint: "Memory usage" })
+  assert.match(html, /title="Memory usage"/)
+  assert.match(html, />77%</)
+  assert.match(html, />MEM</)
+  assert.match(html, /width:76\.5%;background:var\(--warning\)/)
+  assert.match(html, /width:23\.5%/)
+  assert.match(render({ value: 90 }), /var\(--danger\)/)
+  assert.match(render({ value: 0 }), />0%</)
+  const missing = render({ cache: 20 })
+  assert.match(missing, />—</)
+  assert.doesNotMatch(missing, /usageTrack/)
+})
+
 test("SlidingSegments renders consistently with role and accessible label", () => {
-  const SlidingSegments = loadSlidingSegments()
+  const { SlidingSegments } = loadComponent("SlidingSegments.tsx")
   const html = renderToStaticMarkup(
     createElement(
       SlidingSegments,

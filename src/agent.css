@@ -86,7 +86,7 @@
   gap: 8px;
   align-items: center;
   color: var(--ink);
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .mcpHeading svg.lucide {
@@ -99,7 +99,7 @@
   margin: 0;
   display: grid;
   grid-template-columns: minmax(80px, max-content) 1fr;
-  gap: 6px 12px;
+  gap: 8px 16px;
 }
 
 .mcpApproval dd {
@@ -109,18 +109,27 @@
 }
 
 .mcpApproval pre {
+  padding: 12px;
   color: var(--ink);
+  box-shadow: var(--edge);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.mcpApproval p + p:not(.mcpError) {
+  margin-top: -4px;
 }
 
 dialog:has(.mcpApproval) > .sheetTitle > div {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
   row-gap: 3px;
   padding-block: 8px;
 }
 dialog:has(.mcpApproval) > .sheetTitle small {
+  font-size: 12px;
   color: var(--secondary);
   letter-spacing: normal;
   font-variant-numeric: tabular-nums;
@@ -129,15 +138,23 @@ dialog footer.mcpDecisions {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  padding: 14px 22px;
+  padding: 16px 20px;
+  background: var(--panel);
 }
 .mcpDecisions input[type="number"], .grantTools input { width: 86px; }
 .mcpDecisions button.primary { min-width: 112px; }
-.mcpDecisions > .inline > button { min-height: 32px; padding-inline: 16px; }
+.mcpDecisions > .inline > button {
+  min-height: 34px;
+  padding-inline: 20px;
+  font-weight: 600;
+}
+.mcpDecisions .border {
+  box-shadow: var(--edge);
+}
 .grantChoices {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
   background: var(--pill);
   border-radius: var(--radius-md);
   padding: 3px;
@@ -157,7 +174,7 @@ dialog footer.mcpDecisions .grantChoices button.grantOption[aria-pressed="true"]
 dialog footer.mcpDecisions .grantChoices button.grantOption[aria-pressed="true"]:hover:not(:disabled) {
   color: var(--accent);
   background: var(--surface);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--edge), var(--shadow-xs);
   font-weight: 600;
 }
 .mcpActivity {

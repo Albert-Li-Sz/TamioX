@@ -1,6 +1,5 @@
 .auditToolbar.workspaceToolbar {
   gap: 6px;
-  padding-right: 16px;
   flex-wrap: wrap;
 }
 .auditToolbar .search {
@@ -29,7 +28,7 @@
   min-width: 0;
 }
 .auditHeading {
-  margin: 3px 2px 18px;
+  margin: 0 0 16px;
 }
 .auditHeading > div {
   margin-right: auto;
@@ -187,7 +186,12 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--ink);
+  justify-self: start;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  color: var(--secondary);
+  background: color-mix(in srgb, currentColor 8%, transparent);
 }
 .auditStatus::before {
   content: "";
@@ -195,24 +199,24 @@
   height: 6px;
   flex: none;
   border-radius: 50%;
-  background: var(--tertiary);
+  background: currentColor;
 }
-.auditStatus:is([data-state="granted"], [data-state="success"])::before {
-  background: var(--good);
+.auditStatus:is([data-state="granted"], [data-state="success"]) {
+  color: var(--good);
 }
-.auditStatus:is([data-state="failed"], [data-state="revoked"], [data-state="invalid"])::before {
-  background: var(--danger);
+.auditStatus:is([data-state="failed"], [data-state="revoked"], [data-state="invalid"]) {
+  color: var(--danger);
 }
 .auditStatus:is(
     [data-state="partial"],
     [data-state="timeout"],
     [data-state="denied"],
     [data-state="interrupted"]
-  )::before {
-  background: var(--warning);
+  ) {
+  color: var(--warning);
 }
-.auditStatus:is([data-state="pending"], [data-state="running"])::before {
-  background: var(--accent);
+.auditStatus:is([data-state="pending"], [data-state="running"]) {
+  color: var(--accent);
 }
 .auditWarning {
   color: var(--warning);
@@ -321,19 +325,31 @@
   }
 }
 
-.auditDirectory.card { padding: 4px; }
+.auditDirectory.card { padding: 4px 12px; }
 .auditChoice {
   display: flex;
   gap: 12px;
   align-items: center;
   width: 100%;
-  min-height: 46px;
-  padding: 8px 14px;
+  min-height: 52px;
+  padding: 8px;
+  border-radius: 0;
   text-align: start;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.auditChoice > svg:first-child, .grantCard > svg { color: var(--accent); }
+.auditChoice > svg:first-child, .grantCard > svg {
+  color: var(--accent);
+  width: 18px;
+  height: 18px;
+}
+.auditChoice small:not(:empty) {
+  background: var(--sunken);
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font-weight: 500;
+}
 .auditChoice small, .auditChoice > svg:last-child, .grantCard small { color: var(--secondary); }
 .grantScope { color: var(--secondary); margin: 0 0 16px; line-height: 1.55; }
 .grantCard.card {
@@ -341,11 +357,11 @@
   display: flex;
   gap: 12px;
   align-items: center;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
 }
 .grantCard .grow { min-width: min(200px, 100%); overflow-wrap: anywhere; }
-.grantCard small { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.grantCard small { display: block; font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .grantTools {
   flex-basis: 100%;
   flex-wrap: wrap;
@@ -355,4 +371,17 @@
 .grantTools small { margin: 0; }
 .grantCard > svg { width: 20px; height: 20px; }
 .grantCard > .grow { margin-right: auto; }
+.grantCard > .border {
+  box-shadow: none;
+  background: transparent;
+}
+.grantCard > .danger.border:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  box-shadow: none;
+}
+.grantTools button[aria-pressed="true"] {
+  background: var(--row);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
 .auditDirectory .auditChoice:not(:last-child) { border-bottom: 1px solid var(--line); }

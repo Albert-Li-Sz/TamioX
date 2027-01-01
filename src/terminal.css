@@ -22,6 +22,7 @@ section.terminalPane {
 }
 .terminalPane .termSurface {
   border-radius: var(--radius-lg);
+  box-shadow: 0 0 0 1px var(--line);
   overflow: hidden;
 }
 .terminalPane .termViewport {
@@ -412,13 +413,13 @@ section.terminalPane {
   min-height: 0;
 }
 .terminalSlot, .terminalDeck.stacked { flex-direction: column; }
-.terminalDeck.paired { margin: 6px 12px 0; }
+.terminalDeck.paired { margin: 8px 16px 0; }
 .paired .terminalPane { margin: 0; }
 .splitLabel, .terminalTransfer {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 8px;
+  padding: 4px 4px 8px;
   color: var(--secondary);
   font-size: 12px;
 }
@@ -429,14 +430,15 @@ section.terminalPane {
   white-space: nowrap;
 }
 .splitLabel > span {
-  padding: 1px 6px;
+  padding: 2px 6px;
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
   border-radius: 6px;
   background: var(--sunken);
 }
 .selected .splitLabel { color: var(--accent); font-weight: 600; }
-.selected .splitLabel > span { color: white; background: var(--accent); }
-.paired .terminalPane .termSurface { border: 1px solid transparent; }
+.selected .splitLabel > span { color: white; background: var(--solid); }
+.paired .terminalPane .termSurface { border: 1px solid var(--line); box-shadow: none; }
 .paired .selected .termSurface { border-color: var(--accent); }
 .terminalDivider {
   flex: 0 0 12px;
@@ -450,7 +452,7 @@ section.terminalPane {
   content: "";
   width: 3px;
   height: 36px;
-  background: var(--line);
+  background: color-mix(in srgb, var(--tertiary) 42%, var(--line));
   border-radius: 4px;
 }
 .stacked .terminalDivider { cursor: row-resize; }
