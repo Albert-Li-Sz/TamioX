@@ -623,6 +623,58 @@ nav.appSidebar {
 .appSidebar .updateNotice {
   flex: none;
 }
+/* Keep the same navigation layout when switching between management and sessions. */
+@media (max-width: 899px) {
+  .layout, .layout.collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .layout.collapsed .appSidebar { display: none; }
+  .layout > .main { grid-row: 2; }
+  .layout nav.appSidebar {
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 8px;
+    margin-bottom: 0;
+    overflow-x: auto;
+  }
+  .layout .appSidebar .navTop {
+    height: 36px;
+    padding-inline: 0 8px;
+  }
+  :root[data-native-sidebar="true"] .layout .appSidebar .navTop { padding-left: 72px; }
+  .layout .appSidebar .navScroll {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    overflow-x: auto;
+    min-width: 120px;
+    padding: 4px;
+  }
+  .layout .appSidebar button:not(.icon), .layout .appSidebar h3, .layout .appSidebar .session {
+    width: auto;
+    flex: none;
+    white-space: nowrap;
+  }
+  /* In a horizontal list a heavier font would move every following item. */
+  .layout .appSidebar .chosen,
+  .layout .appSidebar button.chosen:hover:not(:disabled) {
+    font-weight: inherit;
+  }
+  .layout .appSidebar h3 {
+    margin: 0;
+    padding: 0 8px;
+    align-items: center;
+  }
+  .layout .appSidebar .session bdi {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root[data-list-size] .layout .appSidebar .session bdi { white-space: nowrap; }
+}
 .main {
   display: flex;
   flex-direction: column;
@@ -680,6 +732,10 @@ header > strong {
   border-radius: var(--radius-pill);
   min-height: 32px;
   flex: none;
+}
+.navScroll button:focus-visible,
+.segments button:focus-visible {
+  outline-offset: -2px;
 }
 .segments {
   display: flex;
@@ -1695,6 +1751,10 @@ details[open] > summary svg {
 }
 :root[data-glass="true"] .appSidebar {
   box-shadow: inset 0 0 0 0.5px color-mix(in srgb, white 32%, transparent);
+}
+:root[data-theme="dark"] .appSidebar { box-shadow: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .appSidebar { box-shadow: none; }
 }
 .workspaceToolbar .search {
   background: color-mix(in srgb, var(--ink) 6%, transparent);

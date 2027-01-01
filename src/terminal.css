@@ -417,13 +417,11 @@ section.terminalPane {
   --split-outline: transparent;
   --split-shadow: none;
 }
-:root[data-theme="dark"] .layout:has(.terminalDeck.paired) .appSidebar { box-shadow: none; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --split-outline: transparent;
     --split-shadow: none;
   }
-  :root:not([data-theme="light"]) .layout:has(.terminalDeck.paired) .appSidebar { box-shadow: none; }
 }
 .terminalDeck.paired {
   position: relative;

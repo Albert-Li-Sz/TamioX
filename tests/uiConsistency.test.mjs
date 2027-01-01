@@ -46,6 +46,13 @@ test("all CSS custom properties referenced across stylesheets are defined", () =
   assert.deepEqual(missing, [])
 })
 
+test("the sidebar and workspace tabs keep their base styles across routes", () => {
+  const management = readFileSync(new URL("managementTheme.css", srcDir), "utf8")
+  assert.doesNotMatch(management, /\.(?:appSidebar|navScroll|navTop)\b|--sidebar-/)
+  assert.doesNotMatch(management, /\.workspaceToolbar[^{}]*\s[.](?:slidingSegments|segments)\b/)
+  assert.match(management, /\.workspaceToolbar:not\(\.sessionBar\) > :not\(\.segments\)/)
+})
+
 test("spinners share a single canonical keyframe and core tokens exist", () => {
   const styleCss = readFileSync(new URL("style.css", srcDir), "utf8")
   for (const token of [
