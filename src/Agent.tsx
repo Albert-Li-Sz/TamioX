@@ -254,7 +254,7 @@ function Approval({
         {remember && (
           <div className="grantChoices" role="group" aria-label={t("Access duration")}>
             {[["once", "Once"], ["1", "1 hour"], ["4", "4 hours"], ["custom", "Custom"], ["always", "Always Allow"]].map(([id, label]) => (
-              <button type="button" key={id} aria-pressed={choice === id} disabled={busy || !left}
+              <button type="button" key={id} className="grantOption" aria-pressed={choice === id} disabled={busy || !left}
                 onClick={() => { choose(id); confirmAlways(false) }}>{t(label)}</button>
             ))}
           </div>

@@ -112,6 +112,19 @@
   color: var(--ink);
 }
 
+dialog:has(.mcpApproval) > .sheetTitle > div {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  padding-block: 8px;
+}
+dialog:has(.mcpApproval) > .sheetTitle small {
+  color: var(--secondary);
+  letter-spacing: normal;
+  font-variant-numeric: tabular-nums;
+}
 dialog footer.mcpDecisions {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -120,6 +133,7 @@ dialog footer.mcpDecisions {
 }
 .mcpDecisions input[type="number"], .grantTools input { width: 86px; }
 .mcpDecisions button.primary { min-width: 112px; }
+.mcpDecisions > .inline > button { min-height: 32px; padding-inline: 16px; }
 .grantChoices {
   display: flex;
   flex-wrap: wrap;
@@ -128,8 +142,19 @@ dialog footer.mcpDecisions {
   border-radius: var(--radius-md);
   padding: 3px;
 }
-.grantChoices button { flex: 1 0 auto; font-size: 12px; padding: 5px 10px; }
-.grantChoices button[aria-pressed="true"] {
+dialog footer.mcpDecisions .grantChoices button.grantOption {
+  flex: 1 0 auto;
+  font-size: 12px;
+  padding: 6px 10px;
+  color: var(--secondary);
+  background: transparent;
+  box-shadow: none;
+}
+dialog footer.mcpDecisions .grantChoices button.grantOption:hover:not(:disabled) {
+  background: var(--hover);
+}
+dialog footer.mcpDecisions .grantChoices button.grantOption[aria-pressed="true"],
+dialog footer.mcpDecisions .grantChoices button.grantOption[aria-pressed="true"]:hover:not(:disabled) {
   color: var(--accent);
   background: var(--surface);
   box-shadow: var(--shadow-xs);

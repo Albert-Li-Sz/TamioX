@@ -561,6 +561,9 @@ mod tests {
 
     // Called only by the opt-in SSH fixture after it has verified the host.
     pub(crate) fn check_loopback(login: &Login) {
+        if std::env::var("TAMIO_TEST_ZMODEM").as_deref() == Ok("1") {
+            check_zmodem(login.clone()).unwrap();
+        }
         for exec in [false, true] {
             let mut login = login.clone();
             login.host.integration = true;
@@ -618,6 +621,67 @@ mod tests {
             let expected = if exec { "execready" } else { "shellready=</>" };
             assert_eq!(text.matches(expected).count(), 1);
         }
+    }
+
+    // Run both commands in one real interactive shell. A direct pipe cannot
+    // catch control bytes left in the PTY or input lost as lrzsz exits.
+    fn check_zmodem(login: Login) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("data.bin");
+        let destination = tmp.path().join("return.bin");
+        let bytes = (0..2_097_161).map(|n| n as u8).collect::<Vec<_>>();
+        std::fs::write(&source, &bytes)?;
+        let jobs = Jobs::default();
+        let (events, output) = collect();
+        jobs.start("pty".into(), events, move |rx, events| {
+            remote(login, String::new(), 100, 30, rx, events)
+        })?;
+        let mut count = 0;
+        let mut text = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let event = output.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            let value = &event["value"];
+            let command = match event["type"].as_str().unwrap() {
+                "ready" => "./rz\r",
+                "transfer" => match value["phase"].as_str().unwrap() {
+                    "choose" => {
+                        let upload = value["upload"].as_bool().unwrap();
+                        assert_eq!(upload, count == 0);
+                        let target = if upload { &source } else { &destination };
+                        let choice = serde_json::from_value(
+                            serde_json::json!({"token":value["token"],"paths":[target]}),
+                        )?;
+                        jobs.send("pty", Input::Transfer(choice))?;
+                        continue;
+                    }
+                    "done" => {
+                        count += 1;
+                        if count == 1 {
+                            "./sz data.bin\r"
+                        } else {
+                            "printf 'resum%s\\n' ed\rexit\r"
+                        }
+                    }
+                    "progress" => continue,
+                    _ => anyhow::bail!("Transfer failed"),
+                },
+                "data" => {
+                    text.extend(STANDARD.decode(value.as_str().unwrap())?);
+                    continue;
+                }
+                "end" => break,
+                _ => continue,
+            };
+            jobs.send("pty", Input::Data(command.as_bytes().to_vec()))?;
+        }
+        assert_eq!(count, 2);
+        assert!(std::str::from_utf8(&text)?.contains("resumed"));
+        ensure!(
+            std::fs::read(destination)? == bytes,
+            "File contents changed"
+        );
+        Ok(())
     }
 
     #[test]

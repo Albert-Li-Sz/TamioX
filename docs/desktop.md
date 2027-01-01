@@ -75,6 +75,11 @@ cancellation and SFTP. No changes to an installed SSH service are required.
 The file tests use a separate server and temporary directory. The script
 omits the remote test even if remote environment variables are present.
 
+With lrzsz installed and both commands on PATH, run
+`TAMIO_TEST_ZMODEM=1 python3 scripts/test-loopback.py` to send a binary file
+through an interactive SSH terminal, receive it back, compare every byte and
+verify that the shell accepts input immediately after the transfer.
+
 Use `TAMIO_TEST_SLOW_STATS=1 python3 scripts/test-loopback.py` to also run
 the real 30-second container statistics deadline over SSH. A silent fixture
 stands in for Docker. The test checks that the container list survives, the

@@ -39,7 +39,7 @@ function CurrentGrants() {
   }
   return (
     <>
-      <p className="muted">{t("Access applies to this client version on all servers. Timed access ends when MCP stops or TamioX quits.")}</p>
+      <p className="grantScope">{t("Access applies to this client version on all servers. Timed access ends when MCP stops or TamioX quits.")}</p>
       {(message || state?.error) && <p role="status">{message || state?.error}</p>}
       {!grants.length && <p className="card empty">{t("No current authorizations")}</p>}
       {grants.map((g) => {
@@ -62,7 +62,7 @@ function CurrentGrants() {
             <button className="danger border" disabled={busy} onClick={() => void change(g.id)}>{t("Revoke")}</button>
             {editing?.id === g.id && !!g.expiresAt && (
               <div className="grantTools inline">
-                {[1, 4, 24].map((h) => <button key={h} className="border" onClick={() => edit({ ...editing, hours: String(h) })}>+{h} h</button>)}
+                {[1, 4, 24].map((h) => <button key={h} className="border" onClick={() => edit({ ...editing, hours: String(h) })}>{t("+{hours} h").replace("{hours}", String(h))}</button>)}
                 <input aria-label={t("Hours")} type="number" min="1" max="720" value={editing.hours}
                   onChange={(e) => edit({ ...editing, hours: e.target.value })} />
                 <span>{t("Hours")}</span>

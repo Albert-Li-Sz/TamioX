@@ -47,6 +47,7 @@ struct Transfer {
     info: Notice,
     activity: Instant,
     update: Instant,
+    finishing: bool,
 }
 
 type Emit<'a> = dyn FnMut(Event) -> Result<()> + 'a;
@@ -174,7 +175,9 @@ impl Transfer {
         let peer = if upload {
             Peer::Send(Box::new(Sender::new()?), Vec::new().into_iter(), None)
         } else {
-            let mut receiver = Receiver::new()?;
+            // Advertise a bounded receive window instead of waiting for an
+            // SSH round trip on every single 1 KiB data packet.
+            let mut receiver = Receiver::with_flow_control(32 * 1024, true)?;
             receiver.set_manual_file_accept(true);
             Peer::Receive(Box::new(receiver), None)
         };
@@ -193,6 +196,7 @@ impl Transfer {
             info,
             activity: Instant::now(),
             update: Instant::now(),
+            finishing: false,
         })
     }
 
@@ -256,6 +260,24 @@ impl Transfer {
         emit: &mut Emit,
     ) -> Result<bool> {
         ensure!(buffer.len() <= 256 * 1024, "ZMODEM transfer failed");
+        if self.finishing {
+            // The codec stops at the hex CRC. lrzsz may leave a high-bit
+            // newline behind, even split across two SSH reads. Wait for our
+            // final OO to drain before treating more input as shell commands.
+            let trailer = if matches!(buffer.as_slice(), [b'\r', b'\n' | 0x8a, ..]) {
+                2
+            } else {
+                0
+            };
+            if !pending.queue.is_empty()
+                || ((buffer.len() == trailer || buffer.as_slice() == b"\r")
+                    && self.activity.elapsed() < Duration::from_millis(150))
+            {
+                return Ok(false);
+            }
+            buffer.drain(..trailer);
+            return Ok(true);
+        }
         if self.info.phase == "choose" {
             if let Some(choice) = choice {
                 self.accept(choice, emit)?;
@@ -356,6 +378,11 @@ impl Transfer {
                         tmp.persist(path).map_err(|e| e.error)?;
                     }
                 },
+                Action::Event(Signal::SessionCompleted) if self.info.upload => {
+                    self.finishing = true;
+                    self.activity = Instant::now();
+                    return Ok(false);
+                }
                 Action::Event(Signal::SessionCompleted) => return Ok(true),
                 _ => bail!("ZMODEM transfer failed"),
             }
@@ -448,6 +475,9 @@ mod tests {
                 receiver.tick(&mut down, &mut ignore)?;
                 while let Some(bytes) = down.queue.pop_front() {
                     sender.feed(&bytes, &mut up, &mut ignore)?;
+                }
+                if sender.session.as_ref().is_some_and(|tx| tx.finishing) && !down.transferring {
+                    sender.feed(b"prompt", &mut up, &mut ignore)?;
                 }
                 if !down.transferring && !up.transferring {
                     break;

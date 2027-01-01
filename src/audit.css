@@ -335,7 +335,9 @@
 }
 .auditChoice > svg:first-child, .grantCard > svg { color: var(--accent); }
 .auditChoice small, .auditChoice > svg:last-child, .grantCard small { color: var(--secondary); }
-.grantCard {
+.grantScope { color: var(--secondary); margin: 0 0 16px; line-height: 1.55; }
+.grantCard.card {
+  padding: 16px;
   display: flex;
   gap: 12px;
   align-items: center;
@@ -344,4 +346,13 @@
 }
 .grantCard .grow { min-width: min(200px, 100%); overflow-wrap: anywhere; }
 .grantCard small { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.grantTools { flex-basis: 100%; flex-wrap: wrap; }
+.grantTools {
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.grantTools small { margin: 0; }
+.grantCard > svg { width: 20px; height: 20px; }
+.grantCard > .grow { margin-right: auto; }
+.auditDirectory .auditChoice:not(:last-child) { border-bottom: 1px solid var(--line); }

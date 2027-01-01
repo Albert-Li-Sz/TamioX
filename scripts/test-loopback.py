@@ -8,6 +8,7 @@ import pwd
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -128,6 +129,13 @@ Subsystem sftp internal-sftp
     else:
         other = keygen(work, "-lf", "alternate.pub", "-E", "sha256").split()[1]
         env.update(TAMIO_TEST_ED25519_PIN=pin, TAMIO_TEST_ECDSA_PIN=other)
+        if os.environ.get("TAMIO_TEST_ZMODEM") == "1":
+            for name in ("rz", "sz"):
+                program = shutil.which(name)
+                if not program:
+                    raise RuntimeError("Install lrzsz and put rz and sz on PATH.")
+                (home / name).symlink_to(Path(program).absolute())
+            env["TAMIO_TEST_ZMODEM"] = "1"
         if os.environ.get("TAMIO_TEST_SLOW_STATS") == "1":
             env["TAMIO_TEST_SLOW_STATS"] = "1"
     return config, env
@@ -165,6 +173,8 @@ def run_test(binary, name, env, home):
     output = result.stdout.decode(errors="replace")
     if result.returncode == 0 and "test result: ok. 1 passed;" in output:
         print(f"PASS  {name}", flush=True)
+        if name == "ssh::tests::loopback" and "TAMIO_TEST_ZMODEM" in env:
+            print("PASS  SSH PTY rz and sz round trip with immediate shell input")
         if name == "ssh::tests::loopback" and "TAMIO_TEST_SLOW_STATS" in env:
             print("PASS  silent container stats fixture over SSH, 30 s deadline, "
                   f"list retained and reused connection recovered (SSH suite {time.monotonic() - started:.1f} s)")
