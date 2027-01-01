@@ -436,7 +436,8 @@ section.terminalPane {
 }
 .selected .splitLabel { color: var(--accent); font-weight: 600; }
 .selected .splitLabel > span { color: white; background: var(--accent); }
-.paired .selected .termSurface { box-shadow: 0 0 0 1px var(--accent); }
+.paired .terminalPane .termSurface { border: 1px solid transparent; }
+.paired .selected .termSurface { border-color: var(--accent); }
 .terminalDivider {
   flex: 0 0 12px;
   order: 1;

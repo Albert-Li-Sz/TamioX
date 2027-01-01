@@ -620,7 +620,7 @@ function TerminalPaneView({
             {!ready && !end && <bdi>{t("Connecting…")}</bdi>}
           </div>
           {metric && !metric.error && <TerminalMetrics metric={metric} />}
-          {toolbar ? createPortal(tools, toolbar) : tools}
+          {active && (toolbar ? createPortal(tools, toolbar) : tools)}
         </div>
       </div>
       {showSnippets && (
