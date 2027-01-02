@@ -249,9 +249,35 @@ pub fn clipboard_write(window: WebviewWindow, text: String, html: Option<String>
     })
 }
 
+#[cfg(windows)]
+fn clipboard_focused(window: &WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, IsChild, GUITHREADINFO};
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // WebView2 can give keyboard focus to a child of the Tauri window.
+    // Query the foreground input queue and require both activation and focus.
+    // SAFETY: info is a writable, correctly sized buffer. IsChild only inspects handles.
+    unsafe {
+        GetGUIThreadInfo(0, &mut info) != 0
+            && !hwnd.0.is_null()
+            && info.hwndActive == hwnd.0
+            && (info.hwndFocus == hwnd.0 || IsChild(hwnd.0, info.hwndFocus) != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn clipboard_focused(window: &WebviewWindow) -> bool {
+    window.is_focused().unwrap_or(false)
+}
+
 #[tauri::command]
 pub fn clipboard_read(window: WebviewWindow) -> Reply<String> {
-    if !window.is_focused().unwrap_or(false) {
+    if !clipboard_focused(&window) {
         return Err("Focus the window to paste.".into());
     }
     clipboard(&window, |c| c.get_text())
