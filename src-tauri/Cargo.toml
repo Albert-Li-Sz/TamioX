@@ -16,7 +16,7 @@ plist = "1"
 flate2 = "1"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
-rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 sha2 = "0.11"
