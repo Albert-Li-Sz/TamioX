@@ -1,6 +1,6 @@
 # TamioX 桌面使用指南
 
-本指南对应 TamioX v0.9.1。使用上一版本请查阅 [v0.9.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.0/docs/guide.zh-CN.md)。旧版用户可查阅 [v0.4.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/guide.zh-CN.md)或 [v0.3.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/docs/guide.zh-CN.md)。各平台的安装方法见[下载页](https://albert-li-sz.github.io/TamioX/download.html)。如果你使用 v0.2.0，请先在旧版「设置 → 加密备份」导出备份，再安装新版本。
+本指南对应 TamioX v0.9.2。使用上一版本请查阅 [v0.9.1 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.1/docs/guide.zh-CN.md)。旧版用户可查阅 [v0.4.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/guide.zh-CN.md)或 [v0.3.0 指南](https://github.com/Albert-Li-Sz/TamioX/blob/v0.3.0/docs/guide.zh-CN.md)。各平台的安装方法见[下载页](https://albert-li-sz.github.io/TamioX/download.html)。如果你使用 v0.2.0，请先在旧版「设置 → 加密备份」导出备份，再安装新版本。
 
 > **先检查启动片段。** 普通 SSH 会话成功重连后会再次执行已启用的启动片段。通过工作区恢复或 tmux 入口打开的终端会跳过启动片段。进入容器或查看容器日志前，宿主机也会执行它。对只能执行一次的命令，请在服务器的「高级 → 启动时执行片段」里取消关联。
 

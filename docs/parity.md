@@ -1,6 +1,6 @@
 # Tamio 0.3.3 桌面功能对照
 
-对照范围是 [Tamio v0.3.3 的 macOS 发布版](https://github.com/missuo/tamio/tree/v0.3.3) 与 TamioX v0.9.1。旧版 v0.4.0 请参阅[该版本的功能对照](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/parity.md)。Windows、macOS 和 Linux 共用 Tauri 2、Rust 和 React 实现。iOS、iPadOS 和仅在调试构建中出现的入口不在范围内。
+对照范围是 [Tamio v0.3.3 的 macOS 发布版](https://github.com/missuo/tamio/tree/v0.3.3) 与 TamioX v0.9.2。旧版 v0.4.0 请参阅[该版本的功能对照](https://github.com/Albert-Li-Sz/TamioX/blob/v0.4.0/docs/parity.md)。Windows、macOS 和 Linux 共用 Tauri 2、Rust 和 React 实现。iOS、iPadOS 和仅在调试构建中出现的入口不在范围内。
 
 下面按 51 个桌面操作列出入口和实现边界。编号用于回归检查，不代表三套系统的像素或底层协议完全相同。具体操作见[中文使用指南](guide.zh-CN.md)，构建及可复现的 SSH 测试见[开发指南](desktop.md)。
 

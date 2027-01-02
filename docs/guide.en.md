@@ -1,6 +1,6 @@
 # TamioX desktop guide
 
-This guide covers TamioX v0.9.1. For the previous release, see the [v0.9.0 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.0/docs/guide.en.md). See the [download page](https://albert-li-sz.github.io/TamioX/download.html)
+This guide covers TamioX v0.9.2. For the previous release, see the [v0.9.1 guide](https://github.com/Albert-Li-Sz/TamioX/blob/v0.9.1/docs/guide.en.md). See the [download page](https://albert-li-sz.github.io/TamioX/download.html)
 for platform requirements or the [Chinese desktop guide](guide.zh-CN.md)
 for the full set of desktop features.
 

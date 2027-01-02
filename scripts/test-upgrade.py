@@ -11,10 +11,11 @@ import sys
 import tempfile
 
 # Keep the release checksums pinned independently of the downloads. Use a
-# strictly older baseline even when the development tree still says 0.9.0.
+# strictly older baseline when testing a build of a released version.
 BASELINES = {
     "0.8.3": "fc00549e5d16ab032976575244623035d0957b4275df4b19fef4c1d1153c6b0c",
     "0.9.0": "cb76d282f90e57ba2b0b991937fa9295024d62ce5dd203bee44be59931ec4954",
+    "0.9.1": "646eee61de411335daf2665df7719170acd8d73711e3c520cc21122005330c91",
 }
 SUFFIXES = {
     "darwin": ["aarch64.dmg"], "linux": ["amd64.deb", "amd64.AppImage"],
@@ -154,9 +155,12 @@ def main():
     check(os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("TAMIOX_RUNNER") == "github-hosted",
           "Only disposable GitHub-hosted runners may run installation tests")
     baseline_only = sys.argv[1:] == ["--published"]
-    version = "0.9.0" if baseline_only else json.loads(Path("package.json").read_text())["version"]
-    previous = "0.8.3" if version == "0.9.0" else "0.9.0"
-    check(tuple(map(int, version.split("."))) > tuple(map(int, previous.split("."))), "Not an upgrade")
+
+    def parts(value):
+        return tuple(map(int, value.split(".")))
+
+    version = max(BASELINES, key=parts) if baseline_only else json.loads(Path("package.json").read_text())["version"]
+    previous = max((v for v in BASELINES if parts(v) < parts(version)), key=parts)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         root = Path(directory)
         old = published(root, previous)
