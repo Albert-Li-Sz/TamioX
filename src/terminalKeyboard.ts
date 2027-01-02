@@ -378,11 +378,9 @@ export function defaultBindings(mac = macKeyboard) {
             "super+arrow_right=text:\\x05",
             "super+backspace=text:\\x15",
           ]
-        : [
-            typeof navigator !== "undefined" && /Win/.test(navigator.platform)
-              ? "shift+insert=paste_from_clipboard"
-              : "shift+insert=paste_from_selection",
-          ]),
+        : typeof navigator !== "undefined" && /Win/.test(navigator.platform)
+          ? ["ctrl+v=paste_from_clipboard", "shift+insert=paste_from_clipboard"]
+          : ["shift+insert=paste_from_selection"]),
     ].join("\n"),
   )
 }

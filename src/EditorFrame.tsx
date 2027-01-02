@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { LoaderCircle, X } from "lucide-react"
 import { t } from "./api"
 import type { EditorAction } from "./EditorControls"
@@ -11,10 +11,18 @@ export function topDialog() {
   return [...dialogs].reverse().find((el) => el.open && el.isConnected)
 }
 
+// The browser sends backdrop clicks to the dialog itself, just like clicks on its padding.
+function onBackdrop(event: MouseEvent<HTMLDialogElement>) {
+  if (event.target !== event.currentTarget) return false
+  const { left, top, right, bottom } = event.currentTarget.getBoundingClientRect()
+  return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom
+}
+
 export function Modal({
   title,
   children,
   close,
+  dismissOnBackdrop = false,
   wide = false,
   focusFirst = true,
   subtitle,
@@ -23,12 +31,14 @@ export function Modal({
   title: string
   children: ReactNode
   close?: () => void
+  dismissOnBackdrop?: boolean
   wide?: boolean
   focusFirst?: boolean
   subtitle?: string
   className?: string
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const startedOutside = useRef(false)
   useEffect(() => {
     const el = ref.current!
     el.showModal()
@@ -46,6 +56,15 @@ export function Modal({
       ref={ref}
       className={((wide ? "sheet " : "prompt ") + className).trim()}
       aria-label={title}
+      onPointerDownCapture={(e) => {
+        startedOutside.current = dismissOnBackdrop && e.isPrimary && e.button === 0 && onBackdrop(e)
+      }}
+      onPointerCancel={() => { startedOutside.current = false }}
+      onClick={(e) => {
+        const dismiss = startedOutside.current && dismissOnBackdrop && onBackdrop(e)
+        startedOutside.current = false
+        if (dismiss) close?.()
+      }}
       onCancel={(e) => {
         e.preventDefault()
         close?.()

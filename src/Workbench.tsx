@@ -112,7 +112,7 @@ export function Workbench(props: Props) {
     } finally { setLoading(false) }
   }
   const dialogName = { commands: t("Command palette"), layouts: t("Workspaces"), marks: t("Environment labels"), tmux: t("tmux sessions") }[mode]
-  return <Modal title={dialogName} className="workbench" close={close}>
+  return <Modal title={dialogName} className="workbench" close={close} dismissOnBackdrop={mode === "commands"}>
     {mode === "commands" && <>
       <div className="wbSearch">
         <Search /><input aria-label={t("Search")} placeholder={t("Search servers, sessions, snippets and actions")}

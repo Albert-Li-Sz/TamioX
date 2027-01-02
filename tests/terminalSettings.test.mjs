@@ -520,3 +520,39 @@ test("Ctrl+C copies a selection without sending an interrupt and still stops a c
     else delete globalThis.navigator
   }
 })
+
+test("Ctrl+V pastes once on Windows, respects overrides and leaves Unix literal input alone", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  try {
+    for (const platform of ["Win32", "Linux", "MacIntel"]) {
+      Object.defineProperty(globalThis, "navigator", { value: { platform }, configurable: true })
+      const { handleTerminalKey } = await import("../src/terminalKeyboard.ts?paste=" + platform)
+      const term = { options: { disableStdin: false } }
+      let reads = 0
+      const press = (event, keybind = "") => {
+        const through = handleTerminalKey(term, event, { keybind }, { paste: () => reads++ })
+        assert.equal(!!event.prevented, !through)
+        assert.equal(!!event.stopped, !through)
+        return through
+      }
+      const ctrlV = () => key("KeyV", { ctrlKey: true })
+      const windows = platform === "Win32"
+      assert.equal(press(ctrlV()), !windows, platform)
+      assert.equal(reads, windows ? 1 : 0)
+      assert.equal(press({ ...ctrlV(), type: "keyup" }), true)
+      assert.equal(press(ctrlV(), "ctrl+v=unbind"), true)
+      assert.equal(press(ctrlV(), "ctrl+key_v=ignore"), false)
+      assert.equal(reads, windows ? 1 : 0)
+      const paste = platform === "MacIntel" ? { metaKey: true } : { ctrlKey: true, shiftKey: true }
+      assert.equal(press(key("KeyV", paste)), false)
+      assert.equal(reads, windows ? 2 : 1)
+      if (windows) {
+        assert.equal(press(key("Insert", { shiftKey: true })), false)
+        assert.equal(reads, 3)
+      }
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original)
+    else delete globalThis.navigator
+  }
+})

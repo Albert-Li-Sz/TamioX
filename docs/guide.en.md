@@ -193,6 +193,8 @@ view keeps both sessions open.
 
 On Windows and Linux, Ctrl+C copies a selection and sends an interrupt when
 nothing is selected. On macOS, use Command+C to copy.
+To paste, use Ctrl+V, Ctrl+Shift+V or Shift+Insert on Windows,
+Ctrl+Shift+V on Linux, or Command+V on macOS.
 
 In an SSH shell with lrzsz installed, type `rz` to upload local files or
 `sz filename` to choose a download destination. The transfer bar includes
